@@ -5,7 +5,7 @@ import TapeDeckKit
 /// downloads". Each change saves one key at once. An account that isn't the owner sees them read-only.
 struct AgentPermissions: View {
     @Environment(Session.self) private var session
-    /// The Mac's `is_owner`: signed in with a password, not an agent token.
+    /// The server's owner is signed in. The server refuses these changes from everybody else, admins too.
     let owner: Bool
     /// Changes when the page reloads.
     var reload = 0

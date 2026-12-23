@@ -24,8 +24,8 @@ struct LoginView: View {
     private enum Field { case address, username, password }
     /// The lower edge of the Sign in button: what must stay above the keyboard.
     private static let signInEdge = "sign-in-edge"
-    /// What /api/health said about the typed address.
-    private enum Health: Equatable { case idle, checking, ok(String), failed }
+    /// What /api/health said about the typed address. `clear`: whether signing in there sends the password in plain text.
+    private enum Health: Equatable { case idle, checking, ok(clear: Bool), failed }
 
     var body: some View {
         ZStack {
@@ -101,7 +101,7 @@ struct LoginView: View {
             } else if health == .failed {
                 fieldError("No Tapedeck server answers at this address", "login-address-error")
             }
-            if (try? Client(address: address))?.sendsPasswordInClear == true {
+            if sendsPasswordInClear {
                 Text("This address isn't encrypted and isn't on your home network, so your password would cross the internet in plain text. Use an https address or your Tailscale address.")
                     .font(DS.caption).foregroundStyle(Th.warn).padding(.top, 6).accessibilityIdentifier("login-clear-warning")
             }
@@ -218,6 +218,12 @@ struct LoginView: View {
             .accessibilityHidden(true)
     }
 
+    /// Going by the typed address, until the check says whether the server sends this phone on to https.
+    private var sendsPasswordInClear: Bool {
+        if case .ok(let clear) = health { return clear }
+        return (try? Client(address: address))?.sendsPasswordInClear == true
+    }
+
     private func check() {
         let a = address
         health = a.trimmingCharacters(in: .whitespaces).isEmpty ? .idle : .checking
@@ -227,7 +233,7 @@ struct LoginView: View {
             guard a == address else { return }
             let h = try? await (try? Client(address: a))?.health()
             guard a == address else { return }
-            if let h, h.name == "tapedeck" { health = .ok(h.version.map { "v\($0)" } ?? "tapedeck") } else { health = .failed }
+            if let h, h.answer.name == "tapedeck" { health = .ok(clear: h.at.sendsPasswordInClear) } else { health = .failed }
         }
     }
 
@@ -255,6 +261,8 @@ struct LoginView: View {
                 error = "Wrong username or password"
             } catch ClientError.status(429) {
                 error = "Too many tries. Wait 10 minutes."
+            } catch ClientError.rejected(let words) {
+                error = words   // the password was right, but this account can't sign in: the server says why
             } catch {
                 // Anything else means the address didn't answer as a tapedeck server; the line under the address says so.
                 health = .failed
@@ -309,6 +317,8 @@ private struct LoginHelp: View {
                             .textSelection(.enabled)
                             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
                             .background(DS.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text("Or, in the Tapedeck app on that computer, open Manage server, Users and your name.")
+                            .font(DS.rowSubtitle).foregroundStyle(DS.text2)
                     }
                 }
                 .padding(DS.inset)

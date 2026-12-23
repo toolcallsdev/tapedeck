@@ -8,7 +8,7 @@ public enum ClientError: Error, Equatable, LocalizedError {
     case network(String)
     case badAddress(String)
     case decode(String)
-    /// A 400 with the server's own words (`{"error": ...}`).
+    /// A refusal with the server's own words (`{"error": ...}`): a 400, or any refusal of a call that asks `send` for them.
     case rejected(String)
 
     public var errorDescription: String? {
@@ -114,20 +114,34 @@ public struct Client: Sendable {
         return r
     }
 
-    func send<T: Decodable>(_ r: URLRequest) async throws(ClientError) -> T {
+    /// `explained`: the page shows a refusal as it is, so one that came with the server's own words is `.rejected` with them.
+    /// Without it only a 400 is; the other callers go by the status and have words of their own.
+    func send<T: Decodable>(_ r: URLRequest, explained: Bool = false) async throws(ClientError) -> T {
+        try await ask(r, explained: explained).0
+    }
+
+    /// `send`, with the address that answered: a redirect may have led to another one.
+    private func ask<T: Decodable>(_ r: URLRequest, explained: Bool = false) async throws(ClientError) -> (T, URL?) {
         let data: Data, resp: URLResponse
         do { (data, resp) = try await session.data(for: r) } catch { throw .network(error.localizedDescription) }
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200...299:
-            do { return try Self.decoder.decode(T.self, from: data) } catch { throw .decode(String(describing: error)) }
+            do { return (try Self.decoder.decode(T.self, from: data), resp.url) } catch { throw .decode(String(describing: error)) }
         case 400:
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw .rejected(msg.flatMap { $0.isEmpty ? nil : $0 } ?? "The server said 400.")
+            throw .rejected(Self.words(data) ?? "The server said 400.")
         case 401: throw .unauthorized
         case 404: throw .notFound
-        default: throw .status(status)
+        default:
+            // Too many tries: sign-in has its own line for that one.
+            if explained, status != 429, let words = Self.words(data) { throw .rejected(words) }
+            throw .status(status)
         }
+    }
+
+    private static func words(_ data: Data) -> String? {
+        let said = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        return said.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public static let decoder: JSONDecoder = {
@@ -137,12 +151,29 @@ public struct Client: Sendable {
     }()
 
     /// No token: is there a tapedeck server at this address? A dead LAN address fails in 5 s, not a minute.
-    public func health() async throws(ClientError) -> Health {
-        try await send(request("GET", "api/health", timeout: 5, auth: false))
+    /// Sign in with `at`: this client, or one for the https address the server sent an http request on to.
+    public func health() async throws(ClientError) -> (answer: Health, at: Client) {
+        do {
+            let (answer, url): (Health, URL?) = try await ask(request("GET", "api/health", timeout: 5, auth: false))
+            return (answer, moved(to: url))
+        } catch {
+            // Tapedeck never refuses this one: something else is at the address, and what it says is no reason to show.
+            if case .rejected = error { throw .status(400) }
+            throw error
+        }
+    }
+
+    /// A password or a token sent to the http address would cross the network in plain text before it is redirected, and
+    /// can get lost on the way: a POST may turn into a GET, and the Authorization header is dropped.
+    private func moved(to health: URL?) -> Client {
+        let path = "api/health"
+        guard base.scheme == "http", let health, health.scheme == "https", health.query == nil, health.absoluteString.hasSuffix("/" + path),
+              let secure = URL(string: String(health.absoluteString.dropLast(path.count))) else { return self }
+        return Client(base: secure, token: token, session: session)
     }
 
     public func login(username: String, password: String) async throws(ClientError) -> Login {
-        try await send(request("POST", "api/login", body: ["username": username, "password": password], auth: false))
+        try await send(request("POST", "api/login", body: ["username": username, "password": password], auth: false), explained: true)
     }
 
     public func whoami() async throws(ClientError) -> WhoAmI {

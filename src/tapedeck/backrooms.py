@@ -155,6 +155,11 @@ def _keep(account: str, link: dict) -> None:
     _pop_seen(account)
 
 
+def _id(link: dict) -> str:
+    """Which link it is, without giving its token away."""
+    return hashlib.sha256(link["token"].encode()).hexdigest()
+
+
 def pause(account: str, data: dict, linked: str | None = None) -> dict:
     """Pause or resume the link this server already holds, without its token. A pause made here is `held`: the app that
     has the token doesn't know of it, unless it is the one that asks. `linked` is the SHA-256 of the token an app has: one
@@ -165,7 +170,7 @@ def pause(account: str, data: dict, linked: str | None = None) -> dict:
         link = Store(account=account).backrooms()
         if not link:
             raise Conflict("This server is not connected to the Backrooms")
-        own = linked == hashlib.sha256(link["token"].encode()).hexdigest()
+        own = linked == _id(link)
         # Saying "paused" again changes nothing: an old app does so at every start.
         held = data["paused"] and not own and (not link["paused"] or bool(link.get("held")))
         _keep(account, {**link, "paused": data["paused"], "held": held})
@@ -186,11 +191,13 @@ def drop_person_links() -> int:
     return removed
 
 
-def forget(account: str, end: bool = False) -> dict:
+def forget(account: str, end: bool = False, linked: str | None = None) -> dict:
     """Drop this server's copy of the link. `end` also ends the link itself, so the Mac app's own copy stops working
-    too; `ended` in the answer says whether the Backrooms did that."""
+    too; `ended` in the answer says whether the Backrooms did that. `linked` (as in `pause`): only if it is that link."""
     with _acct_lock(account):
         link = Store(account=account).backrooms()
+        if link and linked and linked != _id(link):
+            return status(account)
         if link:  # while the server still can: the song a phone plays would stay up for minutes
             _clear(account, link)
         ended = not (end and link) or _end(link)
@@ -258,7 +265,15 @@ def _clear(account: str, link: dict) -> None:
         _set_seen(account, {"id": None})
 
 
-def report(account: str, now, clock: float | None = None) -> dict:
+def let_go(account: str, player: int) -> None:
+    """This device stopped while another one plays. The Backrooms show one song, the other device's by now, which may have
+    told them by itself: so tell them nothing, but don't keep this device's song alive there any longer."""
+    with _acct_lock(account):
+        if _seen.get(account, {}).get("player") == player:
+            _pop_seen(account)
+
+
+def report(account: str, now, clock: float | None = None, player: int | None = None) -> dict:
     """A device says what it plays (`now`), or that it plays nothing (None)."""
     at = time.monotonic() if clock is None else clock
     song = None if now is None else _song(now)
@@ -280,7 +295,8 @@ def report(account: str, now, clock: float | None = None) -> dict:
             return {"shared": False}
         if not _deliver(account, link, "PUT", song):
             return {"shared": False}
-        _set_seen(account, {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song})
+        _set_seen(account, {"id": song["itemId"], "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song,
+                            "player": player})
         return {"shared": True}
 
 

@@ -479,6 +479,14 @@ impl App {
                 }
             }
         }
+        if let Some(command) = &u.password_command {
+            rows.push(set_row(
+                icon::PENCIL,
+                "Password",
+                Some("To set a new one, paste this command in a terminal on the server".to_owned()),
+                w::pill(Some(icon::COPY), "Copy command", &[], Pill::Secondary, true, Some(go(Msg::CopyPasswordCommand(command.clone())))),
+            ));
+        }
         if u.can.role {
             let admin = u.role == "admin";
             rows.push(set_row(

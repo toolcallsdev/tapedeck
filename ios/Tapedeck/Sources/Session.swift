@@ -12,6 +12,8 @@ final class Session {
     /// Songs turned down on this phone since it opened ("Don't recommend this"): Home drops them at once.
     /// Each with whether it was liked before, so taking it back gives the like back too.
     var turnedDown: [String: Bool] = [:]
+    /// Hearts tapped on this phone, the same on every page.
+    var hearts = Hearts()
 
     static let addressKey = "server-address"
     static let accountKey = "account"
@@ -69,8 +71,7 @@ final class Session {
 
     /// Typed sign-in: check the address, then log in. Throws an error a person can read.
     func signIn(address: String, username: String, password: String) async throws {
-        let c = try Client(address: address)
-        _ = try await c.health()
+        let c = try await Client(address: address).health().at
         let login = try await c.login(username: username, password: password)
         begin(login, at: c, address: address, account: login.account ?? username)
     }
@@ -78,42 +79,47 @@ final class Session {
     /// Scanned sign-in: the Mac's "Pair a phone" code, read by this app's own camera. Check the server the code names,
     /// claim the code there, then sign in exactly as a typed sign-in does.
     func signIn(pairing link: PairLink) async throws {
-        let c = try Client(address: link.server)
-        _ = try await c.health()
+        let c = try await Client(address: link.server).health().at
         let login = try await c.claimPairCode(link.code)
         begin(login, at: c, address: link.server, account: login.account ?? login.username ?? "")
     }
 
     /// Keep a new session and start using it. Both sign-in paths end here.
     private func begin(_ login: Login, at c: Client, address: String, account name: String) {
-        // Downloads belong to one account on one server. A 401 keeps them for the same person signing back in, so a
+        // Downloads and searches belong to one account on one server. A 401 keeps them for the same person signing back in, so a
         // different account or server clears them here, before anything of the new account is stored. The server is
         // compared as an address, so "192.168.1.20:4540" typed and "http://192.168.1.20:4540" scanned are one server.
         let d = UserDefaults.standard
         if d.string(forKey: Self.accountKey) != name || !Client.names(d.string(forKey: Self.addressKey), c.base) {
             DownloadStore.shared.removeAll()
+            _ = RecentSearches.clear()
         }
         Keychain.write(login.token)
-        d.set(address, forKey: Self.addressKey)
+        // As typed, unless the server sent this phone on to its https address.
+        d.set(Client.names(address, c.base) ? address : c.base.absoluteString, forKey: Self.addressKey)
         d.set(name, forKey: Self.accountKey)
         client = c.with(token: login.token)
         account = name
         startOutbox()
     }
 
+    /// This phone forgets the account at once. The server hears of it after that, if it can be reached: at an address that
+    /// gives no answer, each of these requests takes over a minute to fail.
     func signOut() async {
-        if let client {
-            await Outbox.app.flush()   // what this account played, while its token still works
-            _ = try? await client.reportNow(nil)   // Backrooms stops showing this phone's song
-            try? await client.logout()
-        }
-        Outbox.app.setAccount(nil, sender: nil)
+        guard let old = client else { return }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
+        _ = RecentSearches.clear()         // nor what they searched for and heard
+        HomeFeedCache.clear()
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil
         turnedDown = [:]
+        hearts = Hearts()
+        await Outbox.app.flush()   // what this account played, while its token still works
+        _ = try? await old.reportNow(nil)   // Backrooms stops showing this phone's song
+        try? await old.logout()
+        if client == nil { Outbox.app.setAccount(nil, sender: nil) }   // unless someone signed in meanwhile
     }
 
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
@@ -122,7 +128,18 @@ final class Session {
         Keychain.delete()
         client = nil
         turnedDown = [:]
+        hearts = Hearts()
         Outbox.app.setAccount(nil, sender: nil)
+    }
+
+    /// Flips a song's heart at once and tells the server (`POST api/events`, "like" or "unlike") through the outbox, which
+    /// keeps it while there is no connection, as it keeps the plays.
+    func toggleLike(_ track: Track) {
+        let was = hearts.isLiked(track)
+        hearts.set(track, !was)
+        guard demoFeed == nil else { return }
+        Outbox.app.append(track, was ? .unlike : .like)
+        Task { await Outbox.app.flush() }
     }
 
     var lastAddress: String { UserDefaults.standard.string(forKey: Self.addressKey) ?? "" }

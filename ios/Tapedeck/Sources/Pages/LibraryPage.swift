@@ -95,7 +95,7 @@ struct LibraryPage: View {
                 ChipRow(items: LibraryFilter.allCases, label: { $0.rawValue }, selection: $filter, collapses: true)
                     .frame(height: DS.minTap)
                 if filter != .downloaded {
-                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: gridBinding)
+                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: filter == .songs ? nil : $grid)
                         .padding(.top, 4)
                 }
                 ScrollView {
@@ -119,10 +119,6 @@ struct LibraryPage: View {
             .onChange(of: router.section) { _, s in go(s) }
         }
         .tint(DS.text)
-    }
-
-    private var gridBinding: Binding<Bool> {
-        Binding(get: { grid && filter != .songs }, set: { grid = $0 })
     }
 
     @ViewBuilder private func destination(_ route: LibraryRoute) -> some View {
@@ -175,6 +171,8 @@ struct LibraryPage: View {
         switch filter {
         case .songs: songs
         case .downloaded: downloaded
+        // The list says why there are none; the grid has no words.
+        case .albums where entries.isEmpty, .artists where entries.isEmpty: listContent
         default:
             if grid { gridContent } else { listContent }
         }
@@ -264,6 +262,8 @@ struct LibraryPage: View {
                 DSEmpty(symbol: "music.note.list", title: "Make your first playlist", message: "Collect songs you love in one place.",
                         action: (label: "New playlist", run: { Task { await model.newPlaylist() } }))
                     .padding(.top, 32)
+            } else if entries.isEmpty && (filter == .albums || filter == .artists), let f = store.failure {
+                LibraryFailure(error: f) { Task { await reload() } }
             } else if entries.isEmpty && (filter == .albums || filter == .artists) {
                 DSEmpty(symbol: filter == .albums ? "square.stack" : "person.2", title: filter == .albums ? "No albums yet" : "No artists yet",
                         message: "Like or download songs and they show up here.")
@@ -290,7 +290,12 @@ struct LibraryPage: View {
 
     private var shownSongs: [Track] {
         let all = (store.songs ?? [])
-        return q.isEmpty ? all : LibraryText.filter(all, q)
+        let found = q.isEmpty ? all : LibraryText.filter(all, q)
+        switch sort {
+        case .recents, .added: return found   // as the server sends them: the newest first
+        case .alpha: return LibraryText.alphabetical(found)
+        case .artist: return LibraryText.alphabetical(found, byArtist: true)
+        }
     }
 
     @ViewBuilder private var songs: some View {
@@ -373,9 +378,11 @@ struct LibraryPage: View {
         case .likes: path = [.likes]
         case .history: path = [.history]
         case .activity: path = [.activity]
-        case .playlists: path = []; filter = .playlists
+        case .playlists: path = []; filter = .playlists; query = ""; searching = false
         case .library: return
         }
+        // An open playlist, the import page and the create card are drawn over the stack: close them, or they hide the place.
+        model.close(); bringing = false; creating = false
         router.section = .library
     }
 

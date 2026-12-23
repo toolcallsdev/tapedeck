@@ -1,5 +1,6 @@
 """What this running server knows that isn't in the database: who is listening right now, how big the music folder is,
 whether Navidrome answers. One `Live` per app, in memory only, gone on a restart."""
+import contextlib
 import logging
 import os
 import shutil
@@ -69,6 +70,29 @@ def music_folder(ok: Callable[[Path], bool] = Path.is_dir) -> dict:
             return None
         return {"library": str(folder), "library_ok": ok(folder)}
     return SlowFact(look, ttl=0).get(wait=2)[0] or {"library": os.environ.get("TAPEDECK_LIBRARY") or None, "library_ok": False}
+
+
+_look_lock = threading.Lock()
+_look: tuple[str | None, float, threading.Event] | None = None  # the last look at the drive: where, since when, whether it is back
+
+
+def music_drive_answers() -> bool:
+    """Whether the drive with the music answers: one that takes more than 2 seconds counts as gone. Everyone shares the look
+    under way, so a drive that hangs all day holds one thread, and only the first to ask wait for it."""
+    global _look
+
+    def look(done: threading.Event) -> None:
+        with contextlib.suppress(Exception, SystemExit):  # a folder that is gone, or none set, is an answer too
+            config.library().is_dir()
+        done.set()
+    where = os.environ.get("TAPEDECK_LIBRARY")
+    with _look_lock:
+        if _look is None or _look[0] != where or _look[2].is_set():
+            done = threading.Event()
+            threading.Thread(target=look, args=(done,), name="tapedeck-look", daemon=True).start()
+            _look = where, time.monotonic(), done
+        _, began, done = _look
+    return done.wait(max(0.0, began + 2 - time.monotonic()))
 
 
 def _folder() -> dict | None:

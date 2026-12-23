@@ -9,14 +9,16 @@ import TapeDeckKit
 /// a toast says where the song went.
 struct AddToPlaylistMenu: View {
     let track: Track
+    /// The playlist whose own page this menu is on.
+    let here: String?
 
-    init(track: Track) { self.track = track }
+    init(track: Track, here: String? = nil) { self.track = track; self.here = here }
 
     var body: some View {
         let model = PlaylistsModel.shared
         if ShelfQueue.playable(track) && !model.forbidden {
             Menu("Add to playlist") {
-                ForEach(model.addTargets) { p in
+                ForEach(model.addTargets(leavingOut: here)) { p in
                     Button(p.name) { Task { await model.add(track, to: p.id) } }
                 }
                 Button(PlaylistText.newPlaylist) { Task { await model.newPlaylist(with: track, opening: false) } }
@@ -55,6 +57,7 @@ struct AddToPlaylistSheet: View {
     @State private var model = PlaylistsModel.shared
     @State private var find = ""
     @State private var added: Set<String> = []
+    @State private var making = false
 
     var body: some View {
         let rows = (model.lists.ready ?? []).filter { find.isEmpty || $0.name.localizedCaseInsensitiveContains(find) }
@@ -72,12 +75,18 @@ struct AddToPlaylistSheet: View {
                 VStack(spacing: 0) {
                     Button {
                         Haptic.light()
-                        Task { await model.newPlaylist(with: track, opening: false); dismiss() }
+                        making = true
+                        Task {
+                            // A failure keeps the sheet open: only its toast says why.
+                            if await model.newPlaylist(with: track, opening: false) { dismiss() }
+                            making = false
+                        }
                     } label: {
                         Text("New playlist").font(DS.button).foregroundStyle(.black)
                             .padding(.horizontal, 28).frame(height: 44).background(.white, in: Capsule())
                     }
                     .buttonStyle(PressScale(scale: 0.97))
+                    .disabled(making)
                     .padding(.vertical, 20)
                     .accessibilityIdentifier("addto-new")
                     if (model.lists.ready ?? []).count > 5 {
@@ -90,7 +99,7 @@ struct AddToPlaylistSheet: View {
                                 guard !on else { return }
                                 Haptic.success()
                                 added.insert(p.id)
-                                Task { await model.add(track, to: p.id) }
+                                Task { if !(await model.add(track, to: p.id)) { added.remove(p.id) } }
                             } label: {
                                 HStack(spacing: 12) {
                                     SymbolTile(symbol: "music.note.list", size: 56, tint: DS.text2)

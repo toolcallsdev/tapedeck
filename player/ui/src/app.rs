@@ -12,7 +12,7 @@ use iced::{Color, Event, Point, Size, Subscription, Task, window};
 use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
     Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
@@ -495,6 +495,8 @@ pub enum Message {
     /// "Retry now" on the offline banner.
     RetryNow,
     HealthChecked(Result<Health, String>),
+    /// Does the server still answer by itself? Asked when a proxy in front of it may have answered for it (the session).
+    StillThere(u64, bool),
     // List pages
     OpenMenu(Option<Menu>),
     RowAction(usize, RowAct),
@@ -511,6 +513,8 @@ pub enum Message {
     TakenBack(u64, Box<Track>, bool, Result<(), String>),
     /// Settings: keep this computer awake while phones play from it (the desktop shell does it).
     SetKeepOn(bool),
+    /// The sign-in form: run the server on this computer after all (the desktop shell shows its first screen).
+    SetUpHere,
     /// The songs turned down, for Settings and their own page.
     TurnedDownLoaded(u64, Result<Vec<tapedeck_core::TurnedDown>, String>),
     /// Recommend this one again.
@@ -1018,6 +1022,9 @@ pub struct App {
     history: Vec<Route>,
     forward: Vec<Route>,
     pub(crate) login: (String, String, String, Option<String>),
+    /// The server ended the session, not the person: the account it was, empty when that was not known yet. `None` again once
+    /// somebody signs in.
+    pub session_ended: Option<String>,
     /// Is there a tapedeck server at the typed address, and which check is the latest.
     pub(crate) login_health: Load<Health>,
     health_seq: u64,
@@ -1076,6 +1083,8 @@ pub struct App {
     pub(crate) history_rows: Vec<HRow>,
     pub(crate) history_focus: Option<usize>,
     pub(crate) history_confirm: bool,
+    /// The download job whose files the next press in the open row menu deletes.
+    pub(crate) undo_confirm: Option<i64>,
     /// Download jobs (`/api/jobs`): the Activity page and the nav badge.
     pub(crate) jobs: Load<Vec<Job>>,
     /// Privacy: agent permissions, hide-from-agents rules, visitor toggle, and instant data actions.
@@ -1148,6 +1157,8 @@ pub struct App {
     turning: HashMap<String, Option<tapedeck_core::Event>>,
     /// "Keep my music on" for a server on this computer; `None` where there is no such switch.
     pub keep_on: Option<bool>,
+    /// This computer has no server of its own: the sign-in form leads back to setting one up.
+    pub can_set_up_here: bool,
     pub(crate) turned_down: Load<Vec<tapedeck_core::TurnedDown>>,
     pub(crate) lock: Option<LockForm>,
     /// The next picture of the story goes to the Backrooms, not to the Pictures folder.
@@ -1407,6 +1418,8 @@ pub(crate) fn signed_out(e: &str) -> bool {
     e == tapedeck_core::Error::Unauthorized.to_string()
 }
 
+pub(crate) const SIGNED_OUT: &str = "You were signed out. Sign in again.";
+
 /// What to say when the server doesn't know the request at all: it is older than this app. `None`: it failed otherwise.
 fn needs_update(e: &str, what: &str) -> Option<String> {
     (e.contains("not found") || e.contains("404") || e.contains("405")).then(|| format!("Update the server to {what}."))
@@ -1459,6 +1472,7 @@ impl App {
             history: Vec::new(),
             forward: Vec::new(),
             login: (base, String::new(), String::new(), None),
+            session_ended: None,
             login_health: Load::Idle,
             health_seq: 0,
             feed: Load::Idle,
@@ -1499,6 +1513,7 @@ impl App {
             history_rows: Vec::new(),
             history_focus: None,
             history_confirm: false,
+            undo_confirm: None,
             jobs: Load::Idle,
             permissions: Load::Idle,
             rules: Load::Idle,
@@ -1552,6 +1567,7 @@ impl App {
             not_for_me: None,
             turning: HashMap::new(),
             keep_on: None,
+            can_set_up_here: false,
             turned_down: Load::Idle,
             lock: None,
             story_share: false,
@@ -1830,9 +1846,33 @@ impl App {
         Task::perform(async move { c.whoami().await.map_err(err) }, move |r| Message::WhoAmILoaded(session, r))
     }
 
-    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now.
-    fn ask_if_refused(&self, e: &str) -> Task<Message> {
-        if e.contains("403") { self.load_whoami() } else { Task::none() }
+    /// Refused: the history may have been encrypted since the sign-in, and only a password opens it now. Or the session is over,
+    /// which a song's stream only gives as a number. A proxy answers 502 and the like for a server that is gone, and so does Tapedeck
+    /// when YouTube fails (500 is only ever its own): ask which.
+    fn ask_if_refused(&mut self, e: &str) -> Task<Message> {
+        if signed_out(e) {
+            return self.session_over(SIGNED_OUT);
+        }
+        if e.contains("server said 5") && !e.contains("server said 500") && self.offline.is_none() {
+            let (c, session) = (self.client.clone(), self.session_gen);
+            return Task::perform(async move { c.health().await.is_ok() }, move |up| Message::StillThere(session, up));
+        }
+        if e.contains("403") || e.contains("401") { self.load_whoami() } else { Task::none() }
+    }
+
+    /// The server ended this session, nobody here did: the sign-in page says why, and a jam this person hosts goes on.
+    pub(crate) fn session_over(&mut self, why: &str) -> Task<Message> {
+        let who = self.account_id().unwrap_or_default().to_owned();
+        self.social.jam = None;
+        let out = self.update(Message::SignOut);
+        self.login.3 = Some(why.to_owned());
+        self.session_ended = Some(who);
+        out
+    }
+
+    /// The signed-in account, once the server said which it is.
+    pub fn account_id(&self) -> Option<&str> {
+        self.whoami.as_ref().map(|w| w.account.as_str())
     }
 
     /// What this account may do here; a server without such a setting allows everything.
@@ -1926,6 +1966,11 @@ impl App {
         self.queue.current()
     }
 
+    /// The sleep timer waits for the end of the song that plays.
+    pub fn sleeps_after_song(&self) -> bool {
+        self.sleep == Some(Timer::EndOfSong)
+    }
+
     /// Audio is playing (not paused).
     pub fn audio_playing(&self) -> bool {
         self.audio.is_playing()
@@ -1986,6 +2031,11 @@ impl App {
     /// The song never made a sound: its stream could not be loaded. The backend calls that finished too.
     fn failed_to_start(&self) -> bool {
         !self.reported_playing && self.audio.error().is_some()
+    }
+
+    /// The song here failed, at its start or later: it has no decoder left, and only loading it again can play it.
+    pub(crate) fn audio_failed(&self) -> bool {
+        self.audio.error().is_some()
     }
 
     /// The music stopped because the last song ended, and Play has nothing to go on to. When the sleep timer stopped it, Autoplay
@@ -3089,8 +3139,10 @@ impl App {
         self.playback_intent += 1;
     }
 
-    /// Quiet on this device only: others in a jam play on, and Play joins them again.
+    /// Quiet on this device only: others in a jam play on, and Play joins them again. Listening along ends: the friend's next
+    /// song would start the music again.
     fn pause_here(&mut self) {
+        self.take_control();
         self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
@@ -3169,9 +3221,11 @@ impl App {
                 Task::perform(
                     async move {
                         let c = Client::new(&base, None).map_err(err)?;
+                        let base = c.moved_to().await.map_err(err)?.unwrap_or(base);
+                        let c = Client::new(&base, None).map_err(err)?;
                         let l = c.login(&user, &pass).await.map_err(|e| match e {
                             tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
-                            tapedeck_core::Error::Status(429) => "Too many tries. Wait 10 minutes.".to_owned(),
+                            tapedeck_core::Error::Status(429) | tapedeck_core::Error::Said(429, _) => "Too many tries. Wait 10 minutes.".to_owned(),
                             e => e.to_string(),
                         })?;
                         Ok(Session { base, token: l.token })
@@ -3181,6 +3235,7 @@ impl App {
             }
             Message::LoginDone(Ok(s)) => {
                 self.session_gen += 1;
+                self.session_ended = None;
                 self.store.save(&s);
                 self.login.0 = s.base.clone();
                 self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
@@ -3608,10 +3663,10 @@ impl App {
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
             // Playing on would lose every play and like without a word.
             Message::WhoAmILoaded(_, Ok(w)) if w.history_locked => {
-                let out = self.update(Message::SignOut);
-                self.login.3 = Some("Your listening history is encrypted. Sign in with your username and password to open it.".to_owned());
-                out
+                self.whoami = Some(w);
+                self.session_over("Your listening history is encrypted. Sign in with your username and password to open it.")
             }
+            Message::WhoAmILoaded(_, Err(e)) if signed_out(&e) => self.session_over(SIGNED_OUT),
             Message::WhoAmILoaded(session, r) => {
                 let mut ask = Task::none();
                 if let Ok(w) = &r {
@@ -3951,10 +4006,10 @@ impl App {
                 if choice.is_some() && self.queue.current().is_none() {
                     return self.toast("Play something first, then set the sleep timer".into());
                 }
-                self.sleep = choice.map(|c| Timer::start(c, Instant::now()));
+                self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
-                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(Instant::now()));
+                let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now()));
                 self.toast(label)
             }
             Message::CopyText(t) => Task::batch([iced::clipboard::write(t), self.toast("Link copied".into())]),
@@ -4054,7 +4109,7 @@ impl App {
             | Message::LikeSaved(s, _, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
-                self.update(Message::SignOut)
+                self.session_over(SIGNED_OUT)
             }
             Message::LikeSaved(session, _, _, _) if session != self.session_gen => Task::none(),
             Message::LikeSaved(_, t, on, r) => {
@@ -4115,7 +4170,7 @@ impl App {
                 let likes = if matches!(self.likes, Load::Ready(_)) { self.load_likes() } else { Task::none() };
                 Task::batch([said, self.load_turned_down(), self.load_feed(false), likes])
             }
-            Message::SetKeepOn(_) | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
+            Message::SetKeepOn(_) | Message::SetUpHere | Message::StoryToBackrooms(_) => Task::none(), // the desktop shell does these
             Message::TurnedDownLoaded(session, _) if session != self.session_gen => Task::none(),
             Message::TurnedDownLoaded(_, r) => {
                 self.turned_down = r.map_or_else(Load::Failed, Load::Ready);
@@ -5032,10 +5087,11 @@ impl App {
             Message::RetryPlay => {
                 self.toast = None;
                 self.toast_retry = None;
-                self.jam_unhold();
                 // A new listen: a song that broke off has its end behind it already.
                 let fx = self.queue.replay();
-                self.run(fx)
+                let load = self.run(fx);
+                self.jam_join();
+                load
             }
             Message::OfflineTick(now) => match self.offline {
                 Some(o) if !o.checking && now >= o.next => self.check_health_now(),
@@ -5062,8 +5118,15 @@ impl App {
                     Task::none()
                 }
             },
+            Message::StillThere(session, up) => {
+                if !up && session == self.session_gen {
+                    self.go_offline();
+                }
+                Task::none()
+            }
             Message::OpenMenu(m) => {
                 self.menu = m;
+                self.undo_confirm = None;
                 // A playlist picker asks which playlists already hold its song, to tick them.
                 let song = match m {
                     Some(Menu::AddTo(i)) => self.list_rows().get(i).cloned(),
@@ -5095,6 +5158,10 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::RowAction(_, RowAct::Undo(job)) if self.undo_confirm != Some(job) => {
+                self.undo_confirm = Some(job); // the menu stays open and asks
+                Task::none()
             }
             Message::RowAction(i, a) => {
                 self.menu = None;
@@ -5725,7 +5792,7 @@ impl App {
     /// has to run.
     fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
-            return self.update(Message::SignOut);
+            return self.session_over(SIGNED_OUT);
         }
         // No answer at all: the server is unreachable, not this page.
         if e.starts_with("network") {
@@ -5741,7 +5808,6 @@ impl App {
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
         // here, because something (a jam's answer, Autoplay) may have started the song since, on the speakers.
         if let Some(name) = self.audio.take_lost_output() {
-            self.take_control();
             self.pause_here();
             return self.toast(format!("Paused: {name} disconnected"));
         }
@@ -5787,7 +5853,7 @@ impl App {
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
         let mut slept = finished && self.sleep == Some(Timer::EndOfSong);
         if let Some(timer) = self.sleep.filter(|_| !slept) {
-            match timer.step(Instant::now()) {
+            match timer.step(SystemTime::now()) {
                 Step::Stop => slept = true,
                 Step::Gain(g) if (g - self.sleep_gain).abs() > 0.005 => {
                     self.sleep_gain = g;
@@ -5804,13 +5870,17 @@ impl App {
             self.held_at_end |= finished;
             return self.run(fx);
         }
-        if finished && self.social.jam.is_some() {
+        // In a jam, a song that broke off here has not ended: the others play on, and this app offers to load it again (below).
+        let broke_off = finished && self.audio_failed();
+        if finished && !broke_off && self.social.jam.is_some() {
             let ended = self.jam_ended();
             return Task::batch([self.run(fx), ended]);
         }
-        self.jam_tick();
+        if !broke_off {
+            self.jam_tick();
+        }
         // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
-        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none();
+        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none() && self.social.jam.is_none();
         if moved_on {
             let mut ended = self.queue.on_ended();
             // A song that broke off was not heard to its end (one that was heard to 90 % said so above).
@@ -5846,7 +5916,7 @@ impl App {
                 if failed_to_start && self.social.jam.is_none() {
                     self.audio.pause();
                 }
-                return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
+                return Task::batch([self.run(fx), tip, self.ask_if_refused(&e), self.error_toast(msg, Message::RetryPlay)]);
             }
         }
         Task::batch([self.run(fx), tip])
@@ -6773,13 +6843,13 @@ mod tests {
         let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
         assert!(app.sleep.is_some());
         // Five seconds left: half the volume.
-        app.sleep = Some(Timer::At(Instant::now() + Duration::from_secs(5)));
+        app.sleep = Some(Timer::At(SystemTime::now() + Duration::from_secs(5)));
         let _ = app.update(Message::Tick(Instant::now()));
         let v = *calls.borrow().volumes.last().unwrap();
         assert!((v - 0.4).abs() < 0.03, "{v}");
         assert_eq!(calls.borrow().pauses, 0);
         // Time is up.
-        app.sleep = Some(Timer::At(Instant::now() - Duration::from_millis(1)));
+        app.sleep = Some(Timer::At(SystemTime::now() - Duration::from_millis(1)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
         assert_eq!(*calls.borrow().volumes.last().unwrap(), 0.8);
@@ -6789,6 +6859,24 @@ mod tests {
         let _ = app.update(Message::SleepTimer(None));
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().pauses, 1);
+    }
+
+    /// Its end is the end of listening along too, or the friend's next song would play to someone asleep.
+    #[test]
+    fn the_sleep_timer_ends_listening_along() {
+        for timer in [Timer::EndOfSong, Timer::At(SystemTime::now())] {
+            let (mut app, calls) = test_app();
+            app.following = Some("host".into());
+            let _ = app.handoff(Some(song("v1", "c")), Some(42.0), false);
+            calls.borrow_mut().pos = 42.0;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(app.following.is_some() && app.audio.is_playing());
+            app.sleep = Some(timer);
+            calls.borrow_mut().finished = timer == Timer::EndOfSong;
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(!app.audio.is_playing() && app.sleep.is_none());
+            assert!(app.following.is_none(), "{timer:?}: the friend goes on moving this player");
+        }
     }
 
     fn lyrics_of(synced: bool) -> Lyrics {
@@ -7049,6 +7137,61 @@ mod tests {
         // Paused for everyone: only the server can say why Play does nothing.
         let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(3, 1, true)))));
         assert!(app.update(Message::TogglePlay).units() > 0);
+    }
+
+    /// Pause in a jam while the server can't be reached: this computer goes quiet all the same, and Play joins the others again.
+    #[test]
+    fn pause_in_a_jam_needs_no_answer_from_the_server() {
+        use crate::social::Msg as So;
+        for role in ["host", "guest"] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = |rev, index, paused| tapedeck_core::JamState { role: role.into(), ..jam_state(rev, index, paused, 1_000.0) };
+            let _ = app.update(so(So::Entered(role == "host", Ok(state(1, 0, false)))));
+            let asks = app.update(Message::TogglePlay);
+            assert!(!app.audio.is_playing(), "{role}: Pause was pressed and the music plays on");
+            app.toast = None;
+            refused(&mut app, asks);
+            assert!(app.toast.is_some(), "{role}: nobody says why the others play on");
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+            assert!(!app.audio.is_playing(), "{role}: the next song started by itself");
+            assert_eq!(app.update(Message::Seek(0.0)).units(), 0, "{role}: a jump made while away moved the others");
+            assert_eq!(app.update(Message::TogglePlay).units(), 0);
+            assert!(app.audio.is_playing(), "{role}: Play joins the others again");
+            // With an answer it is paused for everyone, and goes on for everyone.
+            assert!(app.update(Message::TogglePlay).units() > 0);
+            let _ = app.update(so(So::Paused(Ok(state(3, 1, true)))));
+            assert!(!app.audio.is_playing());
+            let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(4, 1, false)))));
+            assert!(app.audio.is_playing(), "{role}: someone else pressed Play");
+        }
+    }
+
+    /// A jam on a friend's server: the answer to Pause is the jam as last heard, still playing. Their word that it is paused comes
+    /// later, or never when their computer sleeps. It is quiet here from the press on.
+    #[test]
+    fn pause_in_a_friends_jam_does_not_start_the_music_again() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+        let _ = app.update(so(So::Paused(Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert!(!app.audio.is_playing(), "the answer started the music again");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, true, 1_000.0)))));
+        assert!(!app.audio.is_playing());
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(3, 0, false, 1_000.0)))));
+        assert!(app.audio.is_playing(), "someone else pressed Play");
+    }
+
+    /// Until the jam is known to be paused, the seek bar and Play still mean everyone: kept here, the pause would undo them.
+    #[test]
+    fn buttons_pressed_right_after_pause_in_a_jam_reach_the_others() {
+        let told = [Message::Seek(30.0), Message::TogglePlay].map(|m| {
+            let (mut app, _) = test_app();
+            let _ = app.update(so(crate::social::Msg::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+            let _ = app.update(Message::TogglePlay);
+            app.update(m).units() > 0
+        });
+        assert_eq!(told, [true, true], "seek, play");
     }
 
     #[test]
@@ -7872,7 +8015,7 @@ mod tests {
         assert_eq!((app.added_by(0), app.added_by(2)), (Some("Sara"), None));
         assert!(!app.queue.tracks().iter().any(|t| app.queue.is_auto(t.video_id.as_deref().unwrap_or_default())), "the host's own list is not Autoplay's");
         let _ = app.view();
-        // Buttons ask the server; nothing moves here until it answers.
+        // Buttons ask the server; no song moves here until it answers.
         for m in [Message::Next, Message::TogglePlay, Message::QueueRemove(1), Message::PlayList(vec![song("z", "c")], 0), Message::Enqueue(song("y", "c"), false), Message::QueueClear] {
             assert!(app.update(m).units() > 0);
         }
@@ -7944,7 +8087,7 @@ mod tests {
         assert_eq!(app.queue.tracks()[1].video_id.as_deref(), Some("b"));
         // The sleep timer pauses this app; a later answer from the jam must not wake it.
         calls.borrow_mut().finished = false;
-        app.sleep = Some(Timer::start(Sleep::Minutes(15), Instant::now() - Duration::from_secs(3600)));
+        app.sleep = Some(Timer::start(Sleep::Minutes(15), SystemTime::now() - Duration::from_secs(3600)));
         let _ = app.update(Message::Tick(Instant::now()));
         assert!(app.sleep.is_none() && !app.audio.is_playing());
         let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 1_000.0)))));
@@ -8517,6 +8660,29 @@ mod tests {
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
     }
 
+    /// "Undo this download" stands in the menu of one song and deletes the files of every song that came with it: it says
+    /// how many and waits for a second press.
+    #[test]
+    fn undoing_a_download_from_a_songs_menu_asks_first() {
+        let (mut app, _) = test_app();
+        let who = WhoAmI { scope: "owner".into(), account: "owner".into(), ..Default::default() };
+        let _ = app.update(Message::WhoAmILoaded(0, Ok(who)));
+        let _ = app.update(Message::Go(Route::Library));
+        let rows = [("a", 7), ("b", 7), ("c", 8), ("d", 7)].map(|(id, job)| Track { job: Some(job), ..song(id, "c") });
+        let _ = app.update(Message::LibraryLoaded(0, Ok(rows.to_vec())));
+        let undo = |app: &mut App| app.update(Message::RowAction(0, RowAct::Undo(7))).units();
+        // Closed and opened again, it starts over.
+        for _ in 0..2 {
+            let _ = app.update(Message::OpenMenu(None));
+            let _ = app.update(Message::OpenMenu(Some(Menu::Row(0))));
+            assert_eq!(app.undo_label(7), "Undo this download");
+            assert_eq!(undo(&mut app), 0, "three files are deleted and nobody was asked");
+            assert_eq!((app.menu, app.undo_label(7).as_str()), (Some(Menu::Row(0)), "Delete 3 files?"));
+            let _ = app.view();
+        }
+        assert_eq!((undo(&mut app), app.menu), (1, None));
+    }
+
     /// Play next on a song Autoplay had picked makes it the listener's: the Queue page keeps it and the rest of the list under
     /// "Next up", with their count, handles and Clear queue.
     #[test]
@@ -8939,6 +9105,37 @@ mod tests {
         assert!(app.queue.current().is_none() && calls.borrow().paused);
     }
 
+    /// A new password, encryption or an admin ended this session from another device. What the app asks by itself while a page
+    /// just stays open is enough to say so, instead of one song after the other that "could not be loaded".
+    #[test]
+    fn a_session_ended_elsewhere_leads_to_the_sign_in_page_and_says_why() {
+        for (e, out) in [("signed out (401)", true), ("server said 500", false)] {
+            for k in 0..4 {
+                let (mut app, calls) = test_app();
+                let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+                let _ = app.update(match k {
+                    0 => Message::Reported(0, Err(e.into())),
+                    1 => so(crate::social::Msg::Jams(Err(e.into()))),
+                    2 => Message::WhoAmILoaded(0, Err(e.into())),
+                    _ => Message::HistoryLoaded(0, Err(e.into())),
+                });
+                assert_eq!((app.route == Route::Login, app.login.3.is_some()), (out, out), "answer {k}: {e}");
+                assert_eq!(app.queue.current().is_none() && calls.borrow().paused, out, "answer {k}: {e}");
+            }
+        }
+        // A song's stream only gives a number, and nothing else may be asked for a while: the app asks who this is.
+        let asks = |e: &str| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            {
+                let mut c = calls.borrow_mut();
+                (c.error, c.finished) = (Some(e.into()), true);
+            }
+            app.update(Message::Tick(Instant::now())).units()
+        };
+        assert_eq!(asks("server said 401"), asks("server said 500") + 1);
+    }
+
     fn entry(id: i64, ts: f64) -> HistoryEntry {
         HistoryEntry {
             id,
@@ -9346,6 +9543,27 @@ mod tests {
         assert!(matches!(app.login_health, Load::Loading));
     }
 
+    /// music.example.com, typed as in a browser: a proxy there only sends http on to https. The password goes to the address that
+    /// answers, never to the first one, and that address is kept. (Two ports stand in for http and https.)
+    #[test]
+    fn signing_in_at_an_address_that_sends_on_goes_to_the_one_that_answers() {
+        let at = |c: &Client| c.url("", &[]).as_str().trim_end_matches('/').to_owned();
+        let inside = at(&answering("200 OK", serde_json::json!({ "ok": true, "name": "tapedeck", "token": "tok" })).0);
+        for moved in ["301 Moved Permanently", "308 Permanent Redirect"] {
+            let (outside, asked) = answering(format!("{moved}\r\nLocation: {inside}/api/health").leak(), serde_json::json!({}));
+            for typed in [at(&outside), inside.clone()] {
+                let (mut app, _) = test_app();
+                let _ = app.update(Message::SignOut);
+                let _ = app.update(Message::LoginField(LoginField::Base, typed.replace("http://", "")));
+                let _ = app.update(Message::LoginField(LoginField::Password, "maya-pass-1".into()));
+                let Some(Message::LoginDone(Ok(s))) = run(app.update(Message::LoginSubmit), 1).pop() else { panic!("{moved}: not signed in at {typed}") };
+                assert_eq!(s.base, inside, "{moved}: {typed}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|(line, _)| line == "GET /api/health"), "{moved}: the password went to the address that only sends on: {asked:?}");
+        }
+    }
+
     #[test]
     fn offline_blocks_play_until_the_server_answers() {
         let (mut app, calls) = test_app();
@@ -9369,6 +9587,25 @@ mod tests {
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
+    }
+
+    /// Behind Tailscale Serve, Caddy or nginx a server that is not running answers 502: it is away, as without them. Tapedeck says 502
+    /// too, when YouTube refuses. Then it is there: no banner, and Play works.
+    #[test]
+    fn a_502_is_the_server_being_away_unless_it_still_answers() {
+        for (health, away) in [("502 Bad Gateway", true), ("200 OK", false)] {
+            let (mut app, _) = test_app();
+            app.client = answering(health, serde_json::json!({ "ok": true, "name": "tapedeck" })).0;
+            for failed in [lists(&app, Err("server said 502".into())), Message::Reported(0, Err("server said 502".into()))] {
+                app.offline = None;
+                let asks = app.update(failed.clone());
+                assert!(app.offline.is_none(), "not before it is known: Play would do nothing");
+                for m in run(asks, 1) {
+                    let _ = app.update(m);
+                }
+                assert_eq!(app.offline.is_some(), away, "{failed:?}, and /api/health says {health}");
+            }
+        }
     }
 
     /// The server moved to another address. Signing in there is its answer: the banner goes and Play works at once.
@@ -9584,6 +9821,42 @@ mod tests {
         assert_eq!((calls.borrow().loads, calls.borrow().paused), (2, false));
         assert!(matches!(app.queue.on_playing()[..], [Effect::Report(_, tapedeck_core::Event::Play)]));
         assert!(matches!(app.queue.on_progress(190.0, 200.0)[..], [Effect::Report(_, tapedeck_core::Event::Finish)]));
+    }
+
+    /// In a jam a song that breaks off here has not ended: the server believes a host at any second and would move everybody on.
+    /// This app says what happened, and Retry or Play loads the song again where the others are.
+    #[test]
+    fn a_song_that_breaks_off_in_a_jam_moves_nobody_on() {
+        use crate::social::Msg as So;
+        let (mut app, calls) = test_app();
+        let _ = app.update(so(So::Entered(true, Ok(jam_state(1, 0, false, 40_000.0)))));
+        calls.borrow_mut().pos = 40.0; // of 200
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection lost: server said 502".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        // The same end is told once: had the tick told it, there would be nothing left to send.
+        assert!(app.jam_ended().units() > 0, "everybody was moved on at 0:40 of 3:20");
+        assert!(matches!(app.toast_retry, Some(Message::RetryPlay)), "silent without a word");
+        let again = |app: &mut App, m: Message| {
+            let before = calls.borrow().loads;
+            calls.borrow_mut().seeks.clear();
+            let _ = app.update(m);
+            let c = calls.borrow();
+            assert!(!c.paused && c.seeks.last().is_none_or(|s| *s >= 40.0), "{:?}", c.seeks);
+            c.loads - before
+        };
+        assert_eq!(again(&mut app, Message::RetryPlay), 1);
+        // News from the jam meanwhile starts nothing over.
+        assert_eq!(again(&mut app, so(So::Polled("jam-1".into(), Ok(jam_state(2, 0, false, 45_000.0))))), 0);
+        // The toast is gone after a while. Pause and Play do it too: for everyone, and on this computer only.
+        let _ = app.update(so(So::Acted(Ok(jam_state(3, 0, true, 50_000.0)))));
+        assert_eq!(again(&mut app, so(So::Acted(Ok(jam_state(4, 0, false, 50_000.0))))), 1);
+        let _ = app.update(Message::Pause);
+        assert_eq!(again(&mut app, Message::TogglePlay), 1);
     }
 
     #[test]
@@ -9968,7 +10241,7 @@ mod tests {
         let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
         let _ = app.update(refused);
         let import = &app.onboarding.as_ref().unwrap().import;
-        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then try this link again.")), "{import:?}");
     }
 
     #[test]
@@ -10721,6 +10994,24 @@ mod tests {
             let _ = app.update(imported);
             assert_eq!(app.pl_sync.list.0, asked);
         }
+    }
+
+    /// One playlist is done and another link is in the field: Continue brings that one over too, and no link twice.
+    #[test]
+    fn continue_imports_a_second_link_after_the_first_is_done() {
+        const SECOND: &str = "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd";
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        let _ = app.update(Message::Onboard(Ob::Link(LINK.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1);
+        let _ = app.update(answer(&app, Ob::Imported(Ok(started("td-1", 2, false)))));
+        let _ = app.update(answer(&app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 2, 0)))));
+        let _ = app.update(Message::Onboard(Ob::Back));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 0, "that one is done");
+        let _ = app.update(Message::Onboard(Ob::Back));
+        let _ = app.update(Message::Onboard(Ob::Link(SECOND.into())));
+        assert_eq!(app.update(Message::Onboard(Ob::Next)).units(), 1, "the second link never left the app");
+        assert_eq!(app.onboarding.as_ref().unwrap().imported.as_deref(), Some(SECOND));
     }
 
     /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.

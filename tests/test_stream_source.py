@@ -1,11 +1,15 @@
 """Where a song's audio comes from: the library when its file is there, else YouTube, and one of the two for as long as it plays."""
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
+import requests
 from starlette.testclient import TestClient
 
-from tapedeck import server, service
+from tapedeck import server, service, streams
 from tapedeck.library import Log
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -39,6 +43,7 @@ def youtube(monkeypatch):
     monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: "https://upstream.invalid/a")
     monkeypatch.setattr(server, "_http_get", lambda url, headers=None, **kw: Upstream(headers, says["status"]))
     service.default_runtime().streams.reset()
+    monkeypatch.setitem(service._streams, VID, ("https://upstream.invalid/a", time.time() + 3600))  # as after a lookup
     return says
 
 
@@ -84,6 +89,26 @@ def test_a_song_begun_from_youtube_plays_from_the_library_when_youtube_refuses(c
     assert part(client, "bytes=1000-1999") == (206, f"bytes 1000-1999/{len(SAVED)}", SAVED[1000:2000])
 
 
+@pytest.mark.parametrize("known", [True, False], ids=["its address still good", "its address run out"])
+def test_a_saved_song_starts_soon_while_youtube_gives_no_answer(client, tmp_path, monkeypatch, known):
+    """Also on a player that had it from YouTube before the download. Nothing sleeps: each step says how long it would take."""
+    waited = []
+
+    def silent(seconds):
+        waited.append(seconds)
+        raise requests.ConnectTimeout("packets are dropped")
+    part(client, "bytes=0-")
+    save(tmp_path)
+    if not known:
+        monkeypatch.delitem(service._streams, VID)
+    monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: service._streams[VID][0] if known and not fresh
+                        else silent(streams.LOOKUP_WAIT))
+    monkeypatch.setattr(server, "_http_get", lambda url, timeout, **kw: silent(timeout[0] if isinstance(timeout, tuple) else timeout))
+    assert part(client, "bytes=0-")[2] == SAVED
+    assert sum(waited) <= 5, waited
+    assert part(client, "bytes=1000-1999")[2] == SAVED[1000:2000]
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads everything")
 @pytest.mark.parametrize("locked", ["song", "folder"])
 def test_a_song_whose_file_cannot_be_read_streams_from_youtube(client, tmp_path, locked):
@@ -96,3 +121,55 @@ def test_a_song_whose_file_cannot_be_read_streams_from_youtube(client, tmp_path,
         shut.chmod(0o755)
     assert str(tmp_path) not in r.text, "the server's folder is nobody's business"
     assert (r.status_code, r.content) == (200, STREAMED)
+
+
+@pytest.fixture
+def hang(monkeypatch):
+    """hang(path): from now on nobody who looks at what is under it gets an answer, as on a hard NFS mount whose server is
+    gone. Returns the looks that wait, and the event that ends it; a server that waits for the drive gets it back after 15 s."""
+    back, waiting = threading.Event(), []
+    late = threading.Timer(15, back.set)
+
+    def start(path):
+        def stuck(look):
+            def answer(p, *args, **kwargs):
+                if isinstance(p, (str, os.PathLike)) and os.fspath(p).startswith(str(path)) and not back.is_set():
+                    waiting.append(p)
+                    back.wait()
+                return look(p, *args, **kwargs)
+            return answer
+        monkeypatch.setattr(os, "stat", stuck(os.stat))
+        monkeypatch.setattr(os, "lstat", stuck(os.lstat))
+        late.start()
+        return waiting, back
+    yield start
+    late.cancel()
+    back.set()
+
+
+def test_a_song_plays_from_youtube_while_the_drive_with_its_file_hangs(client, tmp_path, hang):
+    song, sara = save(tmp_path), Store().add_account("sara")
+    assert part(client, "bytes=0-", sara)[2] == SAVED
+    _, back = hang(tmp_path / "lib")
+    assert part(client, "bytes=0-")[2] == STREAMED
+    assert part(client, "bytes=1000-1999")[2] == STREAMED[1000:2000]
+    assert part(client, "bytes=1000-1999", sara)[0] == 502, "never bytes of another file in the middle of a song"
+    assert part(client, "bytes=0-", sara)[2] == STREAMED, "but it can start over"
+    assert not back.is_set(), "it answered only when the drive did"
+    back.set()
+    assert song.exists() and part(client, "bytes=0-", Store().add_account("omar"))[2] == SAVED
+
+
+def test_songs_that_wait_for_a_drive_hold_up_nothing_else(client, tmp_path, hang):
+    waiting, back = hang(save(tmp_path))  # the folder still answers, from what the computer remembers of it
+    with ThreadPoolExecutor(60) as pool:
+        plays = [pool.submit(part, client, "bytes=0-") for _ in range(45)]
+        seen = -1
+        while seen != len(waiting):  # until no more of them get through to the drive
+            seen = len(waiting)
+            time.sleep(0.3)
+        others = {p: pool.submit(client.get, p, headers={"Authorization": f"Bearer {OWNER}"}) for p in ("/api/health", "/api/library", "/")}
+        wait(others.values(), timeout=5)
+        late = [p for p, f in others.items() if not f.done()]
+        back.set()
+    assert (late, {f.result().status_code for f in others.values()}, {f.result()[2] for f in plays}) == ([], {200}, {SAVED})

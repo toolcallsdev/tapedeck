@@ -872,6 +872,14 @@ def test_imported_likes_are_taste_not_listening_history(deck_env, tmp_path):
     assert len(s.liked()) == 5, "the likes still count"
 
 
+def test_an_imported_like_keeps_the_length_of_its_match(deck_env, tmp_path):
+    """The iPhone ends a song at the server's length: YouTube's stream claims twice the real one."""
+    s = Store(tmp_path / "t.db")
+    iid = s.start_import("spotify", [], [{"title": "L", "artists": ["X"]}], [])
+    s.settle_items(iid, [(s.pending_items(iid, 1)[0], {"video_id": "liked000000", "title": "L", "duration": 215})])
+    assert [t["duration"] for t in s.liked_tracks()] == [215]
+
+
 def test_imported_likes_keep_one_order_whatever_batches_they_came_in(ytm, monkeypatch):
     real, slow = ytm.match, {"Song 2", "Song 5"}
 

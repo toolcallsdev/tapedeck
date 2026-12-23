@@ -346,6 +346,26 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     ok(await phone.evaluate(() => view.scrollWidth <= view.clientWidth), "nothing scrolls sideways");
     await phone.context().close();
 
+    // Space pauses after a click on any control of the player; on a button reached with Tab it presses that button.
+    const keys = await open({ width: 1280, height: 800 });
+    await keys.locator("#view .quick .song").first().click();
+    const player = () => keys.evaluate(() => [current().title, isLiked(current()), SHUFFLE, REPEAT, R.what]);
+    for (const id of ["#next", "#np-like", "#shuffle", "#repeat", "#queue-btn", "#seek", "#volume"]) {
+      await keys.click(id);
+      await keys.evaluate(() => { if (audio.paused) return audio.play(); });
+      const was = await player();
+      await keys.keyboard.press("Space");
+      same(await player(), was, `Space after a click on ${id} does not press it again`);
+      await keys.waitForFunction(() => audio.paused);
+    }
+    await keys.locator("#shuffle").focus();
+    for (let k = 0; k < 3; k++) await keys.keyboard.press(engine === "webkit" ? "Alt+Tab" : "Tab");  // Safari's own Tab skips buttons
+    ok(await keys.evaluate(() => document.activeElement.id) === "next", "Tab goes on to Next");
+    const at = (await player())[0];
+    await keys.keyboard.press("Space");
+    ok((await player())[0] !== at, "and Space there goes to the next song");
+    await keys.context().close();
+
     // A jam's last song goes, and an answer comes after its person left: nothing of either stays.
     const late = await open({ width: 390, height: 844 });
     await late.locator("#view .quick .song").first().click();

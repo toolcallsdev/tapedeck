@@ -180,6 +180,10 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     await pill.locator(".del-cancel").click();
     ok(!(await pill.count()), "Cancel takes it away");
     await more("Delete playlist");
+    await page.evaluate(() => { window.toggled = 0; $("#toggle").addEventListener("click", () => { window.toggled += 1; }); });
+    await page.keyboard.down("Space");
+    ok(await page.locator("#view .del-line.on").count() === 1 && await page.evaluate(() => window.toggled) === 0, "Space holds it too, and does not play or pause as well");
+    await page.keyboard.up("Space");
     const box = await go.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();

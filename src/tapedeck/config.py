@@ -18,7 +18,7 @@ PROXY_MASK = "••••"
 # What the admin pages may change (settings.py), kept in the settings file. Never the port, the tokens, the data folder or
 # TAPEDECK_ON_STREAM_BLOCKED, which runs a command.
 CHANGEABLE = ("TAPEDECK_LIBRARY", "TAPEDECK_SLEEP", "NAVIDROME_URL", "NAVIDROME_USER", "NAVIDROME_PASSWORD")
-_from_file: dict[str, str] = {}  # what the settings file gave of these, the proxy and the tokens, not the process's own environment
+_from_file: dict[str, str] = {}  # values the settings file gave (load_env_file), not the process's own environment
 _VALUES_LOCK = threading.Lock()
 _PROXY_LOCK = threading.Lock()
 _CRED_URL_RE = re.compile(r"\b(https?|socks5h?)://([^/\s:@]+):([^/\s@]+)@", re.IGNORECASE)
@@ -296,7 +296,7 @@ def load_env_file(path: Path | None = None) -> None:
         if not key:
             continue
         value = _unquote(value)
-        if key not in (*CHANGEABLE, "TAPEDECK_PROXY", "TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
+        if key not in (*CHANGEABLE, "TAPEDECK_DATA", "TAPEDECK_PORT", "TAPEDECK_PROXY", "TAPEDECK_OWNER_TOKEN", "TAPEDECK_AGENT_TOKEN"):
             os.environ.setdefault(key, value)
         elif value and not os.environ.get(key):  # set but empty is not set: compose files pass on what isn't there
             os.environ[key] = _from_file[key] = value

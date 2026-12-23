@@ -12,6 +12,16 @@ def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):
     assert os.environ["TAPEDECK_PROXY"] == "http://already-set"
 
 
+def test_an_empty_data_folder_or_port_does_not_hide_the_one_in_the_settings_file(tmp_path, monkeypatch):
+    f = tmp_path / "env"
+    f.write_text(f"TAPEDECK_DATA={tmp_path / 'mine'}\nTAPEDECK_PORT=5000\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TAPEDECK_DATA", "")
+    monkeypatch.setenv("TAPEDECK_PORT", "")
+    config.load_env_file(f)
+    assert (config.data_dir(), config.port()) == (tmp_path / "mine", 5000)
+
+
 def test_js_runtime_prefers_deno_then_node(tmp_path, monkeypatch):
     # Point sys.executable at an empty bin dir so host venv binaries cannot interfere.
     fake_py = tmp_path / "empty-venv" / "bin" / "python"

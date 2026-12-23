@@ -525,7 +525,8 @@ impl Queue {
         out
     }
 
-    /// Once the current song ends the music is over: no song follows it, and no pick of Autoplay's is on its way.
+    /// Nothing follows the current song now: no song is queued after it, and no pick of Autoplay's is on its way. With Autoplay on,
+    /// its end still asks for one.
     pub fn is_last(&self) -> bool {
         self.current.is_some_and(|i| i + 1 >= self.tracks.len()) && self.repeat != Repeat::All && (self.autoplay_off || !self.fetching)
     }

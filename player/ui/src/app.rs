@@ -1895,9 +1895,11 @@ impl App {
         !self.reported_playing && self.audio.error().is_some()
     }
 
-    /// The music stopped because the last song ended, and Play has nothing to go on to.
+    /// The music stopped because the last song ended, and Play has nothing to go on to. When the sleep timer stopped it, Autoplay
+    /// was not asked at the end: Play does that.
     fn queue_over(&self) -> bool {
-        !self.audio.is_playing() && (self.held_at_end || self.audio.is_finished()) && !self.failed_to_start() && self.queue.is_last()
+        let ended = if self.held_at_end { !self.queue.autoplay() } else { self.audio.is_finished() };
+        ended && !self.audio.is_playing() && !self.failed_to_start() && self.queue.is_last()
     }
 
     pub(crate) fn play_state(&mut self, on: bool) {

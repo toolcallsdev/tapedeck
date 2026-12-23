@@ -219,10 +219,10 @@ def _hash(secret: str) -> str:
 
 # ---- rows ------------------------------------------------------------------------------------------------------------
 _EVENT = ("ts", "video_id", "title", "artist", "album", "album_id", "artist_id", "cover", "event", "duration", "imported",
-          "artists_json")
+          "artists_json", "via")
 _PLAY = ("source", "ts", "title", "artist", "album", "ms", "spotify_id")  # the first four say which play it is
 _BLANK = ("ts=0, video_id='', title=NULL, artist=NULL, album=NULL, album_id=NULL, artist_id=NULL, cover=NULL, event='enc',"
-          " duration=NULL, imported=0, artists_json=NULL")
+          " duration=NULL, imported=0, artists_json=NULL, via=NULL")
 
 
 def _event(row) -> dict:
@@ -518,7 +518,7 @@ def _clean(path: Path) -> bool:
 # ---- the opened history ----------------------------------------------------------------------------------------------
 _OPEN_TABLES = (
     ("CREATE TABLE events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT, album_id TEXT, artist_id TEXT,"
-    " cover TEXT, event TEXT, account TEXT NOT NULL, duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT)"),
+    " cover TEXT, event TEXT, account TEXT NOT NULL, duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT, via TEXT)"),
     "CREATE INDEX events_account ON events(account, ts)",
     "CREATE INDEX events_account_event ON events(account, event, ts)",
     "CREATE INDEX events_account_vid_event ON events(account, video_id, event)",
@@ -611,7 +611,7 @@ class _Opened:
         return True
 
     def _add_events(self, key: Key, rows: list[sqlite3.Row]) -> None:
-        self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    [(r["id"], key.account, *(e.get(k) for k in _EVENT)) for r in rows if (e := self._read(key, r))])
 
     def _add_plays(self, key: Key, rows: list[sqlite3.Row]) -> None:

@@ -29,6 +29,7 @@ OPINIONS = ("like", "unlike", "dislike")  # of one song, the latest one counts
 EVENTS = ("play", "finish", "skip", *OPINIONS)
 WEIGHT = {"play": 0.3, "finish": 1.0, "skip": -1.0}
 HALF_LIFE_DAYS = 14.0
+VIA_DAYS = 90
 
 
 def hour_at(ts: float, tz_offset_min: int | None) -> int:
@@ -411,7 +412,7 @@ class Store:
             (
                 "CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,"
                 " album_id TEXT, artist_id TEXT, cover TEXT, event TEXT, account TEXT NOT NULL DEFAULT 'owner',"
-                " duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT)"
+                " duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT, via TEXT)"
             ),
             "CREATE INDEX IF NOT EXISTS events_vid ON events(video_id)",
             (
@@ -549,6 +550,8 @@ class Store:
                     db.execute("ALTER TABLE events ADD COLUMN imported INTEGER NOT NULL DEFAULT 0")
                 if "artists_json" not in cols:  # preserves exact artist list (e.g. "Tyler, The Creator")
                     db.execute("ALTER TABLE events ADD COLUMN artists_json TEXT")
+                if "via" not in cols:  # which kinds of pick suggested the song (genius.trust); NULL: the listener found it
+                    db.execute("ALTER TABLE events ADD COLUMN via TEXT")
                 db.execute("CREATE INDEX IF NOT EXISTS events_plays ON events(ts) WHERE event='play'")  # everyone's, by time
                 db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
@@ -1474,7 +1477,7 @@ class Store:
                             "ts": now, "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
                             "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
                             "cover": hit.get("cover"), "event": "like", "duration": None, "imported": 1,
-                            "artists_json": json.dumps(arts) if arts else None})
+                            "artists_json": json.dumps(arts) if arts else None, "via": None})
                         added = 1
                 elif hit and item["what"] == "artist":
                     cur = db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
@@ -1546,7 +1549,7 @@ class Store:
                                                  (self.account,))]
 
     # ---- listening events -------------------------------------------------------------------
-    def add_event(self, track: dict, event: str, ts: float | None = None) -> None:
+    def add_event(self, track: dict, event: str, ts: float | None = None, via: str | None = None) -> None:
         if event not in EVENTS:
             raise ValueError(f"event must be one of {', '.join(EVENTS)}")
         if not track.get("video_id"):
@@ -1567,7 +1570,7 @@ class Store:
                 "ts": ts or time.time(), "video_id": track["video_id"], "title": track.get("title"),
                 "artist": artist or track.get("artist"), "album": track.get("album"), "album_id": track.get("album_id"),
                 "artist_id": track.get("artist_id"), "cover": track.get("cover"), "event": event, "duration": duration,
-                "imported": 0, "artists_json": artists_json})
+                "imported": 0, "artists_json": artists_json, "via": via})
 
     def _put_event(self, db: sqlite3.Connection, e: dict) -> None:
         if key_ := self._writing_key():
@@ -1763,15 +1766,18 @@ class Store:
         return [(when[v], merged[v]) for v in ids if v in merged]
 
     def history_summary(self, keep: set[str] | None = None) -> dict:
-        """Per song: last play time and local play hours; per artist: play/finish/skip counts (for genius.py)."""
+        """Per song: last play time and local play hours; per artist, and per kind of pick over
+        the last VIA_DAYS: play/finish/skip counts (for genius.py)."""
         last: dict[str, float] = {}
         hours: dict[str, collections.Counter] = {}
         artists: dict[str, collections.Counter] = {}
         if keep is not None and not keep:
-            return {"last": last, "hours": hours, "artists": artists}
+            return {"last": last, "hours": hours, "artists": artists, "via": {}}
+        via: dict[str, collections.Counter] = {}
+        since = time.time() - VIA_DAYS * 86400
         tz = self.clock()
         for r in self.heard.execute(
-            "SELECT video_id, artist, artists_json, artist_id, event, ts FROM events"
+            "SELECT video_id, artist, artists_json, artist_id, event, ts, via FROM events"
             " WHERE account=? AND event IN ('play','finish','skip')",
             (self.account,),
         ):
@@ -1786,7 +1792,10 @@ class Store:
             lead = norm(arts[0]) if arts else ""
             for k in {r["artist_id"], lead} - {None, ""}:
                 artists.setdefault(k, collections.Counter())[ev] += 1
-        return {"last": last, "hours": hours, "artists": artists}
+            for k in (r["via"] or "").split(",") if r["ts"] >= since else ():
+                if k:
+                    via.setdefault(k, collections.Counter())[ev] += 1
+        return {"last": last, "hours": hours, "artists": artists, "via": via}
 
     # Spotify/SoundCloud song -> its YouTube Music audio track. Shared by every account (it's catalog, not history).
     # A miss is cached too (track NULL), so a song YouTube Music doesn't have isn't searched for on every autoplay.

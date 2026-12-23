@@ -41,6 +41,7 @@ FOLLOW_AFFINITY = 0.5        # an artist you followed elsewhere, as if you had p
 OUTSIDE_BUDGET = 35.0        # seconds a cold feed build may spend on other services; warm SQLite cache is instant
 FIRST_BUDGET = 4.0           # ...and the very first build, which someone is waiting for; the full one follows it
 RECENT_WINDOW = 7 * 86400    # artists played in the last 7 days get a recency boost in _Ranker
+VIA_PRIOR = 8                # songs of one kind it takes to believe half of what they say about that kind (trust)
 WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
 
@@ -103,6 +104,18 @@ def _history(store, keep: set[str]) -> dict:
     return {"last": last, "hours": hours, "artists": artists}
 
 
+def trust(via: dict[str, dict]) -> dict[str, float]:
+    """How much each kind of pick (`via`: "radio", "artist", "spotify", "explore"...) counts for this listener: how often
+    they finish it rather than skip it, against their own average. From 0.7 to 1.3, so nothing dies out and a kind that
+    fell behind can come back; 1 until there is something to go on."""
+    ends = {k: (c.get("finish", 0), c.get("finish", 0) + c.get("skip", 0)) for k, c in via.items()}
+    done, n = sum(f for f, _ in ends.values()), sum(m for _, m in ends.values())
+    if not n:
+        return {}
+    usual = (done + 1) / (n + 2)
+    return {k: max(0.7, min(1.3, (f + VIA_PRIOR * usual) / (m + VIA_PRIOR) / usual)) for k, (f, m) in ends.items() if m}
+
+
 def _artist_skip_rate(stats: collections.Counter | None) -> float:
     if not stats:
         return 0.0
@@ -150,17 +163,23 @@ def pick_seeds(scores: dict[str, dict], rng: random.Random, n: int = SEEDS, pool
 class _Pool:
     """Stage 1, candidate generation: every source nominates songs with a position score."""
 
-    def __init__(self):
+    def __init__(self, trusted: dict[str, float] | None = None):
         self.c: dict[str, dict] = {}
+        self.trusted = trusted or {}
 
     def add(self, source: str, tracks: list[dict], weight: float = 1.0):
-        n = len(tracks)
+        n, weight = len(tracks), weight * self.trusted.get(source.split(":", 1)[0], 1.0)
         for pos, t in enumerate(tracks):
             v = t.get("video_id")
             if not v:
                 continue
             e = self.c.setdefault(v, {"track": t, "sources": {}})
             e["sources"][source] = max(e["sources"].get(source, 0.0), weight * (1 - pos / (n + 1)))
+
+
+    def via(self, video_id: str) -> str:
+        """The kinds of pick that nominated a song: "artist,radio"."""
+        return ",".join(sorted({s.split(":", 1)[0] for s in self.c[video_id]["sources"]}))
 
 
 class _Ranker:
@@ -436,7 +455,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     early.shutdown(wait=False)
 
     if seeds or followed:
-        pool = _Pool()
+        pool = _Pool(trust(hist.get("via") or {}))
         radios: list[tuple[dict, list[dict]]] = []
         outside_deadline = time.monotonic() + budget
         # YouTube Music calls whose need is known early run side by side (YTM still paces them): radios and pages.
@@ -927,4 +946,6 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     for s in shelves:  # where a row comes from, for clients and for whoever checks the feed
         s.setdefault("source", "history" if s["id"] == "listen-again" else
                      "youtube" if s["id"].startswith("catalog-") else "genius")
-    return {"generated": time.time(), "cold_start": not (seeds or followed), "shelves": shelves, "partial": partial}
+    via = {t["video_id"]: pool.via(t["video_id"]) for s in shelves if s["source"] == "genius" for t in s["items"]
+           if t.get("video_id") in pool.c} if seeds or followed else {}
+    return {"generated": time.time(), "cold_start": not (seeds or followed), "shelves": shelves, "partial": partial, "via": via}

@@ -104,10 +104,12 @@ fn named(name: String) -> Output {
     Output { key: name.clone(), name }
 }
 
-/// The names a person can pick from.
+/// The names a person can pick from: every device that takes the float samples we send. A card itself (`hw:`, `hdmi:`)
+/// mostly doesn't; the sound server and ALSA's `plughw:` play on the same card and convert.
 pub(crate) fn names() -> Vec<String> {
     let all = cpal::default_host().output_devices();
-    all.map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
+    let floats = |d: &cpal::Device| crate::output_config(d).is_ok_and(|c| c.sample_format() == cpal::SampleFormat::F32);
+    all.map(|ds| ds.filter(floats).filter_map(|d| d.name().ok()).collect()).unwrap_or_default()
 }
 
 impl Watch {

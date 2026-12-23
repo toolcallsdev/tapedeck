@@ -71,8 +71,7 @@ final class Session {
 
     /// Typed sign-in: check the address, then log in. Throws an error a person can read.
     func signIn(address: String, username: String, password: String) async throws {
-        let c = try Client(address: address)
-        _ = try await c.health()
+        let c = try await Client(address: address).health().at
         let login = try await c.login(username: username, password: password)
         begin(login, at: c, address: address, account: login.account ?? username)
     }
@@ -80,8 +79,7 @@ final class Session {
     /// Scanned sign-in: the Mac's "Pair a phone" code, read by this app's own camera. Check the server the code names,
     /// claim the code there, then sign in exactly as a typed sign-in does.
     func signIn(pairing link: PairLink) async throws {
-        let c = try Client(address: link.server)
-        _ = try await c.health()
+        let c = try await Client(address: link.server).health().at
         let login = try await c.claimPairCode(link.code)
         begin(login, at: c, address: link.server, account: login.account ?? login.username ?? "")
     }
@@ -97,7 +95,8 @@ final class Session {
             _ = RecentSearches.clear()
         }
         Keychain.write(login.token)
-        d.set(address, forKey: Self.addressKey)
+        // As typed, unless the server sent this phone on to its https address.
+        d.set(Client.names(address, c.base) ? address : c.base.absoluteString, forKey: Self.addressKey)
         d.set(name, forKey: Self.accountKey)
         client = c.with(token: login.token)
         account = name

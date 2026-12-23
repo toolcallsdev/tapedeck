@@ -194,7 +194,7 @@ public final class Outbox: @unchecked Sendable {
             }
             do {
                 // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
-                if let at = head.at, began.timeIntervalSince(at) > 10 {
+                if let at = head.at, began.timeIntervalSince(at) > 1e12 {
                     try await sender.event(head.track, head.event, at: at)
                 } else {
                     try await sender.event(head.track, head.event)

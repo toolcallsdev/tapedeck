@@ -487,13 +487,18 @@ fn prepare(
     if own_server_marker(&p).exists() {
         let _ = local::wait_healthy(port, HEALTH_BUDGET);
     }
+    let (was, mut moved) = (port, false);
     match local::port_state(port) {
         PortState::Free => {}
         // Our service's own process has it. That the service is loaded is not enough: it stays loaded while it fails to
         // start every 10 s because someone else's server has the port.
         _ if local::managed_listener(port) => {}
         // Another program holds the port: move to the next free one instead of asking the user to quit it.
-        PortState::Other => port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?,
+        PortState::Other => {
+            port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
+            // On a first run nothing was ours yet, so an address that leads to that port isn't either.
+            moved = local::read_mode(&p) == Some(Mode::Local);
+        }
         PortState::Tapedeck => {
             local::bootout_and_wait(&p).map_err(fail)?;
             // F4: a hand-made server for the same env file: use it and install nothing.
@@ -506,10 +511,14 @@ fn prepare(
                 }
                 return Ok(Prepared { reused: true, ..Default::default() });
             }
+            // An address that leads to this port stays: it may well be the other Tapedeck's.
             port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
         }
     }
     local::save_port(&p, port).map_err(|e| fail(e.into()))?;
+    if moved && let Some(cli) = aw::cli() {
+        std::thread::spawn(move || aw::follow(&cli, was, port)); // Tailscale can take half a minute when it hangs
+    }
     std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;

@@ -10,6 +10,7 @@
 //!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current.txt names the build…, server-task.xml},
 //!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
 //!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
+use crate::anywhere;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -1965,11 +1966,19 @@ fn trash_support(support: &Path) -> Result<(), LocalError> {
     Ok(())
 }
 
-/// Moves the agent, its plist, the runtime and the logs to the Trash. With `delete_data`, also the env file
-/// and the server's data folder. The music folder is never touched.
+/// Moves the agent, its plist, the runtime and the logs to the Trash, and turns off the server's secure address
+/// (Listen anywhere). With `delete_data`, also the env file and the server's data folder. The music folder is never
+/// touched.
 pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
     let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
+    let port = port(p); // read before its folder goes
     remove_service(p)?;
+    // A Tapedeck that still answers there isn't ours (started by hand, or another account's), and neither is its address.
+    if !healthy(port)
+        && let Some(cli) = anywhere::cli()
+    {
+        anywhere::release(&cli, port);
+    }
     if cfg!(windows) { trash_support(&p.support)? } else { to_trash(&p.support)? }
     if let Some(logs) = p.log.parent() {
         to_trash(logs)?;

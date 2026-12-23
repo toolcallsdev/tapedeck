@@ -3822,6 +3822,7 @@ impl App {
                     }
                     f.shelves.retain(|s| !s.items.is_empty());
                     save_cached_feed(&self.login.0, f);
+                    self.layout_shelves();
                 }
                 if let Load::Ready(l) = &mut self.likes {
                     l.retain(|x| x.video_id.as_ref() != Some(&v));
@@ -5359,6 +5360,7 @@ impl App {
         if let Some(f) = was.feed {
             save_cached_feed(&self.login.0, &f);
             self.feed = Load::Ready(f);
+            self.layout_shelves();
         }
         if let Some(l) = was.likes {
             self.likes = Load::Ready(l);

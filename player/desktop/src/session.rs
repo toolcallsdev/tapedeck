@@ -1,6 +1,6 @@
 //! The session a person signed in with (server address + token) on a Mac, as a file the owner alone can read:
 //! `~/Library/Application Support/tapedeck/session`, mode 0600. Other systems keep it in their credential store,
-//! and in such a file in the app's support folder only when that store can't keep it.
+//! and in such a file in the app's support folder only when that store can't keep it. The Backrooms link is kept the same way.
 //! It is for another computer's server (remote mode), or a password sign-in to this computer's own (local mode).
 //!
 //! It used to live only in the Keychain. The app is signed ad hoc, so every new build looked like a different
@@ -106,10 +106,11 @@ fn backrooms_entry() -> Option<keyring::Entry> {
 /// The saved link, and whether this session saved it. If not, `Connection::account` says whose it is.
 pub fn load_connection(client: &tapedeck_core::Client) -> Option<(Connection, bool)> {
     let owner = account(client)?;
-    let raw = if cfg!(target_os = "macos") {
-        fs::read_to_string(crate::support_file("backrooms")?).ok()?
-    } else {
-        backrooms_entry()?.get_password().ok()?
+    // Except on a Mac the file is there only when the credential store refused the last change, so it is the newer one.
+    let raw = match fs::read_to_string(crate::support_file("backrooms")?) {
+        Ok(raw) => raw,
+        Err(_) if cfg!(target_os = "macos") => return None,
+        Err(_) => backrooms_entry()?.get_password().ok()?,
     };
     from_record(&raw, &owner)
 }
@@ -134,11 +135,12 @@ fn from_record(raw: &str, owner: &str) -> Option<(Connection, bool)> {
 
 pub fn save_connection(client: &tapedeck_core::Client, connection: Option<&Connection>) -> bool {
     let raw = record(account(client), connection);
-    if cfg!(target_os = "macos") {
-        crate::support_file("backrooms").is_some_and(|path| write(&path, &raw).is_ok())
-    } else {
-        backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok())
+    let Some(file) = crate::support_file("backrooms") else { return false };
+    if !cfg!(target_os = "macos") && backrooms_entry().is_some_and(|entry| entry.set_password(&raw).is_ok()) {
+        let _ = fs::remove_file(file);
+        return true;
     }
+    write(&file, &raw).is_ok()
 }
 
 fn record(owner: Option<String>, connection: Option<&Connection>) -> String {

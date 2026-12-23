@@ -363,6 +363,19 @@ def test_a_play_with_something_no_column_holds_is_refused(client, encrypted):
     assert [r["title"] for r in get(client, "/api/history", sara)] == [A["title"]]
 
 
+@pytest.mark.parametrize("encrypted", [True, False], ids=["encrypted", "plain"])
+def test_a_play_brought_over_with_an_impossible_length_is_left_out(client, encrypted):
+    person()
+    sara = sign_in(client)
+    if encrypted:
+        lock(client, sara)
+    bring_over(client, sara, _zip({"Spotify Account Data/StreamingHistory_music_0.json": json.dumps([
+        {"endTime": f"2026-03-0{d} 12:00", "artistName": "Export Only Singer", "trackName": "Export Only Song", "msPlayed": ms}
+        for d, ms in enumerate((200_000, 10 ** 19, float("inf")), 1)]).encode()}))
+    assert get(client, "/api/my/outside", sara)["spotify"]["plays"] == 1
+    assert get(client, "/api/recap?period=2026-03", sara)["plays"] == 1
+
+
 def test_a_play_an_earlier_version_sealed_as_it_came_costs_only_that_field(client):
     person()
     sara = sign_in(client)
@@ -373,14 +386,17 @@ def test_a_play_an_earlier_version_sealed_as_it_came_costs_only_that_field(clien
         for ts, odd in enumerate(ODD, 1):
             sealed.put_event(db, sealed.unlock(db, "sara", PW), dict.fromkeys(sealed._EVENT) | {
                 "ts": ts, "video_id": B["video_id"], "title": B["title"], "event": "play", "imported": 0, **odd})
+        sealed.put_plays(db, sealed.unlock(db, "sara", PW), [("spotify", 1.0, "Export Only Song", "Export Only Singer", None, ms, None)
+                                                             for ms in (10 ** 19, 200_000)])  # one without a length is no play
     for path in ("/api/likes", "/api/profile", "/api/feed", "/api/recap?period=week", "/api/export"):
         get(client, path, sara)
     heard = get(client, "/api/history", sara)
     assert [(r["title"], r["album"], r["album_id"], r["cover"]) for r in heard] == [
         (A["title"], A["album"], A["album_id"], A["cover"]), *[(B["title"], None, None, None)] * 3]
+    assert get(client, "/api/my/outside", sara)["spotify"]["plays"] == 1
     lock(client, sara, on=False)
     assert get(client, "/api/history", sara) == heard
-    assert client.delete("/api/history", headers=h(sara)).json() == {"removed": 4}
+    assert client.delete("/api/history", headers=h(sara)).json() == {"removed": 4 + 1}
 
 
 def test_a_damaged_import_costs_only_its_own_line(client):

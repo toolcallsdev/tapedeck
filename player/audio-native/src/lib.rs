@@ -73,6 +73,12 @@ const DEVICE_CHECK: Duration = Duration::from_millis(700);
 /// How long a moved system default is left alone before the stream follows it: when headphones go away the default
 /// moves first, and the speakers must not start before that is known.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How many looks (one per `DEVICE_CHECK`) a newly picked speaker gets to open before the system default plays instead:
+/// one just plugged in can need a moment, one that another program holds may never open.
+const PICK_TRIES: u32 = 3;
+/// `Speakers::failed` of a picked speaker that did open. It is asked for as long as it takes: the song must not go on
+/// out loud on the default because the headphones it played on stopped answering.
+const OPENED: u32 = u32::MAX;
 
 /// How long after a pause the output stops. Apple (WWDC23 session 10233): "avoid
 /// playing silence after the user pauses audio", at most two seconds; a Mac that plays on, even silence, keeps AirPods
@@ -118,10 +124,11 @@ struct Shared {
     /// before it or the decoder sees the new `rate_epoch` and decodes the ending again at the new rate. (A seek
     /// serializes with the end mark through the producer lock.) Lock order: producer, end_lock, seek, error.
     end_lock: Mutex<()>,
-    /// The current song's decoder failed (set with its error by `fail`). Kept apart from `error`, which also
-    /// carries "no audio output device" from the output thread: that is not a failed song.
+    /// The current song's decoder failed (set with its error by `fail`).
     track_failed: AtomicBool,
     error: Mutex<Option<String>>,
+    /// There is no speaker to play on. Apart from `error`, which is the song's: only the output thread takes this back.
+    no_output: AtomicBool,
     /// The output thread, once it runs.
     out: OnceLock<Thread>,
 }
@@ -173,6 +180,7 @@ impl Shared {
             end_lock: Mutex::new(()),
             track_failed: AtomicBool::new(false),
             error: Mutex::new(None),
+            no_output: AtomicBool::new(false),
             out: OnceLock::new(),
         }
     }
@@ -218,6 +226,8 @@ struct Speakers {
     reopen: AtomicBool,
     /// The person just picked one.
     picked: AtomicBool,
+    /// How often the picked speaker was connected but would not open, up to `PICK_TRIES`, or `OPENED`.
+    failed: AtomicU32,
     /// Counts the streams opened. A left CoreAudio stream lives on (see `OpenStream`) and reports its device's end
     /// hours later: only the newest stream's error counts.
     stream: AtomicU64,
@@ -232,6 +242,7 @@ impl Speakers {
             open: Mutex::new(None),
             reopen: AtomicBool::new(false),
             picked: AtomicBool::new(false),
+            failed: AtomicU32::new(0),
             stream: AtomicU64::new(0),
             lost: Mutex::new(None),
         }
@@ -367,19 +378,16 @@ impl NativePlayer {
                         |target| watch.device(&host, target, want.is_none()),
                         |(device, config)| switch_to(&device, config, &consumer, &out_shared, &sp, &me),
                     );
-                    let mut err = out_shared.error.lock().unwrap();
                     if stream.is_none() {
                         sp.reopen.store(true, Ordering::Relaxed);
-                        if !std::mem::replace(&mut said, true) {
-                            *err = Some(NO_OUTPUT.to_owned());
+                        let trying = (1..PICK_TRIES).contains(&sp.failed.load(Ordering::Relaxed));
+                        if !trying && !std::mem::replace(&mut said, true) {
+                            out_shared.no_output.store(true, Ordering::Relaxed);
                         }
                     } else {
                         said = true;
-                        if err.as_deref() == Some(NO_OUTPUT) {
-                            *err = None;
-                        }
+                        out_shared.no_output.store(false, Ordering::Relaxed);
                     }
-                    drop(err);
                     if switched {
                         rest = Rest::default();
                     }
@@ -414,18 +422,27 @@ impl NativePlayer {
 
 /// One look at the speakers: reopen on the picked one (or the system default) when the pick changed, the
 /// default moved, or the device reported an error. The reopen request stays set until a stream really opens,
-/// so a device that is gone for a while is reopened when it comes back. Returns true when it switched.
+/// so a device that is gone for a while is reopened when it comes back. A picked one that is there but never opened in
+/// `PICK_TRIES` counts as not connected until it is picked again or was away. Returns true when it switched.
 fn speaker_check<D, S>(
     sp: &Speakers,
     available: &[String],
     default: Option<&str>,
     stream: &mut Option<S>,
-    find: impl FnOnce(&str) -> Option<D>,
-    open: impl FnOnce(D) -> Result<S, String>,
+    mut find: impl FnMut(&str) -> Option<D>,
+    mut open: impl FnMut(D) -> Result<S, String>,
 ) -> bool {
     let want = sp.want.lock().unwrap().clone();
     let forced = sp.reopen.load(Ordering::Relaxed);
-    let Some(target) = pick_device(want.as_deref(), available, default) else { return false };
+    let mut pick = want.as_deref();
+    if sp.failed.load(Ordering::Relaxed) == PICK_TRIES {
+        if want.as_ref().is_some_and(|w| available.contains(w)) {
+            pick = None;
+        } else {
+            sp.failed.store(0, Ordering::Relaxed);
+        }
+    }
+    let Some(target) = pick_device(pick, available, default) else { return false };
     if !forced && stream.is_some() && sp.open.lock().unwrap().as_ref() == Some(&target) {
         return false;
     }
@@ -435,6 +452,9 @@ fn speaker_check<D, S>(
     match open(device) {
         Ok(st) => {
             *stream = Some(st);
+            if want.as_ref() == Some(&target) {
+                sp.failed.store(OPENED, Ordering::Relaxed);
+            }
             *sp.open.lock().unwrap() = Some(target);
             sp.reopen.store(false, Ordering::Relaxed);
             true
@@ -447,6 +467,15 @@ fn speaker_check<D, S>(
             }
             *sp.open.lock().unwrap() = None;
             sp.reopen.store(true, Ordering::Relaxed);
+            let failed = sp.failed.load(Ordering::Relaxed);
+            if want.as_ref() == Some(&target) && failed < PICK_TRIES {
+                sp.failed.store(failed + 1, Ordering::Relaxed);
+                if failed + 1 == PICK_TRIES {
+                    // As if the default was picked now: leaving this one is no headphones going away.
+                    sp.picked.store(true, Ordering::Release);
+                    return speaker_check(sp, available, default, stream, find, open);
+                }
+            }
             false
         }
     }
@@ -1089,7 +1118,8 @@ impl AudioBackend for NativePlayer {
         self.shared.finished()
     }
     fn error(&self) -> Option<String> {
-        self.shared.error.lock().unwrap().clone()
+        let song = self.shared.error.lock().unwrap().clone();
+        song.or_else(|| self.shared.no_output.load(Ordering::Relaxed).then(|| NO_OUTPUT.to_owned()))
     }
     fn output_devices(&self) -> Vec<String> {
         outputs::names()
@@ -1099,6 +1129,7 @@ impl AudioBackend for NativePlayer {
     }
     fn set_output_device(&mut self, name: Option<String>) {
         *self.speakers.want.lock().unwrap() = name;
+        self.speakers.failed.store(0, Ordering::Relaxed);
         self.speakers.picked.store(true, Ordering::Release);
         self.speakers.reopen.store(true, Ordering::Relaxed);
         self.shared.wake_output();
@@ -1259,23 +1290,28 @@ mod tests {
         let both = ["Speakers", "DAC"];
         let mut stream = None;
         assert!(look(&p, &both, &mut stream, true));
-        p.set_output_device(Some("DAC".into()));
-        for _ in 0..5 {
-            look(&p, &both, &mut stream, true);
+        for again in ["a new pick", "plugged in again"] {
+            p.set_output_device(Some("DAC".into()));
+            for _ in 0..5 {
+                look(&p, &both, &mut stream, true);
+            }
+            assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+            assert!(!look(&p, &both, &mut stream, true), "the working speaker was closed for another try");
+            if again == "a new pick" {
+                p.set_output_device(Some("DAC".into()));
+            } else {
+                look(&p, &both[..1], &mut stream, false);
+            }
+            assert!(look(&p, &both, &mut stream, false), "{again}");
+            assert_eq!(stream.as_deref(), Some("DAC"));
         }
-        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
-        assert!(!look(&p, &both, &mut stream, true), "the working speaker was closed for another try");
-        p.set_output_device(Some("DAC".into()));
-        assert!(look(&p, &both, &mut stream, false));
-        assert_eq!(stream.as_deref(), Some("DAC"));
-        // The same after it was away.
+        // It played, and stops answering: no jump to the speakers, it is asked for until it is back.
         p.speakers.reopen.store(true, Ordering::Relaxed);
         for _ in 0..5 {
             look(&p, &both, &mut stream, true);
         }
-        assert_eq!(stream.as_deref(), Some("Speakers"));
-        look(&p, &both[..1], &mut stream, false);
-        look(&p, &both, &mut stream, false);
+        assert_eq!(stream, None);
+        assert!(look(&p, &both, &mut stream, false));
         assert_eq!(stream.as_deref(), Some("DAC"));
     }
 
@@ -1283,7 +1319,7 @@ mod tests {
     #[test]
     fn a_new_song_without_any_speaker_still_says_why() {
         let (mut p, _speaker) = player_and_speaker();
-        *p.shared.error.lock().unwrap() = Some(NO_OUTPUT.to_owned());
+        p.shared.no_output.store(true, Ordering::Relaxed);
         p.load("http://127.0.0.1:9/never");
         assert_eq!(p.error().as_deref(), Some(NO_OUTPUT));
     }
@@ -1387,8 +1423,8 @@ mod tests {
         s.cancel_end_unless_failed();
         assert!(s.finished(), "a rate switch after a failed song would leave playback stuck");
         s.track_failed.store(false, Ordering::Release);
-        // "No audio output device" is not a failed song: a switch when the speaker comes back still clears the end.
-        *s.error.lock().unwrap() = Some("no audio output device".into());
+        // Having no speaker is not a failed song: a switch when one comes back still clears the end.
+        s.no_output.store(true, Ordering::Relaxed);
         s.cancel_end_unless_failed();
         assert!(!s.finished());
     }

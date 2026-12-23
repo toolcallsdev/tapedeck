@@ -731,6 +731,8 @@ pub(crate) const SHORTCUTS_TIP: &str = shortcuts_tip(crate::widgets::IS_MACOS);
 pub(crate) fn play_error(e: &str) -> &'static str {
     if e.contains("502") || e.contains("403") || e.contains("refused") {
         "YouTube refused the audio for this song"
+    } else if e.contains("no audio output") {
+        "There is no speaker to play on"
     } else {
         "This song could not be loaded"
     }

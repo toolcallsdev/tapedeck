@@ -597,6 +597,15 @@ fn a_song_turned_down_leaves_what_is_still_to_come() {
     no(&mut d, "r2");
     no(&mut d, "r1");
     assert_eq!(queued(&d), ["r1", "r3"]);
+    // A song was taken out of the listening history while the mix plays: Home, and with it the mix, is asked for again.
+    let mut d = home(Size::new(1440.0, 900.0));
+    let made_again = d.app.feed.ready().cloned().unwrap();
+    let _ = d.app.update(Message::PlayShelf(0, 0));
+    let _ = d.app.update(Message::Go(Route::History));
+    assert_eq!(d.app.update(Message::HistoryChanged(Ok(()))).units(), 1, "the server is asked for Home at once");
+    let _ = d.app.update(Message::FeedLoaded(0, d.app.feed_seq, Ok(made_again)));
+    no(&mut d, "genius-mix2");
+    assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it is still known as a song of that mix");
 }
 
 /// The menu on a card closes when a playlist was picked in it, and on Escape.

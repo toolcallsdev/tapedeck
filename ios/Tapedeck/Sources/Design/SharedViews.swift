@@ -51,8 +51,9 @@ struct SongSheet: View {
                         tint: isLiked ? DS.accent : DS.text, id: "song-like", stays: true) {
                         Haptic.light()
                         liked = !isLiked
-                        guard session.demoFeed == nil, let client = session.client else { return }
-                        Task { try? await client.event(track, isLiked ? .unlike : .like) }
+                        guard session.demoFeed == nil else { return }
+                        Outbox.app.append(track, isLiked ? .unlike : .like)   // kept while there is no connection
+                        Task { await Outbox.app.flush() }
                     }
                     if ShelfQueue.playable(track) && !PlaylistsModel.shared.forbidden {
                         row("plus.circle", "Add to playlist", id: "song-add-to-playlist", stays: true) {
@@ -85,7 +86,7 @@ struct SongSheet: View {
                         Task {
                             defer { turning = false }
                             do {
-                                try await client.event(track, away ? (before == true ? .like : .unlike) : .dislike)
+                                try await Outbox.app.send(track, away ? (before == true ? .like : .unlike) : .dislike, through: client)
                             } catch {
                                 guard session.client?.token == client.token else { return }  // someone else is signed in now
                                 session.turnedDown[id] = before

@@ -259,12 +259,14 @@ final class NowPlayingModel {
         track.videoId.flatMap { likes[$0] } ?? track.liked
     }
 
-    /// Flips the heart at once and tells the server (`POST api/events`, "like" or "unlike"), as the Mac app does.
+    /// Flips the heart at once and tells the server (`POST api/events`, "like" or "unlike") through the outbox, which keeps
+    /// it while there is no connection, as it keeps the plays.
     func toggleLike(_ track: Track) {
         let was = isLiked(track)
         if let id = track.videoId { likes[id] = !was }
-        guard let session, session.demoFeed == nil, let client = session.client else { return }
-        Task { try? await client.event(track, was ? .unlike : .like) }
+        guard let session, session.demoFeed == nil else { return }
+        Outbox.app.append(track, was ? .unlike : .like)
+        Task { await Outbox.app.flush() }
     }
 
     // MARK: Sleep timer

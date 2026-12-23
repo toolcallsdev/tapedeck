@@ -145,6 +145,18 @@ public final class Outbox: @unchecked Sendable {
         }
     }
 
+    /// Sends a like, unlike or dislike straight away and throws when it can't, for a page that then takes it back. While an
+    /// older one of the same song waits here, it waits behind that one instead: the server goes by the last one it hears.
+    public func send(_ track: Track, _ event: PlayEvent, through sender: EventSender) async throws(ClientError) {
+        let opinions: [PlayEvent] = [.like, .unlike, .dislike]
+        let older: Bool = lock.withLock {
+            queue.contains { $0.account == account && $0.track.videoId == track.videoId && opinions.contains($0.event) }
+        }
+        guard older else { return try await sender.event(track, event) }
+        append(track, event)
+        await flush()
+    }
+
     /// Whether an event that failed this way may be accepted on a later try. Any other 4xx never will.
     static func retries(_ e: ClientError) -> Bool {
         switch e {

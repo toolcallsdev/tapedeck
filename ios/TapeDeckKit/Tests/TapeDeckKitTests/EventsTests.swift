@@ -245,6 +245,23 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(box.pending.map(\.track.videoId), ["a1"], "Alice's are kept")
     }
 
+    func testAnOpinionNeverOvertakesAnOlderOneOfTheSameSong() async throws {
+        let s = FakeSender([.network("offline")])
+        let box = makeBox(s)
+        box.append(song("a"), .like)
+        await box.flush()   // offline: the like waits
+        try await box.send(song("a"), .dislike, through: s)
+        XCTAssertEqual(s.sent, ["like:a", "dislike:a"], "the server goes by the last one it hears")
+        XCTAssertEqual(box.pending, [])
+
+        // Nothing of this song waits: it goes at once, and the page hears that it wasn't saved.
+        box.append(song("b"), .play)
+        s.answer([.network("offline")])
+        do { try await box.send(song("b"), .dislike, through: s); XCTFail("sent") }
+        catch { XCTAssertEqual(error, .network("offline")) }
+        XCTAssertEqual(box.pending.map(\.event), [.play])
+    }
+
     func testAnOldFileWithoutAccountsStillLoads() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("outbox-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

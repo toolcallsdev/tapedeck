@@ -162,7 +162,7 @@ struct LikesPage: View {
         }
         Task {
             do {
-                try await client.event(t, .unlike)
+                try await Outbox.app.send(t, .unlike, through: client)
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {

@@ -356,7 +356,7 @@ struct SearchPage: View {
         do {
             return SearchAll(playlists: try await client.search(ask.query, kind: "playlists", limit: 20, source: source))
         } catch ClientError.rejected {
-            // All that is refused here is the kind, by a server from before 0.6.0.
+            // All that is refused here is the kind, by a server as old as the one in 0.5.2.
             throw ClientError.rejected("Update the server to search for playlists.")
         }
     }

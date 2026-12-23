@@ -1003,6 +1003,9 @@ pub struct App {
     pub(crate) search_q: String,
     pub(crate) search_source: palette::SearchSource,
     pub(crate) include_videos: bool,
+    /// Search can ask Spotify, for playlists and for videos. A server from before the privacy settings answers with
+    /// YouTube's songs all the same, or refuses.
+    pub(crate) full_search: bool,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
     /// The search the results on screen belong to.
@@ -1419,6 +1422,7 @@ impl App {
             search_q: String::new(),
             search_source: palette::SearchSource::YouTube,
             include_videos,
+            full_search: true,
             search: Load::Idle,
             search_seq: 0,
             search_shown: 0,
@@ -1773,14 +1777,8 @@ impl App {
         self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
     }
 
-    /// Search can ask Spotify, for playlists and for videos. An older server, which sends no role, may answer with
-    /// YouTube's songs all the same, or refuse.
-    pub(crate) fn full_search(&self) -> bool {
-        self.whoami.as_ref().is_none_or(|w| w.role.is_some())
-    }
-
     pub(crate) fn search_filters(&self) -> &'static [Filter] {
-        if self.full_search() { &Filter::ALL } else { &[Filter::All, Filter::Songs, Filter::Albums, Filter::Artists] }
+        if self.full_search { &Filter::ALL } else { &[Filter::All, Filter::Songs, Filter::Albums, Filter::Artists] }
     }
 
     /// May open the admin dashboard. A server without one sends no role.
@@ -3109,6 +3107,7 @@ impl App {
                 self.permissions = Load::Idle;
                 self.rules = Load::Idle;
                 self.privacy_settings = Load::Idle;
+                self.full_search = true;
                 self.reset_taste_confirm = false;
                 self.exporting_data = false;
                 self.status = Load::Idle;
@@ -3420,22 +3419,22 @@ impl App {
                 Task::none()
             }
             Message::WhoAmILoaded(session, _) if session != self.session_gen => Task::none(),
-            Message::WhoAmILoaded(_, r) => {
+            Message::WhoAmILoaded(session, r) => {
+                let mut ask = Task::none();
                 if let Ok(w) = &r {
                     self.whoami = Some(w.clone());
-                }
-                if !self.full_search() {
-                    // Chosen on another server, or before this one was known.
-                    self.search_source = palette::SearchSource::YouTube;
-                    if self.palette.filter == Filter::Playlists {
-                        self.palette.filter = Filter::All;
+                    self.full_search |= w.role.is_some();
+                    if w.role.is_none() {
+                        // Only this tells what it can search: 0.2.2 gives its version as 0.2.1, like the ones before it.
+                        let c = self.client.clone();
+                        ask = Task::perform(async move { c.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r));
                     }
                 }
                 let picture = self.want_avatar();
                 if self.account.is_some() {
                     self.account = Some(r.map_or_else(Load::Failed, Load::Ready));
                 }
-                picture
+                Task::batch([picture, ask])
             }
             Message::SpotifyLoaded(link, r) => {
                 if self.palette.spotify.as_ref().is_some_and(|(l, _)| *l == link) {
@@ -4017,9 +4016,18 @@ impl App {
             Message::PrivacySettingsLoaded(_, r) => match r {
                 Ok(p) => {
                     self.privacy_settings = Load::Ready(p);
+                    self.full_search = true;
                     Task::none()
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
+                    if e == "not found" {
+                        a.full_search = false;
+                        // Chosen on another server, or before this one was known.
+                        a.search_source = palette::SearchSource::YouTube;
+                        if a.palette.filter == Filter::Playlists {
+                            a.palette.filter = Filter::All;
+                        }
+                    }
                     if e.contains("403") || !matches!(a.privacy_settings, Load::Ready(_)) {
                         a.privacy_settings = Load::Failed(e);
                     }
@@ -7878,7 +7886,7 @@ mod tests {
         let _ = app.view();
     }
 
-    /// A server from before 0.6.0 can't clear the taste or hand out the data: the app says so, as it does for the picture.
+    /// A server as old as the one in 0.5.2 can't clear the taste or hand out the data: the app says so, as it does for the picture.
     #[test]
     fn an_older_server_says_what_it_needs_an_update_for() {
         let (mut app, _) = test_app();

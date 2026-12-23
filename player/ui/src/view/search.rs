@@ -36,7 +36,7 @@ impl App {
             filters.iter().position(|&f| f == filter).unwrap_or(0),
             TabsLook::Chips,
         );
-        let source = self.full_search().then(|| -> El<'_> {
+        let source = self.full_search.then(|| -> El<'_> {
             w::seg(
                 SearchSource::ALL.iter().map(|&s| (s.label(), Some(Message::SearchSource(s)))).collect(),
                 SearchSource::ALL.iter().position(|&s| s == self.search_source).unwrap_or(0),

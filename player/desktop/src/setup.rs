@@ -148,7 +148,7 @@ pub struct Prepared {
     reused: bool,
     /// The build `current` pointed at before this run switched it (only set when the switch happened).
     previous: Option<String>,
-    /// The new runtime failed its import check; the previous one is still in place (F8).
+    /// The new runtime didn't unpack, failed its import check or never answered; the previous one is still in place (F8).
     upgrade_failed: bool,
 }
 
@@ -453,6 +453,12 @@ fn onboarded_marker(p: &Paths) -> PathBuf {
     p.support.join("onboarded.v1")
 }
 
+/// Written while the app uses a server the person runs themselves (F4), so the next launch waits for that one to answer
+/// before it installs ours.
+fn own_server_marker(p: &Paths) -> PathBuf {
+    p.support.join("own-server")
+}
+
 /// Written on "Get started" and removed when steps 3 to 6 open: a first run that quit in between (during the account
 /// step, or before the server answered) picks the onboarding up again on the next launch. An install that never
 /// started an onboarding has none, so it is never sent through one.
@@ -475,36 +481,51 @@ fn prepare(
 ) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
     let env_text = std::fs::read_to_string(&p.env).ok();
-    let lib = library
-        .or_else(|| env_text.as_deref().and_then(local::library_of))
-        .unwrap_or_else(|| home.join("Music/Tapedeck"));
+    let saved = env_text.as_deref().and_then(|t| local::library_of(t, &home));
+    let lib = library.or_else(|| saved.clone()).unwrap_or_else(|| home.join("Music/Tapedeck"));
     let mut port = local::port(&p);
-    // Health first: on Windows the service's state comes from PowerShell, which costs seconds.
-    if !(local::healthy(port) && local::is_loaded()) {
-        match local::port_state(port) {
-            PortState::Free => {}
-            // Another program holds the port: move to the next free one instead of asking the user to quit it.
-            PortState::Other => port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?,
-            PortState::Tapedeck => {
-                // F4: a hand-made server for the same env file: use it and install nothing.
-                let token = env_text.as_deref().and_then(local::owner_token);
-                if !local::is_loaded() && token.is_some_and(|t| local::token_works(port, &t)) {
-                    local::save_port(&p, port).map_err(|e| fail(e.into()))?;
-                    local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
-                    // Nothing of ours will run: stop the unpack instead of leaving its runtime staged.
-                    if let Some(u) = &unpack {
-                        u.discard();
-                    }
-                    return Ok(Prepared { reused: true, ..Default::default() });
+    // The person's own server may still be starting: the app reopened at login, or the server is being upgraded.
+    if own_server_marker(&p).exists() {
+        let _ = local::wait_healthy(port, HEALTH_BUDGET);
+    }
+    let (was, mut moved) = (port, false);
+    match local::port_state(port) {
+        PortState::Free => {}
+        // Our service's own process has it. That the service is loaded is not enough: it stays loaded while it fails to
+        // start every 10 s because someone else's server has the port.
+        _ if local::managed_listener(port) => {}
+        // Another program holds the port: move to the next free one instead of asking the user to quit it.
+        PortState::Other => {
+            port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
+            // On a first run nothing was ours yet, so an address that leads to that port isn't either.
+            moved = local::read_mode(&p) == Some(Mode::Local);
+        }
+        PortState::Tapedeck => {
+            local::bootout_and_wait(&p).map_err(fail)?;
+            // F4: a hand-made server for the same env file: use it and install nothing.
+            if local::hand_made(&p) {
+                local::save_port(&p, port).map_err(|e| fail(e.into()))?;
+                local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
+                // Nothing of ours will run: stop the unpack instead of leaving its runtime staged.
+                if let Some(u) = &unpack {
+                    u.discard();
                 }
-                if !local::is_loaded() {
-                    port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
-                }
+                return Ok(Prepared { reused: true, ..Default::default() });
             }
+            // An address that leads to this port stays: it may well be the other Tapedeck's.
+            port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
         }
     }
     local::save_port(&p, port).map_err(|e| fail(e.into()))?;
-    std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
+    if moved && let Some(cli) = aw::cli() {
+        std::thread::spawn(move || aw::follow(&cli, was, port)); // Tailscale can take half a minute when it hangs
+    }
+    // A folder already in use may be on a drive that isn't connected now. Only downloads need it, and the server copes.
+    if let Err(e) = std::fs::create_dir_all(&lib)
+        && saved.as_ref() != Some(&lib)
+    {
+        return Err(fail(e.into()));
+    }
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
     let installed = std::fs::read_to_string(local::runtime_dir(&p).join("RUNTIME.json")).ok();
@@ -530,7 +551,11 @@ fn prepare(
     };
     match staged.and_then(|s| local::activate_runtime(&p, &s)) {
         Ok(()) => Ok(Prepared { previous, ..Default::default() }),
-        Err(LocalError::Runtime(_)) if previous.is_some() => Ok(Prepared { upgrade_failed: true, ..Default::default() }),
+        // Whatever went wrong (a failed check, a full disk), the installed server is still the current one: go on with it.
+        Err(e) if previous.is_some() && local::current_build(&p) == previous && local::runtime_dir(&p).is_dir() => {
+            eprintln!("setup: the server stays on the previous version: {e}");
+            Ok(Prepared { upgrade_failed: true, ..Default::default() })
+        }
         Err(e) => Err(fail(e)),
     }
 }
@@ -539,35 +564,55 @@ fn prepare(
 /// when this user's process (our launchd job, when it runs) is the one listening; otherwise F3.
 fn start(p: Paths, prep: Prepared) -> Result<Prepared, Fault> {
     let port = local::port(&p);
-    let prep = start_server(p, prep)?;
+    let prep = start_server(&p, prep)?;
+    let marker = own_server_marker(&p);
+    if prep.reused {
+        let _ = std::fs::write(marker, "");
+        // A service of ours from an earlier launch would fight theirs over the port at the next login.
+        if p.service.is_file()
+            && let Err(e) = local::remove_service(&p)
+        {
+            eprintln!("setup: couldn't remove the unused service: {e}");
+        }
+    } else {
+        let _ = std::fs::remove_file(marker);
+    }
     if local::token_target_ok(port) { Ok(prep) } else { Err(Fault::PortBusy) }
 }
 
 /// Rolls back to the previous runtime when a fresh upgrade never answers (F8).
-fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
+fn start_server(p: &Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     if prep.reused {
         return Ok(prep);
     }
-    local::init_tokens(&p).map_err(|e| Fault::Failed(e.to_string()))?;
-    let launch = |p: &Paths| -> Result<(), Fault> {
-        if local::healthy(local::port(p)) && local::is_loaded() {
-            return Ok(());
+    local::init_tokens(p).map_err(|e| Fault::Failed(e.to_string()))?;
+    // Ok(true): the person's own server came back while the runtime unpacked (F4).
+    let launch = || -> Result<bool, Fault> {
+        let port = local::port(p);
+        if local::healthy(port) && local::managed_listener(port) {
+            return Ok(false);
         }
         match local::bootstrap(p) {
             Ok(()) => {}
+            Err(LocalError::HandMade) => return Ok(true),
             Err(LocalError::Service { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
-        local::wait_healthy(local::port(p), HEALTH_BUDGET)
+        local::wait_healthy(port, HEALTH_BUDGET)
+            .map(|()| false)
             .map_err(|_| if local::is_disabled() { Fault::SwitchedOff } else { Fault::Stopped })
     };
-    match launch(&p) {
-        Ok(()) => Ok(prep),
+    match launch() {
+        Ok(reused) => {
+            prep.reused = reused;
+            Ok(prep)
+        }
         Err(Fault::Stopped) if prep.previous.is_some() => {
             let prev = prep.previous.take().unwrap_or_default();
-            local::point_current(&p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
-            local::bootout_and_wait(&p).map_err(|e| Fault::Failed(e.to_string()))?;
-            launch(&p)?;
+            // Stopped first: Windows can't move the folder of a running server.
+            local::bootout_and_wait(p).map_err(|e| Fault::Failed(e.to_string()))?;
+            local::point_current(p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
+            prep.reused = launch()?;
             prep.upgrade_failed = true;
             Ok(prep)
         }
@@ -675,7 +720,7 @@ impl Setup {
             Some(Mode::Remote) => Task::none(),
             None if signed_in => Task::none(),
             None => {
-                let existing = std::fs::read_to_string(&s.p.env).ok().as_deref().and_then(local::library_of);
+                let existing = std::fs::read_to_string(&s.p.env).ok().and_then(|t| local::library_of(&t, &s.home));
                 s.stage = Stage::Choose(Choice {
                     local: true,
                     folder: s.home.join("Music/Tapedeck"),
@@ -720,6 +765,13 @@ impl Setup {
     /// This Mac runs the server: a local install, or the harness's dev server.
     fn local(&self) -> bool {
         self.mode == Some(Mode::Local) || self.dev_server.is_some()
+    }
+
+    /// The music comes over this computer's own way to YouTube: its server runs here (or is being set up) without a proxy.
+    /// A server elsewhere, or one with a proxy, can reach YouTube when this computer can't.
+    fn needs_internet(&self) -> bool {
+        let env = std::fs::read_to_string(&self.p.env).unwrap_or_default();
+        (self.local() || !self.stage_is_off()) && !local::has_proxy(&env)
     }
 
     /// Hold or release the power assertion to match the setting and the server, then update the menu's status row.
@@ -936,7 +988,7 @@ impl Setup {
                     self.mode = Some(Mode::Remote);
                     self.stage = Stage::Off;
                     self.welcomed = false;
-                    // The runtime unpacked in the background is not needed: stop it, or Trash what it staged.
+                    // The runtime unpacked in the background is not needed: stop it, or delete what it staged.
                     if let Some(u) = self.unpack.take() {
                         u.discard();
                     }
@@ -1112,12 +1164,13 @@ impl Setup {
                 let dev = self.dev_server.is_some();
                 let read_power = cfg!(target_os = "macos") && (self.panel || self.polls.is_multiple_of(4)); // polls are 15 s apart: about once a minute
                 self.polls = self.polls.wrapping_add(1);
+                let ask = self.needs_internet(); // where YouTube is blocked the answer takes 3 s and more
                 blocking(move || {
                     let healthy = watch.then(|| local::healthy(port));
                     let disabled = !dev && healthy == Some(false) && local::is_disabled();
                     let token = dev_token.or_else(|| std::fs::read_to_string(&env).ok().as_deref().and_then(local::owner_token));
                     let devices = token.filter(|_| healthy == Some(true)).and_then(|t| local::listening_devices(port, &t, dev));
-                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
+                    Msg::Polled { healthy, online: !ask || local::online(), disabled, lan: local::lan_address(port), devices, power: read_power.then(awake::power) }
                 })
                 .map(|m| {
                     m.unwrap_or(Msg::Polled {
@@ -1132,7 +1185,7 @@ impl Setup {
             }
             Msg::Polled { healthy, online, disabled, lan, devices, power } => {
                 self.polling = false;
-                self.offline = !online;
+                self.offline = !online && self.needs_internet();
                 // The onboarding's phone step and its QR code use the same address.
                 app.set_lan_address(if self.mode == Some(Mode::Local) { lan.clone() } else { None });
                 self.lan = lan;
@@ -2291,9 +2344,341 @@ mod tests {
         assert!(!again.dir.exists());
     }
 
+    /// The runtime an older app installed (written by hand: activate_runtime would talk to the service manager).
+    #[cfg(unix)]
+    fn installed_runtime(p: &Paths, build: &str) {
+        let dir = p.runtime.parent().unwrap().join(format!("{build}-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("RUNTIME.json"), format!(r#"{{"version":"0.1.0","build":"{build}","arch":"test"}}"#)).unwrap();
+        local::point_current(p, &format!("{build}-test")).unwrap();
+    }
+
+    /// An env file with both tokens, so nothing here starts Python to make them.
+    #[cfg(unix)]
+    fn write_tokens(p: &Paths) {
+        std::fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        std::fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-0123456789\nTAPEDECK_AGENT_TOKEN=agent-token-0123456789\n").unwrap();
+    }
+
+    /// A Tapedeck server that is not our service; it goes away when dropped.
+    #[cfg(unix)]
+    struct OtherServer {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for OtherServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    /// Answers on the first free port of `ports` (each test has its own); takes the owner token when `for_us`.
+    #[cfg(unix)]
+    fn other_server(mut ports: std::ops::RangeInclusive<u16>, for_us: bool) -> OtherServer {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = ports.find_map(|n| std::net::TcpListener::bind(("127.0.0.1", n)).ok()).expect("a free port");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0u8; 512]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let refused = !for_us && String::from_utf8_lossy(&req).contains("/api/whoami");
+                let status = if refused { "401 Unauthorized" } else { "200 OK" };
+                let _ = s.write_all(format!("HTTP/1.0 {status}\r\n\r\n{{\"ok\":true,\"name\":\"tapedeck\"}}").as_bytes());
+            }
+        });
+        OtherServer { port, stop, thread: Some(thread) }
+    }
+
+    /// The person's own server came up while the app unpacked its runtime (`prepare` had found the port free): the app
+    /// uses it and installs no service next to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_already_answers_gets_no_second_one_next_to_it() {
+        if local::is_loaded() {
+            return; // a developer's computer that runs the real service
+        }
+        let (home, _) = fake_bundle("own-server-is-back");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let theirs = other_server(4553..=4555, true);
+        local::save_port(&p, theirs.port).unwrap();
+        // No runtime is unpacked in this home, so installing a service stops before launchd or systemd hears of it.
+        let started = start(p.clone(), Prepared::default());
+        assert!(matches!(&started, Ok(prep) if prep.reused), "the app tried to start a second server: {started:?}");
+        assert!(!p.service.exists());
+    }
+
+    /// The app has used the person's own server before, and opens again while that one is still starting (after a
+    /// restart of the computer, or during an upgrade): it waits for it instead of installing its own.
+    #[cfg(unix)]
+    #[test]
+    fn setup_waits_for_the_server_the_person_runs() {
+        if local::is_loaded() {
+            return; // a developer's computer that runs the real service
+        }
+        let (home, res) = fake_bundle("own-server-starts-late");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let theirs = other_server(4550..=4552, true);
+        let port = theirs.port;
+        local::save_port(&p, port).unwrap();
+        let prep = prepare(p.clone(), home.clone(), None, Some(res.clone()), None).unwrap();
+        assert!(start(p.clone(), prep).unwrap().reused, "their server is used");
+        drop(theirs);
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            other_server(port..=port, true)
+        });
+        let prep = prepare(p.clone(), home, None, Some(res), None);
+        let _theirs = back.join().unwrap();
+        assert!(matches!(&prep, Ok(prep) if prep.reused), "{prep:?}");
+        assert!(!p.runtime.exists(), "no server of ours was installed");
+    }
+
+    /// Runs `test` again in a process of its own and checks that it passes there: a stand-in command needs an
+    /// environment that the other tests, which run at the same time, must not see. True in that process.
+    #[cfg(unix)]
+    fn in_own_process(test: &str, var: &str, value: &std::ffi::OsStr) -> bool {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("setup::tests::{test}"), "--nocapture"])
+            .env(MARK, "1")
+            .env(var, value)
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        false
+    }
+
+    /// A folder of its own for `test`, with `text` as the shell script `name` in it.
+    #[cfg(unix)]
+    fn stand_in(test: &str, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{test}-bin", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// `in_own_process` with a stand-in `systemctl`: our service is loaded but has no process (its port is taken, so
+    /// it starts again every 10 s) until it is stopped. Linux only: `launchctl` is not looked up on PATH.
+    #[cfg(target_os = "linux")]
+    fn with_a_failing_service(test: &str) -> bool {
+        let sh = "#!/bin/sh\nstate=\"${0%/*}/state\"\ncase \"$2\" in\nis-active) cat \"$state\";;\nstop) echo inactive > \"$state\";;\nesac\n";
+        let dir = stand_in(test, "systemctl", sh);
+        std::fs::write(dir.join("state"), "activating\n").unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        in_own_process(test, "PATH", path.as_ref())
+    }
+
+    /// An earlier launch installed our service next to the person's own server, where it only fails over and over.
+    /// Setup takes it away and uses theirs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn our_failing_service_makes_way_for_the_server_the_person_runs() {
+        if !with_a_failing_service("our_failing_service_makes_way_for_the_server_the_person_runs") {
+            return;
+        }
+        let (home, _) = fake_bundle("own-server-and-ours");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        installed_runtime(&p, "t1");
+        std::fs::create_dir_all(p.service.parent().unwrap()).unwrap();
+        std::fs::write(&p.service, "[Service]\n").unwrap();
+        let theirs = other_server(4547..=4549, true);
+        local::save_port(&p, theirs.port).unwrap();
+        assert!(local::is_loaded(), "the stand-in systemctl is in use");
+        let prep = prepare(p.clone(), home, None, None, None).unwrap();
+        let prep = start(p.clone(), prep).unwrap();
+        assert!(prep.reused, "their server is used");
+        assert_eq!(local::port(&p), theirs.port);
+        assert!(!local::is_loaded() && !p.service.exists(), "ours would fight it over the port again at the next login");
+    }
+
+    /// Two people share the computer and both apps saved the same port. The other person's server has it now, and
+    /// ours is loaded but only fails to start: ours moves to the next free port. (A test can't run a server as another
+    /// user; one that refuses our token takes the same way.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn our_server_moves_when_another_persons_has_its_port() {
+        if !with_a_failing_service("our_server_moves_when_another_persons_has_its_port") {
+            return;
+        }
+        let (home, _) = fake_bundle("shared-computer");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        installed_runtime(&p, "t1");
+        let theirs = other_server(4544..=4546, false);
+        local::save_port(&p, theirs.port).unwrap();
+        assert!(local::is_loaded(), "the stand-in systemctl is in use");
+        let prep = prepare(p.clone(), home, None, None, None).unwrap();
+        assert!(!prep.reused, "it isn't this person's server");
+        assert_ne!(local::port(&p), theirs.port, "every try would end in the same \"port in use\" card");
+    }
+
+    /// The new version's server can't be unpacked (a full disk, an archive that can't be read). The old one is still
+    /// installed, so the app opens with it and says so, as it does when the new one fails its check (F8).
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_unpack_keeps_the_server_that_works() {
+        let (home, _) = fake_bundle_build("full-disk-old", "t1");
+        let p = local::paths(&home);
+        installed_runtime(&p, "t1");
+        local::save_port(&p, 4560).unwrap(); // not the default: a developer's own server may answer there
+        let (_, res) = fake_bundle_build("full-disk-new", "t2");
+        let (archive, _) = local::runtime_files(&res, std::env::consts::ARCH).unwrap();
+        std::fs::write(archive, vec![7u8; 1000]).unwrap(); // the unpack fails with the kind of error a full disk gives
+        let r = prepare(p.clone(), home, None, Some(res), None);
+        assert_eq!(local::current_build(&p).as_deref(), Some("t1-test"), "the old server is still the one in use");
+        assert!(matches!(&r, Ok(prep) if prep.upgrade_failed), "the app stops at the setup screen: {r:?}");
+    }
+
+    /// Listen anywhere's address (here a public one) belongs to our server: it follows the server to another port, and
+    /// goes when the server is removed. It would show whatever program uses the old port next.
+    #[cfg(unix)]
+    #[test]
+    fn the_secure_address_follows_the_server_and_goes_with_it() {
+        let sh = "#!/bin/sh\nhere=\"${0%/*}\"\necho \"$*\" >> \"$here/calls\"\nif [ \"$1 $2\" = 'serve status' ]; then cat \"$here/serve.json\"; fi\n";
+        let test = "the_secure_address_follows_the_server_and_goes_with_it";
+        let cli = stand_in(test, "tailscale", sh).join("tailscale");
+        if !in_own_process(test, "TAPEDECK_TAILSCALE", cli.as_os_str()) || local::is_loaded() {
+            return; // (loaded: a developer's computer that runs the real service, which uninstall() would stop)
+        }
+        let dir = PathBuf::from(std::env::var_os("TAPEDECK_TAILSCALE").unwrap()).parent().unwrap().to_path_buf();
+        let serving = |port: u16| {
+            let json = format!(
+                r#"{{"TCP":{{"443":{{"HTTPS":true}}}},"Web":{{"m.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"m.ts.net:443":true}}}}"#
+            );
+            std::fs::write(dir.join("serve.json"), json).unwrap();
+        };
+        let asked = |want: &str| std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().any(|l| l == want);
+        let (home, _) = fake_bundle("secure-address");
+        let p = local::paths(&home);
+        installed_runtime(&p, "t1");
+        local::write_mode(&p, Mode::Local).unwrap();
+        // Another program took the port our server had. It accepts and hangs up, so it isn't a Tapedeck.
+        let other = (4556..=4559u16).find_map(|n| std::net::TcpListener::bind(("127.0.0.1", n)).ok()).expect("a free port");
+        let was = other.local_addr().unwrap().port();
+        std::thread::spawn(move || other.incoming().for_each(drop));
+        local::save_port(&p, was).unwrap();
+        serving(was);
+        prepare(p.clone(), home, None, None, None).unwrap();
+        let now = local::port(&p);
+        assert_ne!(now, was, "the server moves to a free port");
+        let follow = format!("funnel --bg --https=443 http://127.0.0.1:{now}");
+        let t0 = Instant::now();
+        while !asked(&follow) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50)); // it runs on a thread of its own
+        }
+        let followed = asked(&follow);
+
+        serving(now);
+        // A server the person runs by hand still answers behind the address: it isn't ours to turn off.
+        let theirs = other_server(now..=now, true);
+        local::uninstall(&p, false).unwrap();
+        let kept = !asked("serve --https=443 off");
+        drop(theirs);
+        local::save_port(&p, now).unwrap();
+        local::uninstall(&p, false).unwrap();
+        let off = asked("serve --https=443 off");
+        assert_eq!((followed, kept, off), (true, true, true), "(followed, kept for a server that still runs, turned off)");
+    }
+
     fn test_app() -> App {
         let session = tapedeck_ui::Session { base: "http://127.0.0.1:9".into(), token: "t".into() };
         App::new("http://127.0.0.1:9", Box::new(crate::EnvSession(session)), Box::new(crate::NoAudio("test".into()))).0
+    }
+
+    /// A temporary home whose settings file holds `env`.
+    fn home_with_env(name: &str, env: &str) -> (Paths, PathBuf) {
+        let home = std::env::temp_dir().join(format!("tapedeck-setup-test-{}-{name}", std::process::id()));
+        let p = local::paths(&home);
+        std::fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        std::fs::write(&p.env, env).unwrap();
+        local::save_port(&p, 4560).unwrap(); // not the default: a developer's own server may answer there
+        (p, home)
+    }
+
+    /// "You're offline" is about this computer's own way to YouTube. Only a server on this computer goes that way, and
+    /// one with a proxy doesn't either.
+    #[test]
+    fn the_offline_banner_is_only_for_a_server_that_uses_this_computers_own_internet() {
+        let no_way_to_youtube =
+            || Msg::Polled { healthy: None, online: false, disabled: false, lan: None, devices: None, power: None };
+        let mut app = test_app();
+        let (p, home) = home_with_env("offline", "TAPEDECK_PROXY=http://127.0.0.1:8080\n");
+        let (mut s, _) = Setup::boot_at(home.clone(), None, true, true);
+        for (mode, who) in [(Some(Mode::Remote), "a server elsewhere"), (None, "one signed in to on the login page"), (Some(Mode::Local), "a proxy")] {
+            s.mode = mode;
+            let _ = s.update(no_way_to_youtube(), &mut app);
+            assert!(!s.offline, "{who}: the music plays, and the banner says it can't");
+        }
+        std::fs::write(&p.env, "# TAPEDECK_PROXY=\n").unwrap();
+        let _ = s.update(no_way_to_youtube(), &mut app);
+        assert!(s.offline, "this computer's own server without a proxy");
+        let (mut first_run, _) = Setup::boot_at(home, None, false, false);
+        let _ = first_run.update(no_way_to_youtube(), &mut app);
+        assert!(first_run.offline, "the first screen");
+    }
+
+    /// The settings file that ships for the command line says `~/Music/navidrome`. The server reads `~` as the home
+    /// folder, so the app must too: a Mac app runs in `/`, where it can't make a folder named "~".
+    #[test]
+    fn a_music_folder_written_with_a_tilde_is_in_the_home_folder() {
+        let env = "TAPEDECK_LIBRARY=~/Music/navidrome\n";
+        let (p, home) = home_with_env("tilde", env);
+        let music = home.join("Music/navidrome");
+        let (s, _) = Setup::boot_at(home.clone(), None, false, false);
+        let Stage::Choose(c) = &s.stage else { panic!("the first screen is up") };
+        assert_eq!(c.existing.as_deref(), Some(music.as_path()), "the folder \"Get started\" uses");
+        if cfg!(windows) {
+            assert_eq!(local::library_of("TAPEDECK_LIBRARY=~\\Music\\navidrome", &home), Some(music.clone()));
+        }
+        // Later launches read the file themselves. This copy has no server inside, so setup stops after the folder.
+        assert!(prepare(p.clone(), home, None, None, None).is_err());
+        assert!(music.is_dir());
+        assert!(std::fs::read_to_string(&p.env).unwrap().starts_with(env), "their own line stays as they wrote it");
+    }
+
+    /// Setup runs again after an update. The drive with the music folder may not be connected just then: only downloads
+    /// need it. A folder picked on the first screen that can't be made is still an error.
+    #[test]
+    fn an_installed_app_starts_without_the_drive_its_music_is_on() {
+        let (p, home) = home_with_env("no-drive", "");
+        let drives = home.join("drives");
+        std::fs::write(&drives, "a file, so no folder can be made below it").unwrap();
+        let music = drives.join("USB").join("Music");
+        let r = prepare(p.clone(), home.clone(), Some(music.clone()), None, None);
+        assert!(matches!(&r, Err(Fault::Failed(m)) if m.starts_with("file error")), "a first run: {r:?}");
+        std::fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\n", music.display())).unwrap();
+        std::fs::create_dir_all(&p.runtime).unwrap();
+        std::fs::write(p.runtime.join("RUNTIME.json"), r#"{"version":"0.6.0","build":"t1","arch":"test"}"#).unwrap();
+        let r = prepare(p, home, None, None, None);
+        assert!(r.is_ok(), "the app stops at the setup screen: {r:?}");
     }
 
     /// A first run (it began on the welcome) goes from sign-in to the onboarding's taste step, and writes the

@@ -4623,7 +4623,8 @@ impl App {
                     if let Some(n) = &mut self.not_for_me {
                         n.feed = None;
                     }
-                    if matches!(self.route, Route::Discover | Route::Shelf(_)) { self.load_feed(false) } else { Task::none() }
+                    // On any page: "Don't recommend this" knows the mix that plays by it.
+                    self.load_feed(false)
                 }
                 // Show the server's list again, and say why the change did not stick.
                 Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
@@ -8810,13 +8811,14 @@ mod tests {
             let _ = app.update(Message::Go(Route::History));
             let now = crate::when::now_secs();
             let _ = app.update(Message::HistoryLoaded(0, Ok(vec![entry(2, now), entry(1, now - 1.0)])));
+            let older = app.feed_seq;
             for m in change {
                 let _ = app.update(m);
             }
             let _ = app.update(Message::HistoryChanged(Ok(())));
             assert!(app.feed.ready().is_none(), "{page:?}: Home still holds them");
             // Neither the answer to an older request brings them back, nor Undo of "Don't recommend this".
-            let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(played("old"))));
+            let _ = app.update(Message::FeedLoaded(0, older, Ok(played("old"))));
             let _ = app.update(Message::NotForMeUndo);
             assert!(app.feed.ready().is_none(), "{page:?}: they came back");
             let _ = app.update(Message::Back);

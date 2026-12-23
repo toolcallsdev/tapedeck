@@ -658,6 +658,32 @@ def test_the_check_for_jams_draws_only_what_is_new():
     assert got == [0, 1, 0, 1, 0]
 
 
+@pytest.mark.parametrize(("link", "opens"), [
+    ("#/play/dQw4w9WgXcQ", {"jam": False, "plays": "The song of the link", "following": False, "offered": "Maya's jam"}),
+    ("#/listen-along/sara?token=t.t.t&origin=https%3A%2F%2Fthebackrooms.app", {"jam": False, "plays": None, "following": True, "offered": "Maya's jam"}),
+    (None, {"jam": True, "plays": None, "following": False, "offered": None}),  # a reload: straight back in
+], ids=["a song", "listen along", "no link"])
+def test_a_link_opens_although_you_are_in_a_jam_on_another_device(link, opens):
+    got = run("""
+    const audio = Object.assign(new EventTarget(), { duration: NaN, paused: true, play: async () => {}, pause() {} });
+    const TOKEN = "maya", P = { i: -1 }, SOCIAL = { invites: [], elsewhere: null }, jamChanged = () => {}, newChoice = () => {};
+    jam.enter = () => { jam.on = true; };
+    let track, plays = null;  // the server knows its jams; the song it asks YouTube Music for
+    const api = (path, { signal } = {}) => (path === "/api/jams" ? Promise.resolve({ jam: { name: "Maya's jam" }, invites: [] })
+      : new Promise((yes, no) => { track = () => yes({ video_id: "dQw4w9WgXcQ", title: "The song of the link" }); signal.addEventListener("abort", () => no(new Error("aborted"))); }));
+    globalThis.fetch = () => new Promise(() => {});  // the Backrooms: the stream is open, nothing said yet
+    """ + APP.with_name("handoff.js").read_text() + fn("enterJam", "social.js") + fn("loadJams", "social.js") + """
+    const handoff = createHandoff({ audio, api, cue(t) { P.i = 0; plays = t.title; }, status() {}, notify() {} });
+    (async () => {
+      const link = """ + json.dumps(link) + """;
+      if (link) handoff.open(link);  // as route() does at the start, just before the jams are asked for
+      await loadJams(true);
+      if (track) track();
+      setTimeout(() => { console.log(JSON.stringify({ jam: jam.on, plays, following: handoff.following, offered: (SOCIAL.elsewhere || {}).name || null })); process.exit(0); });
+    })();""")
+    assert got == opens
+
+
 # A long list plays and this browser has none of its covers. `asks` holds the covers being fetched, `land` answers them all.
 COVERS = """
 const asks = [], shows = new Set(), coverSeen = { observe() {}, unobserve() {} }, coverShown = { observe: (img) => shows.add(img), unobserve: (img) => shows.delete(img) };

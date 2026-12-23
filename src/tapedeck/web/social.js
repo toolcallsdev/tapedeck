@@ -371,8 +371,8 @@ async function loadJams(first = false) {
     if (TOKEN !== asked) return;
     const was = news();
     SOCIAL.invites = got.invites || [];
-    // Back after a reload: straight in. With something else on, or a jam begun on another device: ask first.
-    if (!jam.on) { if (got.jam && first && P.i < 0) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
+    // Back after a reload: straight in. With something else on, or on its way (a link was opened), or a jam begun on another device: ask first.
+    if (!jam.on) { if (got.jam && first && P.i < 0 && !handoff.on) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
     if (first || news() !== was) jamChanged();  // asked every 10 s: with nothing new, the page is left alone
   } catch { /* an older server: no jams */ }
 }

@@ -8,7 +8,7 @@ use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, button, column, container, qr_code, row, text_input};
 use iced::{Length, Padding};
-use tapedeck_core::Track;
+use tapedeck_core::{ImportStarted, Track};
 
 fn om(m: Msg) -> Message {
     Message::Onboard(m)
@@ -188,17 +188,11 @@ impl App {
             None => None,
             Some(Load::Loading | Load::Idle) => Some(w::t("Reading the playlist…", th::SECONDARY, th::TEXT_2).into()),
             Some(Load::Failed(e)) => Some(w::t(e.clone(), th::SECONDARY, th::DANGER).into()),
-            Some(Load::Ready(_)) => o.import_progress().map(|(n, total, done)| {
+            Some(Load::Ready(s)) => o.import_progress().map(|(n, total, done)| {
                 let missed = o.playlist.as_ref().map_or(0, |p| p.missed.len());
                 let head = if done { "All done" } else { "Matching songs…" };
                 let frac = if total == 0 { 0.0 } else { n as f32 / total as f32 };
-                let foot = if !done {
-                    "It keeps going if you continue.".to_owned()
-                } else if missed > 0 {
-                    format!("{missed} of them aren't in the catalog; the rest are in your playlist.")
-                } else {
-                    "Every song is in your playlist.".to_owned()
-                };
+                let foot = if done { finished_line(s, missed) } else { "It keeps going if you continue.".to_owned() };
                 column![
                     row![w::t(head, th::SECONDARY, th::TEXT), Space::new().width(Length::Fill), w::t(format!("{n} of {total}"), th::NUM, th::TEXT_2)]
                         .align_y(iced::Center),
@@ -465,6 +459,16 @@ impl App {
             .style(|_| container::Style { background: Some(th::BASE.into()), ..Default::default() })
             .into()
     }
+}
+
+/// What a finished import brought over, and why that isn't the whole playlist.
+fn finished_line(s: &ImportStarted, missed: usize) -> String {
+    let line = match missed {
+        0 if s.truncated => format!("The first {} songs are in your playlist.", super::profile::grouped(s.total.into())),
+        0 => "Every song is in your playlist.".to_owned(),
+        n => format!("{n} of them aren't in the catalog; the rest are in your playlist."),
+    };
+    if s.truncated { format!("{line} {}", super::playlists::truncated_line(s.source.as_deref())) } else { line }
 }
 
 /// A 4 px rail filled `frac` of the way in the accent (import progress).

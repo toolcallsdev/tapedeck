@@ -677,6 +677,30 @@ fn a_link_refused_after_continue_is_said() {
     }
 }
 
+/// Spotify shows an app without an account the first 100 songs of a playlist: the welcome doesn't call that every song, and
+/// the playlist's page says it too, like for one imported from the search pane.
+#[test]
+fn a_cut_off_playlist_from_the_welcome_says_so() {
+    let mut d = Drive::new(Size::new(980.0, 660.0));
+    let _ = d.app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+    let _ = d.app.update(Message::Onboard(Ob::Link(LINK.into())));
+    let _ = d.app.update(Message::Onboard(Ob::Import));
+    let _ = d.app.update(answer(&d.app, Ob::Imported(Ok(started("td-1", 100, true)))));
+    for (missed, line) in [
+        (0, "The first 100 songs are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+        (2, "2 of them aren't in the catalog; the rest are in your playlist. Spotify shows only the first 100 songs to apps without an account."),
+    ] {
+        let _ = d.app.update(answer(&d.app, Ob::PlaylistLoaded(Ok(my_list("td-1", "ready", 100 - missed, missed)))));
+        d.frame();
+        d.shot(&format!("cut-off-{missed}"));
+        assert_eq!(d.find(line).len(), 1, "{line}");
+    }
+    let _ = d.app.update(Message::Onboard(Ob::Finish));
+    let _ = d.app.update(Message::Go(Route::MyPlaylist("td-1".into())));
+    let _ = d.app.update(page(&d.app, "td-1", Ok(my_list("td-1", "ready", 100, 0))));
+    assert_eq!(d.app.playlist_notes(), [Note::Truncated]);
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {

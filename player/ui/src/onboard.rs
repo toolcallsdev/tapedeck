@@ -260,7 +260,10 @@ impl App {
             let open = self.onboarding.as_ref().is_some_and(|o| o.id == from);
             let import = match &*m {
                 Msg::Imported(_) if self.client.token().is_none() => Task::none(),
-                Msg::Imported(Ok(_)) => self.reload_playlists(),
+                Msg::Imported(Ok(s)) => {
+                    self.imports.insert(s.id.clone(), s.clone()); // its page says what was left out
+                    self.reload_playlists()
+                }
                 Msg::Imported(Err(e)) if !open => self.toast(cant_import(e)),
                 _ => Task::none(),
             };

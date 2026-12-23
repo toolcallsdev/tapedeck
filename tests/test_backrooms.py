@@ -1,4 +1,5 @@
 """The account's Backrooms link: the Mac app hands it to the server, and any device on the account shows."""
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -258,3 +259,18 @@ def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire)
     wire.code = 503
     got = client.delete("/api/backrooms?end=1", headers=H).json()
     assert (got["connected"], got["ended"]) == (False, False), "the page can say that one step is left"
+
+
+def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client, wire):
+    """A laptop's tab reports its paused song when it comes to the front, while the phone plays on."""
+    other = {**SONG, "video_id": "M7lc1UVf-VE", "title": "Other", "paused": True}
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    assert now(client, other).json() == {"shared": False}
+    assert [b["title"] for _, _, _, b in wire.calls] == ["Never Gonna"]
+    assert backrooms.tick(clock=time.monotonic() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
+    now(client, {**SONG, "paused": True})
+    now(client, other)
+    assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"
+    now(client, {**SONG, "position_ms": 200000})
+    assert now(client, other).json() == {"shared": True}, "nor after the song has ended"

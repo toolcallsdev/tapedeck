@@ -165,7 +165,7 @@ LIBRARY = """
 let TOKEN = "t", answers = [], timerId = 0;
 const timers = new Map();
 const LIB = { filter: "playlists" }, GONE = new Map(), SOCIAL = { withMe: [] }, asked = [];
-const document = { body: { classList: { toggle() {} } } }, drawTiles = () => {}, tile = () => null, mosaic = (covers) => covers, likedMenu = null, ownedMenu = null, withMeHref = (p) => p.id;
+const document = { body: { classList: { toggle() {} } } }, tile = () => null, mosaic = (covers) => covers, likedMenu = null, ownedMenu = null, withMeHref = (p) => p.id;
 const setTimeout = (f) => { timers.set(++timerId, f); return timerId; }, clearTimeout = (id) => timers.delete(id);
 const settle = async () => { for (let k = 0; k < 10; k++) await new Promise((r) => setImmediate(r)); };
 const later = async () => { const due = [...timers.values()]; timers.clear(); for (const f of due) f(); await settle(); };
@@ -176,25 +176,28 @@ const api = async () => {
   if (!got) throw new Error("no answer");
   return [{ id: "td-1", name: "Road trip", created: 1, ...got }];
 };
-let shown = null;
-const rows = () => libraryRows().slice(2).map((r) => [r.sub, r.art]), renderLibrary = () => { shown = rows(); };
+let shown = null, draws = 0, home = null;  // home: the box of Home's shortcuts, while Home is open
+const rows = () => libraryRows().slice(2).map((r) => [r.sub, r.art]), renderLibrary = () => { shown = rows(); draws++; };
+const nothing = () => {}, [tap, onRight, bars, playButton, syncPlays, markFrom, feedNow] = Array(7).fill(nothing);
+const $ = () => home, view = { clientWidth: 1280 }, PHONE = () => false, h = (tag, attrs, art) => ({ name: attrs["data-from"], art });
 """
 
 
 def library(js: str):
-    parts = [const("MINE"), const("shownPlaylists"), const("plural"), fn("loadPlaylists"), fn("libraryRows")]
+    parts = [const("MINE"), const("shownPlaylists"), const("plural"), fn("loadPlaylists"), fn("libraryRows"), fn("drawTiles")]
     return run(LIBRARY + "\n".join(parts) + "\n(async () => {" + js + "\nprocess.exit(); })();")
 
 
 @needs_node
 def test_a_playlist_has_its_cover_in_your_library_as_soon_as_it_is_read():  # a YouTube Music link is often in at the first look
     got = library("""
+    home = { replaceChildren(...tiles) { this.tiles = tiles; } };
     answers = [{ state: "ready", count: 8, covers: ["a", "b"] }];
     await loadPlaylists();
     await settle();
-    console.log(JSON.stringify({ shown, again: timers.size }));
+    console.log(JSON.stringify({ shown, shortcut: home.tiles.at(-1), again: timers.size }));
     """)
-    assert got == {"shown": [["Playlist · 8 songs", ["a", "b"]]], "again": 0}
+    assert got == {"shown": [["Playlist · 8 songs", ["a", "b"]]], "shortcut": {"name": "Road trip", "art": ["a", "b"]}, "again": 0}
 
 
 @needs_node
@@ -212,6 +215,20 @@ def test_your_library_follows_an_import_to_its_end_on_any_page():
     coming = [["Playlist · importing…", []]]
     assert got == {"first": coming, "kept": coming, "shown": [["Playlist · 20 songs", ["a"]]], "again": 0,
                    "asked": ["shared", "yours", "yours", "yours"]}, "the lists friends shared are not asked for again"
+
+
+@needs_node
+def test_your_library_is_drawn_again_during_an_import_only_when_a_row_changes():  # a redraw blinks every cover and drops a press
+    got = library("""
+    const drawn = [], look = async () => { draws = 0; await later(); drawn.push(draws); };
+    answers = [{ state: "importing", count: 0, updated: 1, covers: ["a"] }, { state: "importing", count: 20, updated: 2, covers: ["a"] },
+      { state: "importing", count: 40, updated: 3, covers: ["a", "b"] }, { state: "ready", count: 40, updated: 4, covers: ["a", "b"] }];
+    await loadPlaylists();
+    await settle();
+    for (let k = 0; k < 3; k++) await look();
+    console.log(JSON.stringify({ drawn, shown }));
+    """)
+    assert got == {"drawn": [0, 1, 1], "shown": [["Playlist · 40 songs", ["a", "b"]]]}, "more songs, another cover, the end"
 
 
 @needs_node

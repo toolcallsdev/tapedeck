@@ -1559,7 +1559,9 @@ async function loadPlaylists(look = false) {
     const list = await api("/api/my/playlists");
     if (TOKEN !== asked) return;
     list.sort((a, b) => b.created - a.created);  // newest first, and it stays put while songs are added
-    if (look && JSON.stringify(list) === JSON.stringify(MINE.list)) return;
+    // Drawn again only when a row changes: it blinks every cover and drops a press. While songs come in, a row doesn't say how many.
+    const inRows = (l) => JSON.stringify(l.map((p) => [p.id, p.name, p.state, p.covers, p.state === "importing" || p.count]));
+    if (look && inRows(list) === inRows(MINE.list)) return;
     MINE.list = list;
     MINE.off = false;
   } catch (err) {

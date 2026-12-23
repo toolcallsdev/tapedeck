@@ -496,6 +496,45 @@ fn turning_a_liked_song_down_can_be_taken_back_whole() {
     assert_eq!(d.app.turned_down.ready().map(Vec::len), Some(0));
 }
 
+/// "Don't recommend this" also takes the song out of what is still to come of a mix, a radio or Autoplay, as in the web
+/// player. What plays now plays on, a list you chose keeps the song, and Undo or a server that refuses puts it back.
+#[test]
+fn a_song_turned_down_leaves_what_is_still_to_come() {
+    let queued = |d: &Drive| d.app.queue.tracks().iter().filter_map(|t| t.video_id.clone()).collect::<Vec<_>>();
+    let no = |d: &mut Drive, v: &str| drop(d.app.update(Message::NotForMe(Box::new(song(v, "c")))));
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::PlayShelf(0, 0));
+    let all = queued(&d);
+    for refused in [false, true] {
+        no(&mut d, "genius-mix2");
+        assert_eq!(queued(&d), [&all[..2], &all[3..]].concat(), "it would play two songs later");
+        let _ = d.app.update(if refused { Message::TurnedDown(0, Box::new(song("genius-mix2", "c")), Err("no answer".into())) } else { Message::NotForMeUndo });
+        assert_eq!(queued(&d), all, "back where it was");
+    }
+    // Undone when the music is past its place: it comes next.
+    no(&mut d, "genius-mix2");
+    let _ = d.app.update(Message::QueueJump(4));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!(queued(&d)[4..6], ["genius-mix5", "genius-mix2"]);
+    // Undone when something else plays: that list stays as it is.
+    no(&mut d, "genius-mix2");
+    let _ = d.app.update(Message::PlayList(vec![song("z", "c"), song("y", "c")], 0));
+    let _ = d.app.update(Message::NotForMeUndo);
+    assert_eq!(queued(&d), ["z", "y"]);
+    // Autoplay's pick goes, a song of the list itself stays.
+    let picks = Message::AutoplayLoaded(0, d.app.queue.generation(), Ok(vec![song("p1", "c"), song("p2", "c")]));
+    let _ = d.app.update(picks);
+    no(&mut d, "p1");
+    no(&mut d, "y");
+    assert_eq!(queued(&d), ["z", "y", "p2"]);
+    // A radio. The song that plays is turned down too: it plays on.
+    let mut d = home(Size::new(1440.0, 900.0));
+    let _ = d.app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c"), song("r2", "c"), song("r3", "c")])));
+    no(&mut d, "r2");
+    no(&mut d, "r1");
+    assert_eq!(queued(&d), ["r1", "r3"]);
+}
+
 /// The menu on a card closes when a playlist was picked in it, and on Escape.
 #[test]
 fn the_menu_on_a_card_closes() {
@@ -588,6 +627,33 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
     d.send(&enter);
     assert!(d.app.queue.current().is_some() && !d.app.palette.open);
+}
+
+/// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has
+/// closed and after Back, shows results or that there are none, never the grey rows of a search on its way.
+#[test]
+fn the_search_page_does_not_wait_for_a_pasted_link() {
+    for (link, found_before) in [
+        ("https://music.youtube.com/browse/MPREb_x1", true),
+        ("https://music.apple.com/gb/album/currents/1440838039", true),
+        // The search typed before it is still on its way: its answer is dropped.
+        ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", false),
+    ] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::TopSearch("abba".into()));
+        let abba = Message::SearchDone(d.app.search_seq, Ok(search_result()));
+        if found_before {
+            let _ = d.app.update(abba.clone());
+        }
+        let _ = d.app.update(Message::TopSearch(link.into()));
+        assert!(d.app.palette.open && d.app.route == Route::Search);
+        let _ = d.app.update(Message::CommandPalette(false));
+        let _ = d.app.update(abba);
+        assert_eq!(d.find("Search for music").len(), 1, "{link}");
+        let _ = d.app.update(Message::Go(Route::Likes));
+        let _ = d.app.update(Message::Back);
+        assert_eq!(d.find("Search for music").len(), 1, "{link}, after Back");
+    }
 }
 
 /// Nothing on a resting page asks for another frame: an idle app costs no power.

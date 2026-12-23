@@ -6785,6 +6785,65 @@ mod tests {
         assert_eq!(app.queue.tracks().len(), 1, "previous session's Autoplay pick must not enter the new queue");
     }
 
+    /// A radio takes seconds to come and nothing says it is on its way. What is played or paused meanwhile is the newer
+    /// choice, and of two radios the last one. Searching and seeking choose nothing: the radio still comes.
+    #[test]
+    fn a_late_radio_does_not_replace_what_was_chosen_since() {
+        use crate::social::Msg as So;
+        let now = |app: &App| app.queue.current().and_then(|t| t.video_id.clone()).unwrap_or_default();
+        let ask = |app: &mut App| {
+            let _ = app.update(Message::Radio("a".into()));
+            app.session_gen
+        };
+        let radio = |app: &mut App, asked| app.update(Message::RadioLoaded(asked, Ok(vec![song("r1", "c"), song("r2", "c")]))).units();
+        for (choice, plays, paused) in [
+            (Message::PlayList(vec![song("x", "c")], 0), "x", false),
+            (Message::QueueJump(1), "b", false),
+            (Message::TogglePlay, "a", true),
+            (Message::Pause, "a", true),
+        ] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c")], 0));
+            let asked = ask(&mut app);
+            let _ = app.update(choice);
+            radio(&mut app, asked);
+            assert_eq!((now(&app).as_str(), calls.borrow().paused), (plays, paused));
+        }
+        let (mut app, _) = test_app();
+        let (first, last) = (ask(&mut app), ask(&mut app));
+        radio(&mut app, first);
+        assert_eq!(now(&app), "", "not the one asked for before");
+        let _ = app.update(Message::SearchInput("tame".into()));
+        let _ = app.update(Message::Seek(9.0));
+        radio(&mut app, last);
+        assert_eq!(now(&app), "r1");
+        // A jam joined meanwhile: everyone in it would hear the radio. One asked for in the jam is for them, until a pause.
+        let asked = ask(&mut app);
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert_eq!(radio(&mut app, asked), 0);
+        let asked = ask(&mut app);
+        assert_eq!(radio(&mut app, asked), 1);
+        let asked = ask(&mut app);
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(radio(&mut app, asked), 0);
+    }
+
+    /// The song behind a pasted link is looked up first, so it can come late too.
+    #[test]
+    fn a_late_link_does_not_replace_what_was_chosen_since() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("https://music.youtube.com/watch?v=dQw4w9WgXcQ".into()));
+        for (meanwhile, plays) in [(None, "dQw4w9WgXcQ"), (Some(song("x", "c")), "x")] {
+            assert_eq!(app.act(PItem::Link, Action::PlayLink).units(), 1);
+            let asked = app.session_gen;
+            if let Some(t) = meanwhile {
+                let _ = app.update(Message::PlayList(vec![t], 0));
+            }
+            let _ = app.update(Message::LinkTrack(asked, Ok(song("dQw4w9WgXcQ", "c"))));
+            assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some(plays));
+        }
+    }
+
     /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
     #[test]
     fn seeking_back_after_a_sleep_hold_resumes_the_song() {
@@ -7047,6 +7106,30 @@ mod tests {
         assert_eq!(app.right_shown(), Some(RightPanel::NowPlaying), "another button switches it");
         let _ = app.update(Message::ShowRight(RightPanel::NowPlaying));
         assert_eq!(app.right_shown(), None, "the same button closes it");
+    }
+
+    /// What changes the recommendations empties Home. A page made from it asks for it again: a mix gone back to, and Home
+    /// itself when it was opened before the answer came.
+    #[test]
+    fn home_and_its_mixes_load_again_when_the_recommendations_changed() {
+        for changed in [
+            Message::PrivacySettingsSaved(0, false, Some(true), Ok(PrivacySettings::default())),
+            Message::TasteReset(0, Ok(Default::default())),
+            Message::ProxySaved(0, Ok(Default::default())),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+            for m in [Message::Go(Route::Shelf("moment".into())), Message::Go(Route::Settings), changed.clone(), Message::Back] {
+                let _ = app.update(m);
+            }
+            assert!(matches!(app.feed, Load::Loading), "the mix waits for songs nobody asked for: {changed:?}");
+            let _ = app.update(Message::FeedLoaded(0, 2, Ok(feed())));
+            assert_eq!(app.list_rows().len(), 8);
+            for m in [Message::Go(Route::Settings), Message::Go(Route::Discover), changed.clone()] {
+                let _ = app.update(m);
+            }
+            assert!(matches!(app.feed, Load::Loading), "Home waits for songs nobody asked for: {changed:?}");
+        }
     }
 
     #[test]

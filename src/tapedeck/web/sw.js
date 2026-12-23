@@ -90,7 +90,10 @@ self.addEventListener("fetch", (event) => {
   // app.js. If the server is slow (bad Wi-Fi) or unreachable, the cached copy answers after SHELL_WAIT_MS.
   let saved = Promise.resolve();
   const net = fetch(req).then((resp) => {
-    if (resp.ok) saved = caches.open(SHELL_CACHE).then((c) => c.put(req, resp.clone())).catch(() => {});
+    if (resp.ok) {
+      const copy = resp.clone();  // before the page takes the answer: after that it can't be cloned
+      saved = caches.open(SHELL_CACHE).then((c) => c.put(req, copy)).catch(() => {});
+    }
     return resp;
   });
   event.waitUntil(net.then(() => saved, () => {}));

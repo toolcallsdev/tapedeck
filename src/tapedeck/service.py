@@ -67,6 +67,7 @@ SPOTIFY_BROWSE_ID = re.compile(r"^spotify:(playlist|album|artist):([A-Za-z0-9]{2
 LOCKED = ":locked"  # ends the feed cache key of an encrypted account seen without its key
 RECENT_ROW = 20  # songs in Discover's Recently played
 PROFILE_PLAYLISTS = 12  # the Profile page shows at most five; more is wasted cover lookups
+PORTRAIT_WAIT = 3.0  # seconds a page waits for the next artist picture before it goes without the rest
 _ytm: YTM | None = None
 _outside: "outside.Sources | None" = None
 _visitor: Visitor | None = None
@@ -197,18 +198,15 @@ def _fetch_portraits(ytm: YTM, artists: list[dict], pool: ThreadPoolExecutor | N
     targets = [a for a in artists if a.get("artist_id")]
     if not targets:
         return
-    if len(targets) == 1:
-        a = targets[0]
-        try:
-            a["cover"] = cover_url(ytm.artist(a["artist_id"]).get("thumbnails")) or a.get("cover")
-        except Exception:
-            logger.exception("no portrait for artist %s", a["artist_id"])
-        return
     pool = pool or _io_pool()
     futs = [(a, pool.submit(ytm.artist, a["artist_id"])) for a in targets]
+    patience = PORTRAIT_WAIT
     for a, fut in futs:
         try:
-            a["cover"] = cover_url(fut.result().get("thumbnails")) or a.get("cover")
+            a["cover"] = cover_url(fut.result(timeout=patience).get("thumbnails")) or a.get("cover")
+        except TimeoutError:  # YouTube Music isn't answering: open with the covers there are, a later visit gets these
+            patience = 0
+            fut.cancel()
         except Exception:
             logger.exception("no portrait for artist %s", a["artist_id"])
 
@@ -1082,7 +1080,7 @@ class Deck:
             seed = {}
         pool = self.runtime.io_pool()
         yt = pool.submit(self.ytm.radio, video_id, 50)
-        out = pool.submit(self._outside().similar, seed) if seed else None
+        out = pool.submit(self._outside().similar, seed, "spotify") if seed else None
         try:
             yt_tracks = [t.to_dict() for t in yt.result()]
         except Exception:

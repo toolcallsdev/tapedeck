@@ -171,7 +171,7 @@ Search results, feed items and album tracks all have this shape:
 - Send `like`, `unlike` and `dislike` from the UI. A `dislike` is "Don't recommend this": from the next answer on, the song and other uploads of it are left out of the feed, radio and Autoplay, and a liked song is no longer liked. It stays in playlists, search and history. The last word on a song counts for all its uploads.
 - Include the whole Track, so the feed can show titles and covers without another lookup.
 
-Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, or on `?refresh=1`.
+Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, on the next open while it has nothing from YouTube Music in it, or on `?refresh=1`.
 
 ### Faster first play
 A song's first play needs a YouTube lookup (~3 s). After that it's cached and starts in ~0.2 s.
@@ -228,7 +228,7 @@ Empty state (`friends: []`), in this order: `people == 0` and `backrooms == "not
 `POST /api/social/now {"now": Now|null}` → `{"shared": bool}`. Says what this device plays, for people on this server. `Now` is the body of `/api/backrooms/now`: `{video_id, title, artist, album, cover?, position_ms, duration_ms, paused}`. Send it on start, pause, resume, seek and stop, **not** on a timer: the server counts the position on by itself until the song ends.
 - **The web player keeps sending `/api/backrooms/now`**, which now feeds both. The desktop app publishes to Backrooms by itself, so it must send **`/api/social/now`**, or the song would be published twice.
 
-Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, the song is treated as private. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
+Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, or not in time because YouTube Music is slow, the song is treated as private in that answer. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
 
 `GET /api/social/people` → `[{"id": "sara", ...Person}]`: the other accounts on this server, to share with or invite.
 

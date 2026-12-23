@@ -72,6 +72,7 @@ from .store import (
     close_all_thread_conns,
     close_thread_conns,
 )
+from .ytm import _is_upstream_error
 
 logger = logging.getLogger("tapedeck")
 
@@ -102,7 +103,8 @@ _DEFAULT_COVERS._failed_ref = lambda: _cover_failed
 
 
 class _YtDlpErrorMiddleware:
-    """Translate yt_dlp DownloadError/ExtractorError to 502 without importing yt_dlp at startup."""
+    """Translate yt_dlp DownloadError/ExtractorError to 502, and ytmusicapi's YTMusicServerError to 502 or 404, without
+    importing either at startup."""
 
     def __init__(self, app):
         self.app = app
@@ -114,11 +116,14 @@ class _YtDlpErrorMiddleware:
         try:
             await self.app(scope, receive, send)
         except Exception as exc:
-            if _is_ytdlp_error(exc):
+            refused = any(c.__name__ == "YTMusicServerError" for c in type(exc).__mro__)
+            if _is_ytdlp_error(exc) or (refused and _is_upstream_error(exc)):
                 resp = _upstream(Request(scope, receive), exc)
-                await resp(scope, receive, send)
-                return
-            raise
+            elif refused:
+                resp = JSONResponse({"error": "YouTube Music doesn't have this anymore."}, 404)
+            else:
+                raise
+            await resp(scope, receive, send)
 
 
 def _is_ytdlp_error(exc: BaseException) -> bool:
@@ -1430,8 +1435,14 @@ def r_stream(request):
     http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
     up = None
     for attempt in (0, 1):
-        up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
-        if up.status_code in (403, 410) and attempt == 0:  # expired or bound elsewhere: resolve once more
+        try:
+            up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+        except (requests.ConnectionError, requests.Timeout):  # its host is gone: a new address can name another one
+            if attempt == 1:
+                raise
+            src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
+            continue
+        if up.status_code >= 400 and up.status_code != 416 and attempt == 0:  # expired, bound elsewhere or broken: resolve once more
             up.close()
             src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue
@@ -1547,11 +1558,22 @@ def _cover_for(rt, account: str) -> Callable[[str], tuple[bytes, str, str] | str
                    keep=lambda: not Store(account=account).encrypted)
 
 
-def r_cover(request):
+COVER_SLOTS = 24  # covers fetched from YouTube at a time: as many as the iPhone loads ahead when it opens Home
+
+
+async def r_cover(request):
     """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    import anyio
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
+    # A cover that isn't here yet can wait 15 s and more for YouTube. Those get threads of their own: every other
+    # request, songs on this server's disk included, shares AnyIO's 40 and must not run out of them.
+    slots = None if await _thread(lambda: rt.covers.has(u)) else request.app.state.cover_slots
+    return await anyio.to_thread.run_sync(_cover_response, request, rt, u, limiter=slots)
+
+
+def _cover_response(request, rt, u):
     got = _cover_for(rt, request.state.account)(u)
     if isinstance(got, str):
         return ok({"error": got}, 502)
@@ -1595,7 +1617,7 @@ def _refused_picture(request, exc):
 def _upstream(request, exc):
     """Never a class name: people read this in an alert (owner saw "upstream: DownloadError" and read "download")."""
     logger.warning("upstream failure on %s: %s", request.url.path, config.scrub_proxy_secrets(str(exc))[:300])
-    return JSONResponse({"error": "YouTube didn't answer for this song. Try again in a moment."}, 502)
+    return JSONResponse({"error": "YouTube didn't answer. Try again in a moment."}, 502)
 
 
 def _blocked(request, exc):
@@ -1698,6 +1720,8 @@ class _LazyMCP:
 
 def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                runtime: service.Runtime | None = None, social: Social | None = None) -> Auth:
+    import anyio
+
     from .social.routes import ROUTES as social_routes  # it uses this module's helpers
     toks = toks or tokens()
     rt = runtime if runtime is not None else service.default_runtime()
@@ -1705,7 +1729,6 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
@@ -1839,6 +1862,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         SignedOut: _signed_out, sealed.Refused: _err(409), sealed.NeedsForget: _needs_forget, TooManyTries: _err(429), avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.state.runtime = rt
+    app.state.cover_slots = anyio.CapacityLimiter(COVER_SLOTS)
     app.state.live = Live()
     app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")

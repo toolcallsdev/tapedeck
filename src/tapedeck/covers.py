@@ -197,6 +197,13 @@ class CoverCache:
                 gone += 1
         return gone
 
+    def has(self, u: str) -> bool:
+        """The cover is here already, in memory or on disk, so `get` won't ask YouTube for it."""
+        with self._covers_lock:
+            if u in self._covers_map():
+                return True
+        return self.disk_read(u, touch=False) is not None
+
     def get(self, u: str, *, fetch_fn: Callable[[str], object] | None = None,
             keep: Callable[[], bool] = lambda: True) -> tuple[bytes, str, str] | str:
         """(bytes, content type, ETag) for an upstream cover URL: from memory, the disk cache, or fetched once. One fetch

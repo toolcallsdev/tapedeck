@@ -44,6 +44,11 @@ def impressions(base: dict) -> dict[str, float]:
     return shown
 
 
+def _unanswered(feed: dict) -> bool:
+    """YouTube Music gave nothing for this feed: at most the listener's own history is in it."""
+    return all(s.get("source") == "history" for s in feed["shelves"])
+
+
 class FeedCache:
     """Owns cached feeds, prebuilt spares, refresh dedup, and quiet-period retune timers."""
 
@@ -232,7 +237,7 @@ class FeedCache:
         sig = deck._sig()
         base = self._feeds.get(deck.key)
         must = not base or base.get("sig") != sig
-        expired = bool(base) and time.time() - base["generated"] > ttl
+        expired = bool(base) and (time.time() - base["generated"] > ttl or (deck.scope == "owner" and _unanswered(base)))
         cleared = False
         if refresh or must or (expired and wait):
             with self.feed_lock(deck.key):  # only builders wait here; readers of a cached feed never do
@@ -474,7 +479,7 @@ class FeedCache:
         after = current or (ready[-1] if ready and not fresh else base)  # what this one is shown after
         shown = impressions(after)
         spare = deck._build(shown)
-        if len(spare["shelves"]) < len(base["shelves"]) // 2:
+        if _unanswered(spare) or len(spare["shelves"]) < len(base["shelves"]) // 2:
             return False  # YouTube Music failed mid-build; the next refresh builds on the spot instead
         spare.update(sig=sig, events=events, gen=gen, shown=shown)
         now = self._feeds.get(key)

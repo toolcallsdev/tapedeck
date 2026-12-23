@@ -137,6 +137,12 @@ why = "Developer captures are made on a Mac, and only a Mac window can draw unde
 code = ["desktop/src/main.rs::quiet"]
 
 [[feature]]
+name = "The window stays inside the free part of the screen"
+not_on = ["macos", "linux"]
+why = "Windows lets a new window reach under the taskbar. macOS limits a window to the screen's height itself, and on Linux the window manager places it."
+code = ["desktop/src/main.rs::screen"]
+
+[[feature]]
 name = "A paused player lets the output go"
 not_on = ["windows", "linux"]
 gap = true

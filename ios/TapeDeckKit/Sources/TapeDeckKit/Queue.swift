@@ -80,6 +80,8 @@ public struct Queue: Sendable {
     private var playWhenFetched = false
     private var sentPlay = false
     private var sentFinish = false
+    /// This listen got past `skipBeforeSecs`: leaving it is no skip, also after it was started over.
+    private var heard = false
     /// The "Autoplay, when the queue ends" switch, off.
     private var autoplayOff = false
     public private(set) var repeatMode = RepeatMode.off
@@ -150,7 +152,7 @@ public struct Queue: Sendable {
 
     /// Leaving the current song early (before 30 s, before it finished) reports a skip.
     private func leaveCurrent(_ position: Double, _ out: inout [QueueEffect]) {
-        if let t = current, sentPlay, !sentFinish, position < skipBeforeSecs {
+        if let t = current, sentPlay, !sentFinish, !heard, position < skipBeforeSecs {
             out.append(.report(t, .skip))
         }
     }
@@ -366,10 +368,12 @@ public struct Queue: Sendable {
     public mutating func onPlaying() -> [QueueEffect] {
         guard let t = current, !sentPlay else { return [] }
         sentPlay = true
+        heard = false
         return [.report(t, .play)]
     }
 
     public mutating func onProgress(position: Double, duration: Double) -> [QueueEffect] {
+        if position >= skipBeforeSecs { heard = true }
         guard let t = current, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
         sentFinish = true
         return [.report(t, .finish)]

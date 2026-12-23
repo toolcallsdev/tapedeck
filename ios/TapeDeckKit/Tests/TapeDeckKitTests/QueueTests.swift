@@ -69,6 +69,23 @@ final class QueueTests: XCTestCase {
         XCTAssertFalse(hasSkip(q.next(position: 45)))
     }
 
+    /// Heard for two minutes and started over (Previous, or the seek bar): it was a real listen, wherever it is when it is left.
+    func testASongStartedOverAfter30SecondsIsNoSkip() throws {
+        var q = Queue()
+        _ = q.playList(["a", "b", "c"].map(song), start: 1, position: 0)
+        _ = q.onPlaying()
+        _ = q.onProgress(position: 125, duration: 240)
+        XCTAssertNil(q.prev(position: 125), "the first press starts it over")
+        _ = q.onProgress(position: 0.4, duration: 240)
+        let fx = try XCTUnwrap(q.prev(position: 0.4))
+        XCTAssertTrue(hasLoad(fx, index: 0))
+        XCTAssertFalse(hasSkip(fx))
+        // The next song is a listen of its own.
+        _ = q.onPlaying()
+        _ = q.onProgress(position: 12, duration: 240)
+        XCTAssertTrue(hasSkip(q.next(position: 12), title: "A"))
+    }
+
     func testFinishReportedOnceAt90Percent() {
         var q = Queue()
         _ = q.playList([song("a")], start: 0, position: 0)

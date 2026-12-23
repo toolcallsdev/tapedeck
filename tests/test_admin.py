@@ -18,6 +18,7 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 from tapedeck import admin, service
+from tapedeck.admin import device_name
 from tapedeck.server import create_app
 from tapedeck.store import Store
 
@@ -350,6 +351,22 @@ def test_one_device_can_be_signed_out_without_the_others(client):
     assert client.get("/api/whoami", headers=h(laptop)).status_code == 200
     assert client.delete("/api/admin/users/sara/sessions", headers=h(OWNER)).json() == {"signed_out": 2}
     assert client.get("/api/whoami", headers=h(mac)).status_code == 401
+
+
+def test_the_iphone_app_is_listed_as_an_iphone(client):
+    """It sets no User-Agent of its own: iOS sends this one, which names no system."""
+    app = "Tapedeck/1 CFNetwork/3860.700.1 Darwin/25.6.0"
+    person("sara")
+    token, old = sign_in(client, "sara", ua=app), sign_in(client, "sara", ua=app)
+    db = Store().db
+    db.execute("UPDATE session_info SET device='Tapedeck' WHERE token_sha256=?", (hashlib.sha256(old.encode()).hexdigest(),))
+    db.commit()  # a phone that signed in before its name was known
+    for t in (token, old):
+        Store().touch("sara", t, device_name(app))
+    rows = client.get("/api/admin/users/sara/sessions", headers=h(OWNER)).json()["sessions"]
+    assert [s["device"] for s in rows] == ["Tapedeck on iPhone"] * 2
+    assert device_name("Tapedeck/0.6.0 (Mac)") == "Tapedeck on Mac"
+    assert device_name("Music/1.0 CFNetwork/3860.700.1 Darwin/25.6.0") == "Music", "another app's word is taken as it is"
 
 
 def test_signing_out_your_own_devices_keeps_this_one(client):

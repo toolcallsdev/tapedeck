@@ -34,10 +34,15 @@ _SYSTEMS = (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Cr
             ("Windows", "Windows"), ("Macintosh", "Mac"), ("(Mac", "Mac"), ("Linux", "Linux"))
 
 
+def iphone_app(ua: str) -> bool:
+    """The iPhone app sets no User-Agent: iOS sends "Tapedeck/<build> CFNetwork/<version> Darwin/<version>" for it."""
+    return ua.startswith("Tapedeck/") and " CFNetwork/" in ua
+
+
 def device_name(ua: str) -> str | None:
     """"Safari on iPhone", "Tapedeck on Mac": a User-Agent as a person would say it. None when it says nothing."""
     app = "Tapedeck" if ua.startswith("Tapedeck/") else next((n for k, n in _BROWSERS if k in ua), None)
-    system = next((n for k, n in _SYSTEMS if k in ua), None)
+    system = "iPhone" if iphone_app(ua) else next((n for k, n in _SYSTEMS if k in ua), None)
     if app and system:
         return f"{app} on {system}"
     if app or system:

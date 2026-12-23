@@ -6,7 +6,7 @@ import TapeDeckKit
 /// phone. The difference is where the link lives. The TapeDeck server holds it for the whole account, so this app
 /// stores no Backrooms token:
 /// - What this phone plays goes to the server (`POST /api/backrooms/now`), which checks the privacy rules and tells
-///   Backrooms.
+///   Backrooms, and the people on this server when this person shares with them. That needs no Backrooms link.
 /// - A pairing code is traded for a link, shown for a Yes or No, handed to the server, and dropped.
 /// - Listen Along uses the bearer that comes inside its own link, in memory, for as long as the stream is open.
 @MainActor @Observable
@@ -17,10 +17,13 @@ final class BackroomsLink {
     /// The pairing code being typed.
     var code = ""
     private(set) var pairing = false
-    /// A connect or disconnect is on its way to the server.
+    /// A connect, pause or disconnect is on its way to the server.
     private(set) var busy = false
-    /// "Pause sharing" on this phone: it stops saying what it plays. The Mac app's own pause is `status.paused`.
+    /// "Pause sharing" with a server from before 0.6.0, which can't pause the link for this phone: the phone stops saying
+    /// what it plays. App versions that knew only this one left it set, so `refresh` makes it a pause of the link.
     private(set) var pausedHere = false
+    /// Sharing is paused, for the account (`status.paused`) or on this phone.
+    var sharingPaused: Bool { status?.shares(pausedHere: pausedHere) == false }
     /// The friend this phone is listening along with.
     private(set) var following: String?
     /// The Mac app's toast. The toast clears it when it leaves.
@@ -109,6 +112,7 @@ final class BackroomsLink {
             status = nil
             refused = false
             active = false
+            session?.told = nil
             queued = nil
             publisher = ActivityPublisher()
             return
@@ -130,6 +134,7 @@ final class BackroomsLink {
             guard current(client) else { return }   // signed out, or another account, while it was asked
             status = fresh
             refused = false
+            if pausedHere, fresh.connected, fresh.canPause { try? await pauseLink(true) }
             report()
         } catch ClientError.notFound, ClientError.status(403) {
             if current(client) { status = nil }
@@ -278,9 +283,28 @@ final class BackroomsLink {
         }
     }
 
+    /// Pauses or resumes the account's link, as every app does: nobody sees what any of its devices plays meanwhile, in
+    /// Backrooms or on this server.
     func togglePause() {
-        setPausedHere(!pausedHere)
-        report()
+        guard status?.canPause == true else {
+            setPausedHere(!pausedHere)
+            report()
+            return
+        }
+        Task {
+            do { try await pauseLink(!sharingPaused) } catch { say("Not changed: \(errorWords(error))") }
+            report()
+        }
+    }
+
+    private func pauseLink(_ pause: Bool) async throws {
+        guard !busy, let client = session?.client else { return }
+        busy = true
+        defer { busy = false }
+        let changed = try await client.pauseBackrooms(pause)
+        guard current(client) else { return }
+        status = changed
+        setPausedHere(false)
     }
 
     private func setPausedHere(_ paused: Bool) {
@@ -288,8 +312,8 @@ final class BackroomsLink {
         if !demo { UserDefaults.standard.set(paused, forKey: Self.pausedKey) }
     }
 
-    /// Takes down this phone's song and removes the server's copy of the link. The link itself ends in the Mac app
-    /// or in Backrooms: this app has no token to end it with.
+    /// Takes down this phone's song and has the server, which holds the token, end the link. When Backrooms doesn't answer,
+    /// or the server is too old to ask it, the person ends the link there.
     func disconnect() {
         guard !busy else { return }
         if demo {
@@ -305,8 +329,10 @@ final class BackroomsLink {
             defer { busy = false }
             _ = try? await client.reportNow(nil)
             do {
-                status = try await client.forgetBackrooms()
-                say("Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
+                let gone = try await client.forgetBackrooms()
+                status = gone
+                say(gone.ended == true ? "Disconnected from Backrooms."
+                    : "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting.")
             } catch {
                 say("Not changed: \(errorWords(error))")
             }
@@ -338,8 +364,8 @@ final class BackroomsLink {
 
     /// Tells the server about a new song, play or pause, a seek, and every two minutes while a song plays.
     private func report() {
-        guard !demo, !busy, !refused, let player, let status, status.connected else { return }
-        let sharing = following == nil && !pausedHere && !status.paused
+        guard !demo, !busy, !refused, let player, status != nil else { return }
+        let sharing = following == nil && !sharingPaused
         guard sharing, let track = player.current, let id = track.videoId, DeepLink.videoId(id) else {
             if active {
                 active = false
@@ -370,6 +396,7 @@ final class BackroomsLink {
                 queued = nil
                 // Another sign-in since this loop began: its songs go with its own client, not this one.
                 guard current(client) else { queued = nil; return }
+                session?.told = next
                 do {
                     _ = try await client.reportNow(next)
                     retryAt = 0

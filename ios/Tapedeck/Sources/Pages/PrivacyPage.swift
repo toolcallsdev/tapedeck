@@ -312,6 +312,7 @@ struct PrivacyPage: View {
     private func clearHistory() {
         change("History not cleared") { client in
             try await client.removeHistory(id: nil)
+            session.playsCleared()
             notice = "Listening history cleared."
         }
     }
@@ -319,6 +320,7 @@ struct PrivacyPage: View {
     private func resetTaste() {
         change("Reset failed", needs: "reset your taste") { client in
             let res = try await client.resetTaste()
+            session.playsCleared()
             if res.visitorReset { privacySettings?.hasVisitorId = false }
             notice = "Taste reset (\(res.removed) items removed; library & playlists kept)."
         }

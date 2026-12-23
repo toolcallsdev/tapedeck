@@ -389,7 +389,8 @@ pub fn utf16_with_bom(s: &str) -> Vec<u8> {
 }
 
 fn env_value<'a>(env_text: &'a str, key: &str) -> Option<&'a str> {
-    env_text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
+    // Windows editors can put a byte-order mark first; the server skips it too.
+    env_text.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
         let (k, v) = l.split_once('=')?;
         (k.trim().trim_start_matches("export ").trim() == key).then(|| v.trim().trim_matches(|c| c == '"' || c == '\''))
     })

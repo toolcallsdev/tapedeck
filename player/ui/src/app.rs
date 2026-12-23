@@ -829,9 +829,21 @@ fn save_story(shot: &window::Screenshot, win: Size, card: Size, label: &str, k: 
     let dir = std::path::PathBuf::from(home).join("Pictures").join("Tapedeck");
     std::fs::create_dir_all(&dir).map_err(err)?;
     let clean: String = label.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '-' }).collect();
-    let path = dir.join(format!("Wrapped {clean} {k}.png"));
+    // "This week" is the name every week, and an earlier one can't be made again.
+    let path = free_path(dir.join(format!("Wrapped {clean} {k}.png")));
     img.save_with_format(&path, image::ImageFormat::Png).map_err(err)?;
     Ok(path)
+}
+
+/// `path`, or with "-1", "-2"… after its name when something is saved there already.
+fn free_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let part = |p: Option<&std::ffi::OsStr>| p.and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+    let free = (1..1000).map(|n| path.with_file_name(format!("{stem}-{n}.{ext}"))).find(|p| !p.exists());
+    free.unwrap_or(path)
 }
 
 /// This computer's time zone as the server takes it (the web's getTimezoneOffset()): minutes *behind* UTC.
@@ -4110,18 +4122,7 @@ impl App {
                             .filter(|d| d.is_dir())
                             .or(home)
                             .unwrap_or_else(std::env::temp_dir);
-                        let mut dest = base_dir.join(&filename);
-                        if dest.exists() {
-                            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("tapedeck-export").to_owned();
-                            let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("json").to_owned();
-                            for n in 1..1000 {
-                                let cand = base_dir.join(format!("{stem}-{n}.{ext}"));
-                                if !cand.exists() {
-                                    dest = cand;
-                                    break;
-                                }
-                            }
-                        }
+                        let dest = free_path(base_dir.join(&filename));
                         write_private_file(&dest, &bytes).map_err(|e| e.to_string())?;
                         Ok(dest.to_string_lossy().into_owned())
                     },

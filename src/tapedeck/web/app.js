@@ -726,17 +726,17 @@ audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
-  if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (d && c / d >= 0.9 && P.sentPlay && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
 });
 audio.addEventListener("ended", () => {
-  if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (P.sentPlay && !P.sentFinish) event(current(), "finish");
+  P.sentPlay = P.sentFinish = P.sentSkip = false;  // played again, by Repeat or by Play, it is a new listen
   if (SLEEP.endOfSong) { handoff.detach(); jam.hold(); endSleep(); setPlayIcon(false); setPlaybackState("paused"); return; }
   if (jam.on) return jamDo(jam.ended());
   if (handoff.following) return;
   P.endedAt = Date.now();  // the next play is the player moving on by itself (see the "play" listener)
-  if (REPEAT === "one") {  // the same song again, counted as a new listen
-    P.sentPlay = P.sentFinish = P.sentSkip = false;
+  if (REPEAT === "one") {
     audio.currentTime = 0;
     audio.play().catch(() => {});
     return;

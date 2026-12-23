@@ -512,3 +512,18 @@ def listens(js: str) -> list[str]:
 ])
 def test_next_pressed_again_while_autoplay_looks_is_one_skip(js, sent):
     assert listens(js) == sent
+
+
+@pytest.mark.parametrize("stops", ["P.stopAtEnd = true", "SLEEP.endOfSong = true"], ids=["Autoplay is off", "the sleep timer's End of this song"])
+def test_the_last_song_played_again_counts_again(stops):
+    once = f"{stops}; audio.at(200); audio.at(190); audio.at(200);"  # moving the bar on a song that has ended is no listen
+    assert listens(once + "togglePlay();" + once + "togglePlay();") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]
+
+
+def test_a_song_that_was_skipped_and_then_heard_can_be_skipped_again():
+    got = listens("audio.at(10); next(); await land([]); togglePlay(); audio.at(200); await land([]); togglePlay(); audio.at(10); next();")
+    assert got == ["play Harbour", "skip Harbour", "finish Harbour", "play Harbour", "skip Harbour"]
+
+
+def test_repeat_one_counts_every_time():
+    assert listens("REPEAT = 'one'; audio.at(200); audio.at(200);") == ["play Harbour", "finish Harbour"] * 2 + ["play Harbour"]

@@ -64,9 +64,14 @@ MAX_DRIFT = 10  # seconds
 MAX_NAME = 1000  # characters of a name that are read: the patterns take time with the square of a text's length
 
 
+def readable(name: str | None) -> str:
+    """What the patterns read of a name: its start, with single spaces. Runs of them cost the cube of their length."""
+    return " ".join((name or "").split())[:MAX_NAME]
+
+
 def clean_title(title: str) -> str:
     """"goosebumps (Official Video)" → "goosebumps". Only whole video tags go; "(Audio Bullys Remix)" stays."""
-    return _VIDEO_WORDS.sub("", (title or "")[:MAX_NAME]).strip() or (title or "")
+    return _VIDEO_WORDS.sub("", readable(title)).strip() or (title or "")
 
 
 def _ignorable(part: str) -> bool:
@@ -98,7 +103,7 @@ def _split(s: str) -> tuple[str, list[str]]:
             return " "
         return f" {m.group(1)} "
 
-    segments = DASH.split(BRACKETED.sub(bracket, (s or "")[:MAX_NAME]))
+    segments = DASH.split(BRACKETED.sub(bracket, readable(s)))
     kept = [segments[0]]
     for seg in segments[1:]:
         (removed if _ignorable(seg) else kept).append(seg)
@@ -154,17 +159,17 @@ def song_key(track: Track | dict) -> str:
 
 
 def _key(name: str) -> str:
-    name = re.sub(r"\s*-\s*topic$|vevo$", "", (name or "").strip()[:MAX_NAME], flags=re.IGNORECASE)
+    name = re.sub(r"\s*-\s*topic$|vevo$", "", readable(name), flags=re.IGNORECASE)
     k = norm(name) or name.casefold()  # "!!!" stays "!!!"
     return k.removeprefix("the ")
 
 
 def _names(artists: list[str]) -> list[str]:
-    return [k for a in artists for k in (_key(x) for x in SPLIT_ARTISTS.split(a[:MAX_NAME])) if k]
+    return [k for a in artists for k in (_key(x) for x in SPLIT_ARTISTS.split(readable(a))) if k]
 
 
 def _all_names(artists: list[str]) -> list[str]:
-    return [k for a in artists for k in (_key(x) for x in SPLIT_ALL_ARTISTS.split(a[:MAX_NAME])) if k]
+    return [k for a in artists for k in (_key(x) for x in SPLIT_ALL_ARTISTS.split(readable(a))) if k]
 
 
 def _strip_credited_with(title: str, credited: set[str]) -> str:
@@ -179,7 +184,7 @@ def _strip_credited_with(title: str, credited: set[str]) -> str:
         parts = _all_names([wm.group(1)])
         return " " if parts and all(p in credited for p in parts) else m.group(0)
 
-    return BRACKETED.sub(repl, title[:MAX_NAME])
+    return BRACKETED.sub(repl, readable(title))
 
 
 def _artist(want: Track, cand: Track) -> float:

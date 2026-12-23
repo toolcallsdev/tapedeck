@@ -14,7 +14,7 @@ import requests
 from . import config, importer
 from .health import SourceHealth
 from .http_pool import TTLCache, thread_session
-from .match import MAX_NAME, SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm
+from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm, readable
 from .models import Track
 
 YTMusic = None
@@ -722,7 +722,7 @@ class YTM:
 
     def match(self, want: Track) -> Track | None:
         """YTM search results vary between calls, so try a second, cleaner query before giving up."""
-        lead = SPLIT_ARTISTS.split(want.artists[0][:MAX_NAME])[0].strip() if want.artists else ""
+        lead = SPLIT_ARTISTS.split(readable(want.artists[0]))[0].strip() if want.artists else ""
         q1 = f"{want.artist} {want.title}"
         q2 = f"{lead} {norm(want.title)}"
         queries = (q1,) if q2.casefold().split() == q1.casefold().split() else (q1, q2)

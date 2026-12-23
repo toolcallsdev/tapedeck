@@ -172,7 +172,7 @@ function signOut() {
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
-    reportNow.said = reportNow.plays = reportNow.again = false;  // the next person who signs in here has put nothing up yet
+    reportNow.said = reportNow.again = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
@@ -260,13 +260,14 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, sentSkip: false, heard: false, auto: new Set(), fetching: false, playWhenFetched: false, fetchSeq: 0, press: 0, endedAt: 0, stopAtEnd: !autoplayOn(), quiet: true };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
   if (!track || !track.video_id) return;
   api("/api/events", { method: "POST", body: { track, event: kind } }).catch(() => {});
 }
+const PAGE_ID = Math.random();  // two tabs of one browser are two players, and a paused song ends the one its own page had told before
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
@@ -275,22 +276,18 @@ function event(track, kind) {
 function reportNow() {
   if (!TOKEN) return;
   if (reportNow.busy) { reportNow.again = true; return; }
-  const waited = reportNow.again;
   reportNow.again = false;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
-  let now = t && t.video_id && audio.src && !handoff.following ? {
+  const now = t && t.video_id && audio.src && !handoff.following ? {
     video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
     cover: t.cover || null,
     position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
   } : null;
-  // A paused song doesn't take down another one that plays: the server thinks of two devices. Here the report between them was skipped.
-  if (waited && now && now.paused && reportNow.plays && reportNow.plays !== now.video_id) now = null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
-  if (!now || !now.paused || now.video_id === reportNow.plays) reportNow.plays = !!now && !now.paused && now.video_id;  // what the server has as playing
   reportNow.busy = true;
-  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {}).finally(() => {
+  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID } }).catch(() => {}).finally(() => {
     reportNow.busy = false;
     if (reportNow.again) reportNow();
   });
@@ -366,7 +363,7 @@ function recordSkip() {
   const t = current();
   if (!t || !P.sentPlay || P.sentFinish || P.sentSkip) return;  // after Next this song can play on, until Autoplay answers
   const pos = audio.currentTime || 0;
-  if (pos < 30) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
+  if (pos < 30 && !P.heard) { P.sentSkip = true; event(t, "skip"); }  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
 // Someone chose what plays. The function it returns says whether that is still the last choice, by the same person: a list the
@@ -748,7 +745,7 @@ audio.addEventListener("playing", () => {
   P.endedAt = 0;
   setPlayIcon(true, false);
   syncPosition();
-  if (!P.sentPlay) { P.sentPlay = true; event(current(), "play"); }
+  if (!P.sentPlay) { P.sentPlay = true; P.heard = false; event(current(), "play"); }
   reportNow();
 });
 audio.addEventListener("pause", () => { if (!audio.error) jam.pausedOutside(); setPlayIcon(false, false); syncPosition(); reportNow(); });
@@ -775,6 +772,7 @@ audio.addEventListener("loadedmetadata", jam.align);
 audio.addEventListener("durationchange", updateProgressDisplay);
 audio.addEventListener("timeupdate", () => {
   const { c, d } = updateProgressDisplay();
+  if (c >= 30) P.heard = true;  // still so after it is started over
   if (d && c / d >= 0.9 && P.sentPlay && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
   sleepTick();
 });
@@ -1835,12 +1833,12 @@ async function newPlaylist(t = null) {
     if (t) toast(`Added to ${p.name}`);
   } catch (err) { toast(err.message, true); }
 }
-// The second menu, in the same place as the first (like the sleep timer's): New playlist, then up to 8, never the open one.
-// Yours come first, but always leave room for some that others share with you to edit.
+// The second menu, in the same place as the first (like the sleep timer's): New playlist, then every other one, never the open
+// one. Yours come first, then those that others share with you to edit.
 function openAddMenu(anchor, t) {
   const here = openPlaylistId();
   const own = shownPlaylists().filter((p) => p.id !== here), shared = SOCIAL.withMe.filter((p) => p.id && p.role === "editor" && p.id !== here);
-  const lists = [...own.slice(0, Math.max(8 - shared.length, 4)), ...shared].slice(0, 8);
+  const lists = [...own, ...shared];
   const m = $("#menu");
   showMenu(anchor, [["plus", "New playlist", () => newPlaylist(t)], ...(lists.length ? ["hr"] : []), ...lists.map((p) => ["playlist", p.name, () => addToPlaylist(p, t), { pid: p.id }])], { title: "Add to playlist" });
   m.dataset.addFor = t.video_id || "";
@@ -2382,7 +2380,8 @@ function drawDetail(kind, d, id) {
   const meta = album ? [linked(by && `#/artist/${by}`, names, "strong"), [names ? "" : null, d.year, songsAndTime(tracks)].filter((x) => x != null && x !== undefined).join(" · ")] : [names ? h("span", { class: "strong", text: names }) : null, `${names ? " · " : ""}${songsAndTime(tracks)}`];
   const what = { kind, title, artists: d.artists || [], artist_id: by, album_id: album ? id : null, playlist_id: album ? null : id };
   view.replaceChildren(...band({ kind: album ? "Album" : "Playlist", title, picture: art(d, 600, "", true), tracks, meta,
-    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))] }),
+    controls: [shuffleButton(), ...only("download", roundButton("download-simple", `Download ${kind}`, get)), moreButton(title, (a) => openMenu(a, what, [], tracks))],
+    notes: d.truncated ? [h("p", { class: "note muted", text: "Spotify shows only the first 100 songs to apps without an account." })] : [] }),
   tracks.length ? songs(tracks, { from: title, covers: !album, album: !album }) : empty("music-notes", "No songs here"));
 }
 function drawArtist(d, id) {
@@ -2394,7 +2393,8 @@ function drawArtist(d, id) {
     controls: [shuffleButton(), list.length ? roundButton("radio", "Start radio", () => startRadio(list[0])) : null,
       moreButton(title, (a) => openMenu(a, { kind: "artist", title, artist_id: id, artists: [] }, [], list))] }),
   ...(list.length ? [h("section", { class: "popular" }, sectionHead("Popular"), popular)] : []),
-  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })));
+  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })),
+  ...([list, d.albums, d.singles, d.related].some((l) => l && l.length) ? [] : [empty("music-notes", "No songs here")]));
 }
 
 // The menu of one of your playlists, or one shared with you. b: the page's three dots, when that page is open.

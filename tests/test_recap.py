@@ -25,14 +25,14 @@ C = song("ccccccccccc", "Song C", ["Artist C"])  # no duration known
 
 
 def listen(s, t, day, finished=True, month=12, year=2026, hour=12, skip_after=None):
-    """A play; then, as the app logs them, a finish when the song ends (a song of unknown length runs 240 s) or a
-    skip `skip_after` seconds in."""
+    """A play; then, as the apps log them, a finish at 90% of the song (one of unknown length runs 240 s) or a skip
+    `skip_after` seconds in."""
     start = utc(year, month, day, hour)
     s.add_event(t, "play", ts=start)
     if skip_after is not None:
         s.add_event(t, "skip", ts=start + skip_after)
     elif finished:
-        s.add_event(t, "finish", ts=start + (t["duration"] or 240))
+        s.add_event(t, "finish", ts=start + 0.9 * (t["duration"] or 240))
 
 
 def test_month_recap_counts_plays_songs_artists_and_minutes(tmp_path):
@@ -67,6 +67,19 @@ def test_a_play_with_nothing_after_it_counts_to_now_at_most_its_length(tmp_path)
     s.add_event(A, "play", ts=utc(2026, 12, 10))  # still playing, or the app quit: no finish or skip logged
     assert recap.build(s, "2026-12", now=utc(2026, 12, 10) + 90)["minutes"] == round(90 / 60)
     assert recap.build(s, "2026-12", now=utc(2026, 12, 11))["minutes"] == round(200 / 60), "never more than its length"
+
+
+def test_songs_heard_to_the_end_count_in_full_wherever_minutes_are_shown(tmp_path):
+    s, now = Store(tmp_path / "t.db"), utc(2026, 12, 20)
+    for n in range(30):  # the player moves on by itself
+        listen(s, A, 19, hour=n * 200 / 3600)
+    s.add_event(A, "play", ts=now - 2000)
+    s.add_event(A, "finish", ts=now - 1820)
+    s.add_event(B, "play", ts=now - 1810)  # Next, 10 s after the 90%
+    s.add_event(B, "skip", ts=now - 1770)
+    minutes = (30 * 200 + 190 + 40) / 60
+    assert recap.build(s, "week", now=now)["minutes"] == round(minutes)
+    assert s.profile_stats(now)["minutes_week"] == s.listening_totals(0, now)["owner"][1] == round(minutes)
 
 
 def test_year_recap_and_empty_period(tmp_path):

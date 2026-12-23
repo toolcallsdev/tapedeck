@@ -66,7 +66,7 @@ Source: [Apple, Developer account overview](https://developer.apple.com/help/acc
 
 ## Backrooms (optional)
 
-To share what you play with Backrooms, open **Profile** in the app and find **Backrooms**. In Backrooms, open **Settings > Privacy > Connected Apps** and get a pairing code. Type it into **Pairing code** and tap **Connect**. A pairing link from Backrooms does not work on the iPhone: the app refuses those links on purpose, because another app could catch the code. Type the code instead.
+To share what you play with Backrooms, open **Profile** in the app and find **Backrooms**. In Backrooms, open **Settings > Privacy > Connected Apps** and get a pairing code. Type it into **Pairing code** and tap **Connect**. A pairing link from Backrooms does not work on the iPhone: the app refuses those links on purpose, because another app could catch the code. Type the code instead. Only the owner of the server can connect Backrooms, so nobody else sees it on their Profile.
 
 ## Later
 

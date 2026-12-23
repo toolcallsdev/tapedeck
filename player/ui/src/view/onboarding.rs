@@ -3,12 +3,12 @@
 use super::El;
 use crate::app::{App, Load, Message};
 use crate::covers::PX_SHELF;
-use crate::onboard::{self as ob, Msg, Onboarding, Pane, Step};
+use crate::onboard::{self as ob, Msg, Onboarding, Pane, Step, THIS};
 use crate::theme::{self as th, icon};
 use crate::widgets::{self as w, Cap, Pill, Tone};
 use iced::widget::{Space, button, column, container, qr_code, row, text_input};
 use iced::{Length, Padding};
-use tapedeck_core::Track;
+use tapedeck_core::{ImportStarted, Track};
 
 fn om(m: Msg) -> Message {
     Message::Onboard(m)
@@ -188,17 +188,11 @@ impl App {
             None => None,
             Some(Load::Loading | Load::Idle) => Some(w::t("Reading the playlist…", th::SECONDARY, th::TEXT_2).into()),
             Some(Load::Failed(e)) => Some(w::t(e.clone(), th::SECONDARY, th::DANGER).into()),
-            Some(Load::Ready(_)) => o.import_progress().map(|(n, total, done)| {
+            Some(Load::Ready(s)) => o.import_progress().map(|(n, total, done)| {
                 let missed = o.playlist.as_ref().map_or(0, |p| p.missed.len());
                 let head = if done { "All done" } else { "Matching songs…" };
                 let frac = if total == 0 { 0.0 } else { n as f32 / total as f32 };
-                let foot = if !done {
-                    "It keeps going if you continue.".to_owned()
-                } else if missed > 0 {
-                    format!("{missed} of them aren't in the catalog; the rest are in your playlist.")
-                } else {
-                    "Every song is in your playlist.".to_owned()
-                };
+                let foot = if done { finished_line(s, missed) } else { "It keeps going if you continue.".to_owned() };
                 column![
                     row![w::t(head, th::SECONDARY, th::TEXT), Space::new().width(Length::Fill), w::t(format!("{n} of {total}"), th::NUM, th::TEXT_2)]
                         .align_y(iced::Center),
@@ -311,11 +305,11 @@ impl App {
                     .center_y(th::FIELD_H)
                     .padding(Padding { top: 0.0, right: th::S6, bottom: 0.0, left: th::S12 })
                     .style(|_| container::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE_2, th::R_FIELD), ..Default::default() });
-                content = content.push(ob::labeled("This Mac's address on your Wi-Fi", field));
+                content = content.push(ob::labeled(format!("This {THIS}'s address on your Wi-Fi"), field));
             }
             None => {
                 content = content.push(w::t(
-                    "This Mac isn't on a Wi-Fi network right now. Join one, then open this tour again from your Profile page.",
+                    format!("This {THIS} isn't on a Wi-Fi network right now. Join one, then open this tour again from your Profile page."),
                     th::BODY,
                     th::TEXT_2,
                 ));
@@ -335,12 +329,15 @@ impl App {
         };
         content = content.push(Space::new().height(th::S24)).push(
             column![
-                step("1", w::t("Join the same Wi-Fi as this Mac.", th::BODY, th::TEXT).into()),
+                step("1", w::t(format!("Join the same Wi-Fi as this {THIS}."), th::BODY, th::TEXT).into()),
                 step("2", w::t("Point your phone's camera at the code.", th::BODY, th::TEXT).into()),
                 step("3", sign_in),
             ]
             .spacing(th::S14),
         );
+        if let Some(refused) = o.refused() {
+            content = content.push(Space::new().height(th::S24)).push(w::t(refused, th::SECONDARY, th::WARN));
+        }
         let title = ob::title(&[("Listen on your ", false), ("phone", true)], th::PAGE_TITLE);
         let pane = self.pane(o, title, "Open Tapedeck in your phone's browser. Add it to your Home Screen to use it like an app.", content.into());
         let right: El<'a> = match &o.qr {
@@ -412,6 +409,9 @@ impl App {
         if o.seed_failed {
             middle = middle.push(w::t("Your picks didn't save. Discover starts from YouTube Music's home until you play a few songs.", th::SECONDARY, th::WARN));
         }
+        if let Some(refused) = o.refused() {
+            middle = middle.push(w::t(refused, th::SECONDARY, th::WARN));
+        }
         if cards.is_empty() {
             middle = middle.push(w::t("Discover fills in as soon as Tapedeck reaches YouTube Music.", th::SECONDARY, th::TEXT_2));
         }
@@ -461,13 +461,52 @@ impl App {
     }
 }
 
-/// A 4 px rail filled `frac` of the way in the accent (import progress).
+/// What a finished import brought over, and why that isn't the whole playlist.
+fn finished_line(s: &ImportStarted, missed: usize) -> String {
+    let line = match missed {
+        0 if s.truncated => format!("The first {} songs are in your playlist.", super::profile::grouped(s.total.into())),
+        0 => "Every song is in your playlist.".to_owned(),
+        n => format!("{n} of them aren't in the catalog; the rest are in your playlist."),
+    };
+    if s.truncated { format!("{line} {}", super::playlists::truncated_line(s.source.as_deref())) } else { line }
+}
+
+/// A 4 px rail filled `frac` of the way in the accent (import progress). Neither part is ever 0: a part of 0 is laid out
+/// over the whole width, and the rail shows the opposite.
 fn rail<'a>(frac: f32) -> El<'a> {
     let frac = frac.clamp(0.0, 1.0);
-    let part = |n: f32, c: iced::Color| container(Space::new()).width(Length::FillPortion((n * 1000.0).round().max(0.0) as u16)).height(th::SEEK_H).style(move |_| container::Style {
+    let part = |n: f32, c: iced::Color| container(Space::new()).width(Length::FillPortion((n * 1000.0).round().max(1.0) as u16)).height(th::SEEK_H).style(move |_| container::Style {
         background: Some(c.into()),
         border: th::radius(th::SEEK_H / 2.0),
         ..Default::default()
     });
     row![part(frac, th::ACCENT), part(1.0 - frac, th::RAIL)].into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::{layout::Limits, renderer::Headless, widget::Tree};
+    use iced::Size;
+
+    /// How much of a bar 400 px wide is filled. The setup's has a line of text above it.
+    fn filled(mut bar: El<'_>, under_text: bool) -> f32 {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let r = rt.block_on(<iced::Renderer as Headless>::new(th::SANS, iced::Pixels(16.0), Some("tiny-skia"))).expect("a renderer without a window");
+        let mut tree = Tree::new(&bar);
+        let node = bar.as_widget_mut().layout(&mut tree, &r, &Limits::new(Size::ZERO, Size::new(400.0, 100.0)));
+        let bar = if under_text { &node.children()[1] } else { &node };
+        bar.children()[0].size().width
+    }
+
+    /// The bars of the welcome are empty at the start and full at the end.
+    #[test]
+    fn a_bar_is_empty_at_the_start_and_full_at_the_end() {
+        for (frac, px) in [(0.0, 0.0), (0.5, 200.0), (1.0, 400.0)] {
+            let setup = ob::progress_line("Getting Tapedeck ready".into(), "", frac, frac >= 1.0);
+            for (name, got) in [("import", filled(rail(frac), false)), ("setup", filled(setup, true))] {
+                assert!((got - px).abs() <= 1.0, "{name} at {frac}: {got} of 400 px");
+            }
+        }
+    }
 }

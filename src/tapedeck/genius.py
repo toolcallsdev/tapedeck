@@ -42,7 +42,7 @@ OUTSIDE_BUDGET = 35.0        # seconds a cold feed build may spend on other serv
 FIRST_BUDGET = 4.0           # ...and the very first build, which someone is waiting for; the full one follows it
 RECENT_WINDOW = 7 * 86400    # artists played in the last 7 days get a recency boost in _Ranker
 VIA_PRIOR = 8                # songs of one kind it takes to believe half of what they say about that kind (trust)
-RADIO_FAILURES = 3           # radios in a row YouTube Music may fail to give before a feed stops asking for more
+RADIO_FAILURES = 3           # radios, or picked artists' pages, in a row YouTube Music may fail to give before a feed stops asking for more
 WARM_UP = 12                 # songs with history before Discover is all yours; until then public catalog rows blend in
 logger = logging.getLogger("tapedeck")
 
@@ -282,11 +282,14 @@ def _cluster_seeds(seed_neighbors: dict[str, set[str]], seeds: list[dict]) -> li
     return clusters
 
 
-def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None) -> list[dict]:
+def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclude=None,
+                          budget: float = OUTSIDE_BUDGET) -> tuple[list[dict], bool]:
     """Onboarding picks as seeds while your own history is thin: each picked artist's top song, from their artist
-    page (one per artist, in the order picked). A pick a privacy rule hides is never looked up."""
+    page (one per artist, in the order picked). A pick a privacy rule hides is never looked up. The rest are left out after
+    RADIO_FAILURES pages in a row that failed, or one that took longer than `budget` to fail: YouTube Music isn't answering.
+    The second value says whether that happened."""
     from .ytm import _track  # the artist page's song rows have the radio row shape
-    out, tries = [], 0
+    out, tries, failures = [], 0, 0
     for p in picks:
         if len(out) >= n or tries >= 2 * n:
             break
@@ -296,10 +299,15 @@ def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclu
         if exclude and exclude({"kind": "artist", "title": name, "artist_id": aid, "artists": [name]}):
             continue
         tries += 1
+        asked = time.monotonic()
         try:
             page = ytm.artist(aid) or {}
+            failures = 0
         except Exception:
             logger.exception("artist page for pick %s unavailable", aid)
+            failures += 1
+            if failures >= RADIO_FAILURES or time.monotonic() - asked > budget:
+                return out, True
             continue
         songs = []
         for r in (page.get("songs") or {}).get("results") or []:
@@ -321,7 +329,7 @@ def pick_seeds_from_picks(ytm, picks: list[dict], n: int, taken: set[str], exclu
             out.append({"score": 1.0, "track": t})
             if k := norm(name):
                 taken.add(k)
-    return out
+    return out, False
 
 
 def catalog_rows(known: int) -> float:
@@ -399,10 +407,11 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
 
     seeds = pick_seeds(scores, rng)
     # A new listener's onboarding picks top the seeds up until their own history gives at least half of them.
-    picked = []
+    picked, partial = [], False
+    budget = OUTSIDE_BUDGET if outside_budget is None else outside_budget
     if len(seeds) < SEEDS // 2 and hasattr(store, "picks"):
-        picked = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds),
-                                       {_lead(s["track"]) for s in seeds} - {""}, exclude)
+        picked, partial = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds),
+                                                {_lead(s["track"]) for s in seeds} - {""}, exclude, budget)
         for e in picked:
             for a in e["track"].get("artists") or []:
                 k = _add_affinity(affinity, a, e["score"])
@@ -410,8 +419,6 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
                     known_artists.add(k)
         seeds += picked
     # Day-1 imported Spotify history seeding: top songs from imported listening history seed Genius immediately.
-    partial = False
-    budget = OUTSIDE_BUDGET if outside_budget is None else outside_budget
     if len(seeds) < SEEDS and resolve and hasattr(store, "top_outside_tracks"):
         lookups_until = time.monotonic() + budget
         taken_artists = {_lead(s["track"]) for s in seeds} - {""}
@@ -419,7 +426,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
         for imp in store.top_outside_tracks(max(SEEDS * 4, 24)):
             if len(seeds) >= SEEDS:
                 break
-            if seeds and time.monotonic() > lookups_until:
+            if time.monotonic() > lookups_until:
                 partial = True
                 break
             if exclude and exclude(imp):

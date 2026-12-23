@@ -176,7 +176,7 @@ impl App {
             }
             list = list.push(self.pane_row(i, it, i == sel, a));
         }
-        if items.is_empty() || matches!(self.search, Load::Loading) && items.len() <= 1 {
+        if items.is_empty() || matches!(self.search, Load::Failed(_)) || matches!(self.search, Load::Loading) && items.len() <= 1 {
             let msg = match &self.search {
                 Load::Loading => "Searching…".to_owned(),
                 Load::Failed(e) => format!("Search failed: {e}"),

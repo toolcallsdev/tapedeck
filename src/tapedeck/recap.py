@@ -1,9 +1,10 @@
 """Your week, month or year in Tapedeck, built from one account's listening.
 
 A "play" event is one listen. Minutes add the time each listen ran, as Profile always counted it and as Wrapped
-does: from the play to the next play, finish or skip, at most the song's length (10 minutes when unknown,
-`untimed` counts those) and at most 30 minutes. A song skipped after 40 seconds adds 40 seconds. Likes brought over from
-another service (`imported` events) are not listening and never count.
+does: from the play to the next play or skip, at most the song's length (10 minutes when unknown, `untimed` counts
+those) and at most 30 minutes. A song skipped after 40 seconds adds 40 seconds, and one with a finish, which the apps
+send at 90%, its whole length unless the next play or skip came sooner. Likes brought over from another service
+(`imported` events) are not listening and never count.
 Listening history brought over from Spotify (the `outside_plays` table) is listening: each of those plays counts as a
 play, and the time it ran counts as minutes, together with Tapedeck's own. A song is the same song across both when
 its title and lead artist match, so it ranks once.
@@ -85,13 +86,16 @@ def build(store: Store, period: str, tz_offset_min: int = 0, now: float | None =
         for field in ("video_id", "title", "artist", "cover"):
             if r[field]:
                 prev[field] = r[field]
-        if r["event"] != "play":  # a finish or skip only marks where the play before it stopped
+        if r["event"] != "play":  # a finish or skip only says how long the play before it ran
             continue
-        # The time it ran: to the next play, finish or skip (or now, or the period's end), at most its length.
-        end = rows[i + 1]["ts"] if i + 1 < len(rows) else min(now, hi)
+        # The time it ran: to the next play or skip (or now, or the period's end), at most its length.
+        ends = [n["ts"] for n in rows[i + 1:i + 3]] + [min(now, hi)] * 2
+        ran = ends[0] - r["ts"]
+        if i + 1 < len(rows) and rows[i + 1]["event"] == "finish":  # sent at 90%: the rest plays on until something else does
+            ran = min(ran / Store.FINISH_AT, ends[1] - r["ts"])
         if not r["duration"]:
             untimed += 1
-        seconds += max(0.0, min(end - r["ts"], r["duration"] or Store.UNKNOWN_LENGTH, Store.LONGEST_PLAY))
+        seconds += max(0.0, min(ran, r["duration"] or Store.UNKNOWN_LENGTH, Store.LONGEST_PLAY))
         plays[key] += 1
         day(r["ts"])
         seen: set[str] = set()

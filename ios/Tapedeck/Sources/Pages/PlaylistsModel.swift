@@ -41,7 +41,7 @@ final class PlaylistsModel {
     private(set) var lists: Load<[MyPlaylistRow]> = .idle
     /// An agent token can't have playlists (the list answers 403).
     private(set) var forbidden = false
-    /// The playlist on screen; `nil` while the list is.
+    /// The playlist Your Library has open, also while another tab or Now Playing is on screen; `nil` while the list is.
     private(set) var openID: String?
     private(set) var page: Load<MyPlaylist> = .idle
     /// A playlist made a moment ago opens with its name ready to type over.
@@ -66,6 +66,8 @@ final class PlaylistsModel {
     /// Changes on their way to the server. While there are any, nothing reloads: an old answer would undo them
     /// on screen.
     @ObservationIgnored private var edits = 0
+    /// The names the server has for the playlists opened so far: what a rename that fails goes back to.
+    @ObservationIgnored private var savedNames: [String: String] = [:]
     @ObservationIgnored private var listSeq = 0
     @ObservationIgnored private var pageSeq = 0
     @ObservationIgnored private var listReads = 0
@@ -90,7 +92,7 @@ final class PlaylistsModel {
         lists = .idle; forbidden = false; openID = nil; page = .idle; renameOnOpen = false
         imports = [:]; busy = []; toast = nil
         importJob = nil; importLoaded = false; importFailure = nil; importNote = nil; importSkipped = []
-        edits = 0; listSeq += 1; pageSeq += 1; failures = 0; waitUntil = .distantPast
+        edits = 0; savedNames = [:]; listSeq += 1; pageSeq += 1; failures = 0; waitUntil = .distantPast
         importReads = 0   // the old account's read may still be out; its answer is dropped by `still`
     }
 
@@ -103,9 +105,9 @@ final class PlaylistsModel {
     /// An upload is being read or sent right now.
     var importSending: Bool { importNote?.isError == false }
 
-    /// The playlists "Add to playlist" offers for a song: the newest, without the one on screen.
-    var addTargets: [MyPlaylistRow] {
-        Array((lists.ready ?? []).filter { $0.id != openID }.prefix(Th.addMenuRows))
+    /// The playlists "Add to playlist" offers for a song: the newest, without the one whose page asks.
+    func addTargets(leavingOut here: String?) -> [MyPlaylistRow] {
+        Array((lists.ready ?? []).filter { $0.id != here }.prefix(Th.addMenuRows))
     }
 
     /// The link a failed playlist's Retry imports again; `nil` while a Retry of it (or an import of its link) is
@@ -171,6 +173,7 @@ final class PlaylistsModel {
             readOK()
             // The list's row follows the page (count, state and name) between reloads of the list.
             updateRow(id) { $0.count = p.items.count; $0.state = p.state; $0.name = p.name }
+            savedNames[id] = p.name
             page = .ready(p)
         } catch {
             guard seq == pageSeq, openID == id else { return }
@@ -214,16 +217,17 @@ final class PlaylistsModel {
     // MARK: changes
 
     /// Make "New playlist", with `track` in it when given. `opening` shows its page with the name ready to type
-    /// over (the Playlists page does that); elsewhere a toast says the song was added.
-    func newPlaylist(with track: Track? = nil, opening: Bool = true) async {
+    /// over (the Playlists page does that); elsewhere a toast says the song was added. True when all of it worked.
+    @discardableResult
+    func newPlaylist(with track: Track? = nil, opening: Bool = true) async -> Bool {
         #if DEBUG
-        if demo { newDemoPlaylist(with: track, opening: opening); return }
+        if demo { newDemoPlaylist(with: track, opening: opening); return true }
         #endif
-        guard let client else { return }
+        guard let client else { return false }
         let made: NewPlaylist
         do { made = try await client.createPlaylist(name: PlaylistText.newPlaylist) } catch {
             if let words = failed(error) { show("Couldn't make a playlist: \(words)") }
-            return
+            return false
         }
         // The song goes in first, so the page opens with it.
         var addFailed: String?
@@ -234,7 +238,7 @@ final class PlaylistsModel {
                 signedOut = addFailed == nil
             }
         }
-        if signedOut { return }
+        if signedOut { return false }
         if let addFailed {
             show("Made the playlist, but the song wasn't added: \(addFailed)")
         } else if track != nil && !opening {
@@ -245,6 +249,7 @@ final class PlaylistsModel {
             await open(made.id)
         }
         await loadLists()
+        return addFailed == nil
     }
 
     func rename(to raw: String) async {
@@ -258,9 +263,18 @@ final class PlaylistsModel {
         do {
             try await client.renamePlaylist(p.id, name: name)
             endEdit()
+            savedNames[p.id] = name
         } catch {
             endEdit()
             if let words = failed(error) { show("Not renamed: \(words)") }
+            // The old name comes back here: without a connection the reload below fails too. A newer name typed since stays.
+            if let old = savedNames[p.id] {
+                if case .ready(var now) = page, now.id == p.id, now.name == name {
+                    now.name = old
+                    page = .ready(now)
+                }
+                updateRow(p.id) { if $0.name == name { $0.name = old } }
+            }
         }
         await resync()
     }
@@ -287,25 +301,28 @@ final class PlaylistsModel {
         await resync()
     }
 
-    /// Add a song to the end of playlist `pid`.
-    func add(_ track: Track, to pid: String) async {
+    /// Add a song to the end of playlist `pid`. True when the server took it.
+    @discardableResult
+    func add(_ track: Track, to pid: String) async -> Bool {
         let name = (lists.ready ?? []).first(where: { $0.id == pid })?.name ?? "playlist"
         if demo {
             updateRow(pid) { $0.count += 1 }
             show("Added to \(name)")
-            return
+            return true
         }
-        guard let client else { return }
+        guard let client else { return false }
         beginEdit()
+        defer { Task { await resync() } }   // the answer doesn't wait for it
         do {
             try await client.addToPlaylist(pid, track)
             endEdit()
             show("Added to \(name)")
+            return true
         } catch {
             endEdit()
             if let words = failed(error) { show("Not added to \(name): \(words)") }
+            return false
         }
-        await resync()
     }
 
     /// Take the song with item id `item` out of the playlist on screen.
@@ -323,6 +340,14 @@ final class PlaylistsModel {
         } catch {
             endEdit()
             if let words = failed(error) { show("Not removed: \(words)") }
+            // The song comes back here: without a connection the reload below fails too.
+            if case .ready(var now) = page, now.id == p.id {
+                now.putBack(gone)
+                page = .ready(now)
+                updateRow(p.id) { $0.count = now.items.count }
+            } else {
+                updateRow(p.id) { $0.count += 1 }
+            }
         }
         await resync()
     }

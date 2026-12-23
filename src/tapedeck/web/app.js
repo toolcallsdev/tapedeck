@@ -172,7 +172,7 @@ function signOut() {
       headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
       body: JSON.stringify({ now: null }),
     }).catch(() => {});
-    reportNow.said = false;  // the next person who signs in here has put nothing up yet
+    reportNow.said = reportNow.plays = reportNow.again = false;  // the next person who signs in here has put nothing up yet
     Promise.all([deletes, now]).finally(() => {
       fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${tok}` } }).catch(() => {});
     });
@@ -275,19 +275,24 @@ function event(track, kind) {
 function reportNow() {
   if (!TOKEN) return;
   if (reportNow.busy) { reportNow.again = true; return; }
+  const waited = reportNow.again;
+  reportNow.again = false;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
-  const now = t && t.video_id && audio.src && !handoff.following ? {
+  let now = t && t.video_id && audio.src && !handoff.following ? {
     video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
     cover: t.cover || null,
     position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
   } : null;
+  // A paused song doesn't take down another one that plays: the server thinks of two devices. Here the report between them was skipped.
+  if (waited && now && now.paused && reportNow.plays && reportNow.plays !== now.video_id) now = null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
+  if (!now || !now.paused || now.video_id === reportNow.plays) reportNow.plays = !!now && !now.paused && now.video_id;  // what the server has as playing
   reportNow.busy = true;
   api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {}).finally(() => {
     reportNow.busy = false;
-    if (reportNow.again) { reportNow.again = false; reportNow(); }
+    if (reportNow.again) reportNow();
   });
 }
 
@@ -314,8 +319,8 @@ $("#follow-leave").addEventListener("click", handoff.detach);
 window.addEventListener("pagehide", handoff.detach);
 // A page closed while a song plays takes the song down at once: otherwise the server would keep it "playing" in
 // Backrooms until it ends. A paused song is left alone: the server stops renewing it, so Backrooms lets it go 1 to 3
-// minutes after the pause (its activity lasts 3 minutes from the last report). `keepalive` lets the request finish
-// while the page is closing.
+// minutes after the pause (its activity lasts 3 minutes from the last report). Not one whose pause the server has yet to
+// hear of. `keepalive` lets the request finish while the page is closing.
 function clearNow() {
   if (!TOKEN) return;
   fetch("/api/backrooms/now", {
@@ -324,7 +329,7 @@ function clearNow() {
     body: JSON.stringify({ now: null }),
   }).catch(() => {});
 }
-window.addEventListener("pagehide", () => { if (!audio.paused) clearNow(); });
+window.addEventListener("pagehide", () => { if (!audio.paused || reportNow.again) clearNow(); });
 window.addEventListener("pageshow", e => { if (e.persisted) reportNow(); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reportNow(); });
 

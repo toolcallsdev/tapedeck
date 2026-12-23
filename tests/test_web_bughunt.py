@@ -316,6 +316,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     };
     const P = { queue: [{ video_id: "aaaaaaaaaaa", title: "S" }], i: 0, resumeAt: null, playWhenFetched: false };
     reportNow.said = true;  // when the song began
+    reportNow.plays = "aaaaaaaaaaa"; reportNow.again = true;  // and its pause still waits
     const current = () => P.queue[P.i];
     const artistsOf = () => "A";
     const audio = { paused: false, duration: 100, currentTime: 10, src: "/api/stream/aaaaaaaaaaa",
@@ -323,7 +324,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
                     removeAttribute(a) { if (a === "src") this.src = ""; }, load() {} };
     signOut();
     setTimeout(() => {
-      const first = calls.splice(0);
+      const first = [...calls.splice(0), { left: reportNow.plays || reportNow.again }];
       // The next person here plays nothing: their song on another device stays up when they come back to this tab and sign out.
       TOKEN = "next";
       reportNow();
@@ -334,31 +335,61 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     assert got == [[
         {"via": "fetch", "url": "/api/backrooms/now", "auth": "Bearer tok", "body": '{"now":null}'},
         {"via": "fetch", "url": "/api/logout", "auth": "Bearer tok"},
+        {"left": False},
     ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
 
 
+# What the server is told about the song: `answer()` ends the report on its way. With YouTube Music silent each one takes half a minute.
+REPORTS = """
+const nothing = () => {}, setPlayIcon = nothing, setPlaybackState = nothing, syncPosition = nothing, event = nothing, artistsOf = nothing;
+const TOKEN = "maya", handoff = { following: false }, P = { sentPlay: true }, open = [], told = [], say = (now) => told.push(now ? `${now.title} ${now.position_ms / 1000}${now.paused ? " paused" : ""}` : "nothing");
+const audio = { on: {}, src: "/api/stream/x", paused: false, currentTime: 0, duration: 200, addEventListener(name, f) { (this.on[name] ||= []).push(f); } };
+const api = (path, { body: { now } }) => { say(now); return new Promise((yes, no) => open.push({ yes, no })); };
+const window = { addEventListener: (name, f) => { window.close = f; } }, fetch = async (path, { body }) => say(JSON.parse(body).now);
+let song;
+const current = () => song, tell = (name) => audio.on[name].forEach((f) => f());
+const answer = async (how = "yes") => { open.shift()[how]({}); await new Promise((r) => setTimeout(r)); };
+const plays = (title) => { song = { title, video_id: title }; audio.paused = false; tell("playing"); }, pause = () => { audio.paused = true; tell("pause"); };
+const cued = (title) => { song = { title, video_id: title }; audio.paused = true; reportNow(); };  // as load() does
+"""
+
+
+def reports(js: str):
+    closes = re.search(r'^window\.addEventListener\("pagehide", .*clearNow.*$', APP.read_text(), re.MULTILINE).group(0)
+    return run("\n".join([REPORTS, fn("reportNow"), fn("clearNow"), closes, listeners("playing", "pause", "seeked")])
+               + "(async () => {" + js + "console.log(JSON.stringify(told)); })();")
+
+
 def test_what_plays_is_told_one_report_at_a_time():
-    # With YouTube Music silent each report takes half a minute, one after the other; a browser has six connections for everything.
-    got = run("""
-    const nothing = () => {}, setPlayIcon = nothing, setPlaybackState = nothing, syncPosition = nothing, event = nothing, artistsOf = nothing;
-    const TOKEN = "maya", handoff = { following: false }, P = { sentPlay: true }, open = [], told = [];
-    const audio = { on: {}, src: "/api/stream/x", paused: false, currentTime: 0, duration: 200, addEventListener(name, f) { (this.on[name] ||= []).push(f); } };
-    const api = (path, { body: { now } }) => { told.push(`${now.title} ${now.position_ms / 1000}${now.paused ? " paused" : ""}`); return new Promise((yes, no) => open.push({ yes, no })); };
-    let song;
-    const current = () => song, tell = (name) => audio.on[name].forEach((f) => f()), settle = () => new Promise((r) => setTimeout(r));
-    """ + fn("reportNow") + "\n" + listeners("playing", "pause", "seeked") + """
-    (async () => {
-      for (const title of ["Harbour", "Lantern", "Meadow"]) { song = { title, video_id: title }; tell("playing"); }
-      audio.currentTime = 60; tell("seeked");
-      const waiting = open.length;
-      open.shift().no(new Error("no answer")); await settle();
-      audio.paused = true; tell("pause");
-      open.shift().yes({}); await settle();
-      open.shift().yes({}); await settle();
-      console.log(JSON.stringify({ waiting, told, left: open.length }));
-    })();
-    """)
-    assert got == {"waiting": 1, "told": ["Harbour 0", "Meadow 60", "Meadow 60 paused"], "left": 0}, "and the last one says what is true then"
+    # The server takes them one after the other, and a browser has six connections for everything.
+    assert reports("""
+    ["Harbour", "Lantern", "Meadow"].forEach(plays);
+    audio.currentTime = 60; tell("seeked");
+    told.push(open.length);
+    await answer("no"); pause(); await answer(); await answer();
+    told.push(open.length);
+    """) == ["Harbour 0", 1, "Meadow 60", "Meadow 60 paused", 0], "and the last one says what is true then"
+
+
+@pytest.mark.parametrize(("js", "told"), [
+    # The server keeps a song that plays when it hears of another one that is paused: that could be a second device.
+    ("plays('Harbour'); plays('Lantern'); pause(); await answer();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); pause(); cued('Lantern'); await answer();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); await answer(); cued('Lantern'); plays('Lantern'); pause(); await answer();", ["Harbour 0", "Lantern 0 paused", "nothing"]),
+    ("plays('Harbour'); await answer(); pause(); cued('Lantern'); await answer();", ["Harbour 0", "Harbour 0 paused", "Lantern 0 paused"]),
+    ("plays('Harbour'); await answer(); cued('Lantern'); await answer(); plays('Lantern'); await answer();", ["Harbour 0", "Lantern 0 paused", "Lantern 0"]),
+], ids=["next, pause", "pause, next one cued", "a jam's next song, pause", "the pause was told", "no report was skipped"])
+def test_a_pause_that_waited_takes_down_the_song_told_before_it(js, told):
+    assert reports(js) == told
+
+
+@pytest.mark.parametrize(("js", "told"), [
+    ("plays('Harbour'); pause(); window.close();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); window.close();", ["Harbour 0", "nothing"]),
+    ("plays('Harbour'); await answer(); pause(); window.close();", ["Harbour 0", "Harbour 0 paused"]),  # the server lets a paused song go by itself
+], ids=["the pause still waits", "it plays", "the pause was told"])
+def test_closing_the_page_takes_down_a_song_the_server_has_as_playing(js, told):
+    assert reports(js) == told
 
 
 def test_prev_and_load_clear_pending_autoplay_play():

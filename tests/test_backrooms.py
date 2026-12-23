@@ -127,6 +127,25 @@ def test_private_songs_never_go_out_and_a_shown_one_is_taken_down(client, wire):
     assert all("privateSong" not in str(b) for *_, b in wire.calls)
 
 
+@pytest.mark.parametrize("paused", [False, True])
+def test_hiding_the_song_that_is_shown_takes_it_down_at_once(client, wire, monkeypatch, paused):
+    """No device reports a song that simply plays on, or stays paused."""
+    monkeypatch.setattr(backrooms, "_private", lambda account, vid: vid in {r["key"] for r in backrooms.Store(account=account).rules()})
+    client.put("/api/backrooms", headers=H, json=LINK)
+    song = {**SONG, "paused": paused}
+    assert now(client, song).json() == {"shared": True}
+
+    def hide(vid):
+        assert client.post("/api/private", headers=H, json={"kind": "song", "key": vid}).status_code == 201
+        return [m for _, _, m, _ in wire.calls]
+
+    assert hide("anotherSong") == ["PUT"]
+    assert now(client, song).json() == {"shared": True}
+    assert hide(SONG["video_id"]) == ["PUT", "DELETE"]
+    assert now(client, song).json() == {"shared": False}
+    assert len(wire.calls) == 2
+
+
 def test_paused_sharing_sends_nothing_and_a_revoked_link_is_forgotten(client, wire):
     client.put("/api/backrooms", headers=H, json={**LINK, "paused": True})
     assert now(client, SONG).json() == {"shared": False}

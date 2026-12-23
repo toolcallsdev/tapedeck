@@ -691,8 +691,12 @@ async def r_rules(request):
     if request.method == "GET":
         return ok(await _thread(lambda: deck(request).rules()))
     data = await body(request)
-    return ok(await _thread(lambda: deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"),
-                                                          data.get("label"))), 201)
+
+    def add():
+        rule = deck(request).add_rule(data.get("kind", ""), data.get("key", ""), data.get("ref"), data.get("label"))
+        backrooms.recheck(request.state.account)
+        return rule
+    return ok(await _thread(add), 201)
 
 
 async def r_permissions(request):

@@ -718,7 +718,13 @@ class Deck:
         sources = self.runtime.shared_outside()
         if not isinstance(sources, outside.Sources):
             return sources
-        return sources.off_disk(lambda: Store(account=self.account).encrypted)
+
+        def keep(write) -> None:
+            store = Store(account=self.account)
+            with store._write_tx():  # asked inside: encryption can be turned on while this waits to write
+                if not store.encrypted:
+                    write()
+        return sources.off_disk(keep)
 
     def _prefetch_ids(self, video_ids) -> int:
         if self.runtime is _DEFAULT_RUNTIME:

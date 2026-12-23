@@ -1841,12 +1841,12 @@ class Store:
         return True, json.loads(row["track"]) if row["track"] else None
 
     def xmatch_put(self, k: str, track: dict | None, now: float | None = None) -> None:
-        if self.encrypted:  # which songs are looked up follows from what this person plays: never on disk
-            sealed.matches.put(self._path, k, json.dumps(track) if track else None, now or time.time())
-            return
-        self.db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)",
-                        (k, json.dumps(track) if track else None, now or time.time()))
-        self.db.commit()
+        row = (k, json.dumps(track) if track else None, now or time.time())
+        with self._write_tx() as db:  # asked inside: encryption can be turned on while this waits to write
+            if not self.encrypted:
+                db.execute("INSERT OR REPLACE INTO xmatch (key, track, ts) VALUES (?, ?, ?)", row)
+                return
+        sealed.matches.put(self._path, *row)  # which songs are looked up follows from what this person plays: never on disk
 
     def prune_xmatch(self, now: float | None = None) -> int:
         """Delete expired xmatch cache rows older than XMATCH_TTL."""

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1042,6 +1043,36 @@ def test_a_lookup_that_was_on_its_way_while_it_was_turned_on_is_not_kept(client,
     db = sqlite3.connect(Store()._path)
     assert db.execute("SELECT COUNT(*) FROM outside_cache").fetchone() == (0,)
     db.close()
+
+
+@pytest.mark.parametrize("what", ["a song looked up", "an answer of another service", "the queue of their jam"])
+def test_what_is_written_while_it_is_being_turned_on_does_not_stay_on_disk(client, monkeypatch, tmp_path, what):
+    """Encrypting a long history takes seconds, and a write that comes meanwhile waits until it is done."""
+    from tapedeck.outside import Sources
+    from tapedeck.social import Social
+    person()
+    sara = sign_in(client)
+    listen(client, sara)
+    jams = Social().jams
+    jam = jams.start("sara", {"queue": [A, B, C], "index": 0})
+    monkeypatch.setattr(service, "_outside", Sources([], db_set=lambda k, v: Store().set_outside_cache(k, v)))
+    write = {
+        "a song looked up": lambda: Store(account="sara").xmatch_put("song:x", A),
+        "an answer of another service": lambda: service.Deck("owner", account="sara")._outside()._db_set("x", {"spotify": [A]}),
+        "the queue of their jam": lambda: jams.act("sara", jam["id"], {"type": "add", "tracks": [A]}),
+    }[what]
+    seal_all, writing = sealed._seal_all, []
+    with ThreadPoolExecutor(1) as other:
+        other.submit(Store).result()  # it has its connection
+
+        def slow(db, key):
+            seal_all(db, key)
+            writing.append(other.submit(write))
+            time.sleep(0.5)  # it gets as far as it can
+        monkeypatch.setattr(sealed, "_seal_all", slow)
+        lock(client, sara)
+        writing[0].result(10)
+    assert on_disk(tmp_path) == {}
 
 
 def test_a_request_with_a_key_from_before_a_reset_writes_nothing(client):

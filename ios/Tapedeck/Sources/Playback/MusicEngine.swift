@@ -216,6 +216,7 @@ final class QueueDeck: MusicDeck {
     func pause() { player.pause() }
 
     func seek(to seconds: Double) {
+        if let item = player.currentItem { entries[ObjectIdentifier(item)]?.ended = false }   // it can play to its end again
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
     }
 

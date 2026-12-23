@@ -88,6 +88,16 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(q.onEnded().contains(.report(song("b"), .finish)))
     }
 
+    func testTheLastSongPlayedAgainAfterItsEndIsANewListen() {
+        var q = Queue()
+        _ = q.setAutoplay(false)
+        _ = q.playList([song("a")], start: 0, position: 0)
+        for listen in 1...2 {
+            XCTAssertEqual(q.onPlaying(), [.report(song("a"), .play)], "listen \(listen)")
+            XCTAssertEqual(q.onEnded(), [.report(song("a"), .finish), .pause], "listen \(listen)")
+        }
+    }
+
     func testALengthThatCameLateGoesToEveryCopyWithoutOne() {
         var q = Queue()
         var known = song("a")

@@ -383,14 +383,12 @@ public struct Queue: Sendable {
     public mutating func onEnded() -> [QueueEffect] {
         var out: [QueueEffect] = []
         // A song that never made a sound was not listened to: leaving it is no finish.
-        if let t = current, sentPlay, !sentFinish {
-            sentFinish = true
-            out.append(.report(t, .finish))
-        }
+        if let t = current, sentPlay, !sentFinish { out.append(.report(t, .finish)) }
+        // What plays next is a new listen, also when it is this song again.
+        sentPlay = false
+        sentFinish = false
         if repeatMode == .one, let i = currentIndex, tracks.indices.contains(i), let id = tracks[i].videoId {
-            // The same song again, as a new listen: no Autoplay, no prefetch.
-            sentPlay = false
-            sentFinish = false
+            // The same song again: no Autoplay, no prefetch.
             out.append(.load(index: i, videoId: id, play: true))
             return out
         }

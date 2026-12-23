@@ -1860,6 +1860,50 @@ mod tests {
         assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "Play did not start the output");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zz_real_card() {
+        let sh = |c: &str| {
+            let o = std::process::Command::new("sh").args(["-c", c]).output().unwrap();
+            println!("$ {c} -> {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            o.status.success()
+        };
+        if std::env::var_os("ZZ_CHILD").is_none() {
+            sh("sudo apt-get install -y linux-modules-extra-$(uname -r) 2>&1 | tail -3");
+            sh("sudo modprobe snd-aloop pcm_substreams=1; sudo chmod a+rw /dev/snd/*; ls /dev/snd; cat /proc/asound/cards");
+            let me = std::env::current_exe().unwrap();
+            sh(&format!("ZZ_CHILD=1 timeout 60 {} zz_real_card --nocapture 2>&1 | grep -v 'POLLERR' | cut -c1-300 | head -80", me.display()));
+            panic!("ZZ done");
+        }
+        let name = "plughw:CARD=Loopback,DEV=0";
+        println!("ZZ names {:?}", cpal::traits::HostTrait::output_devices(&cpal::default_host()).unwrap().filter_map(|d| d.name().ok()).collect::<Vec<_>>());
+        let mut p = NativePlayer::new().unwrap();
+        p.set_volume(0.0);
+        p.set_output_device(Some(name.into()));
+        let state = |p: &NativePlayer| {
+            format!("streams opened {}, open {:?}, playing {}, at {:.2}", p.speakers.stream.load(Ordering::Relaxed), p.speakers.open.lock().unwrap(), p.is_playing(), p.position())
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        println!("ZZ picked: {}", state(&p));
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(3000));
+        println!("ZZ after 3 s: {}, lost {:?}, menu has it {}", state(&p), p.take_lost_output(), p.output_devices().iter().any(|n| n == name));
+        p.set_output_device(None);
+        std::thread::sleep(Duration::from_millis(1500));
+        p.set_output_device(Some(name.into()));
+        std::thread::sleep(Duration::from_millis(1500));
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(1000));
+        println!("ZZ before the stall: {}", state(&p));
+        let me = std::process::id();
+        assert!(std::process::Command::new("sh").args(["-c", &format!("kill -STOP {me}; sleep 0.4; kill -CONT {me}")]).status().unwrap().success());
+        std::thread::sleep(Duration::from_millis(2500));
+        println!("ZZ after the stall: {}, lost {:?}", state(&p), p.take_lost_output());
+        p.set_output_device(Some(name.into()));
+        std::thread::sleep(Duration::from_millis(2000));
+        println!("ZZ picked again: {}, lost {:?}", state(&p), p.take_lost_output());
+    }
+
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this
     /// computer's real sound system, with headphones that really come and go. Silent: at volume 0 the position still
     /// moves. (Not on Windows: its build machines have no sound device at all.)

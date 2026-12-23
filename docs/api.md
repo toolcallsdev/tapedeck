@@ -124,7 +124,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/search?q=&kind=all&limit=` | `{songs:[Track], albums:[Track], artists:[Track]}` from one upstream search (~0.5 s vs ~1.3 s for three). Use this for a merged results list. |
 | GET | `/api/album/{album_id}` | `{album_id, title, year, artists, cover, tracks:[Track]}` |
 | GET | `/api/artist/{artist_id}` | `{artist_id, name, cover, songs, albums, singles, related}` |
-| GET | `/api/playlist/{playlist_id}` | `{playlist_id, title, cover, tracks}` |
+| GET | `/api/playlist/{playlist_id}` | `{playlist_id, title, cover, tracks}`; a Spotify playlist also has `truncated`: Spotify shows only the first 100 songs, so there may be more |
 | GET | `/api/radio/{video_id}` | `[Track]`, up to 50 similar songs |
 | GET | `/api/track/{video_id}` | Track |
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |

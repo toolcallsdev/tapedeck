@@ -256,6 +256,18 @@ def test_anonymous_spotify_search_and_transparent_playlist_album_artist_browse(c
     assert bad.status_code == 400
 
 
+@pytest.mark.parametrize("kind", ["playlist", "album"])
+def test_a_spotify_page_has_every_song_spotify_gives_and_says_when_there_may_be_more(client, deck_env, monkeypatch, kind):
+    from tapedeck import spotify as sp_mod
+
+    songs = [Track(title=f"Song number {i:03d}", artists=["Band"], spotify_id=f"{i:022d}") for i in range(100)]
+    monkeypatch.setattr(sp_mod, "fetch", lambda link: ("Big list", songs, "playlist" in link))
+    monkeypatch.setattr(deck_env, "match", lambda want: Track(title=want.title, artists=want.artists, video_id="v" + want.spotify_id[-10:]))
+    page = client.get(f"/api/{kind}/spotify:{kind}:4444444444444444444444", headers=h(OWNER)).json()
+    assert [t["title"] for t in page["tracks"]] == [t.title for t in songs]
+    assert page.get("truncated", False) is (kind == "playlist")
+
+
 def test_parse_search_catalog_extracts_songs_albums_artists_and_playlists():
     payload = {
         "data": {

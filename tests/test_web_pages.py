@@ -277,3 +277,14 @@ def test_profile_counts_every_playlist_though_it_shows_the_last_ones():
     console.log(JSON.stringify(counts.map((x) => x.split(" ")[0])));
     """)
     assert got == ["20", "19", "18", "18"]
+
+
+@pytest.mark.parametrize(("more", "says"), [(True, "Spotify shows only the first 100 songs to apps without an account."), (False, "")])
+def test_a_spotify_playlist_with_more_songs_than_spotify_shows_says_so(more, says):
+    beside = """const band = ({ notes = [] }) => notes, songsAndTime = () => "", only = () => [];
+    const songs = el, art = el, shuffleButton = el, roundButton = el, moreButton = el;"""
+    got = page([const("linked"), fn("drawDetail"), beside], f"""
+    drawDetail("playlist", {{ title: "Big list", tracks: [{{ title: "One" }}], truncated: {json.dumps(more)} }}, "spotify:playlist:1");
+    console.log(JSON.stringify(view.textContent));
+    """)
+    assert got == says

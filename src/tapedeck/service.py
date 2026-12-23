@@ -996,7 +996,7 @@ class Deck:
     def album(self, album_id: str) -> dict:
         if found := self._spotify_album(album_id):
             name, wanted = found
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted))
             artists = list(dict.fromkeys(a for t in wanted for a in (t.artists or [])))[:3]
             if not artists and tracks:
                 artists = list(tracks[0].get("artists") or [])[:3]
@@ -1058,14 +1058,14 @@ class Deck:
     def playlist(self, playlist_id: str) -> dict:
         m = SPOTIFY_BROWSE_ID.fullmatch(playlist_id) if isinstance(playlist_id, str) else None
         if m and m.group(1) == "playlist":
-            name, wanted, _ = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
+            name, wanted, truncated = spotify.fetch(f"https://open.spotify.com/playlist/{m.group(2)}")
             for t in wanted:
                 if t.artists:
                     t.artists = outside._artists(t.artists[0])
-            tracks = self._resolve_tracks_parallel(wanted, limit=50)
+            tracks = self._resolve_tracks_parallel(wanted, limit=len(wanted))
             cover = next((t.get("cover") for t in tracks if t.get("cover")), None)
             return {"playlist_id": playlist_id, "title": name or "Spotify playlist", "cover": cover,
-                    "tracks": self._catalog(tracks)}
+                    "truncated": truncated, "tracks": self._catalog(tracks)}
         p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
                 "tracks": self._catalog(tracks[:importer.IMPORT_LIMIT])}

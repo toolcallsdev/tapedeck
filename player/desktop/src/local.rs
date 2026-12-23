@@ -7,7 +7,7 @@
 //!            ~/Library/LaunchAgents/com.tapedeck.app.server.plist, ~/Library/Logs/Tapedeck/server.log
 //!   Linux:   ~/.local/share/tapedeck-app/{…same…}, ~/.config/systemd/user/tapedeck-server.service,
 //!            ~/.local/state/tapedeck-app/server.log
-//!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current.txt names the build…, server-task.xml},
+//!   Windows: ~\AppData\Local\Tapedeck\{…same, but runtime\current is a folder and current.txt names its build…, server-task.xml},
 //!            ~\AppData\Local\Tapedeck\Logs\server.log, Scheduled Task "Tapedeck Server"
 //!   all:     ~/.config/tapedeck/env (0600 on unix), ~/.local/share/tapedeck (or TAPEDECK_DATA)
 use crate::anywhere;
@@ -126,8 +126,8 @@ impl Os {
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub support: PathBuf,
-    /// `…/runtime/current` (a symlink on macOS and Linux). On Windows use `runtime_dir`, which reads
-    /// `runtime/current.txt`.
+    /// `…/runtime/current` (a symlink on macOS and Linux, a real folder on Windows). Read it through `runtime_dir`,
+    /// which also knows where older apps kept the build on Windows.
     pub runtime: PathBuf,
     /// The service definition: the launchd plist, the systemd unit, or the Scheduled Task XML.
     pub service: PathBuf,
@@ -320,7 +320,7 @@ const TASK_CODE: &str = "import os, sys; sys.stdout = sys.stderr = open(sys.argv
 
 /// The Scheduled Task (Windows) for `user` (`DOMAIN\name`): starts at this user's logon with the user's own rights
 /// (no admin), restarts every minute after a failure, never times out. `runtime` is the resolved runtime folder
-/// (`runtime_dir`), since Windows has no `current` symlink. Written to disk as UTF-16 (`write_task_xml`).
+/// (`runtime_dir`). Written to disk as UTF-16 (`write_task_xml`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn task_xml(p: &Paths, runtime: &Path, user: &str) -> String {
     let pythonw = xml_escape(&runtime.join("pythonw.exe").to_string_lossy());
@@ -507,16 +507,36 @@ pub fn current_build(p: &Paths) -> Option<String> {
     fs::read_link(&p.runtime).ok()?.file_name()?.to_str().map(str::to_owned)
 }
 
-/// The runtime folder in use: `runtime/current` (a symlink) on macOS and Linux, the build `current.txt` names on
-/// Windows (`runtime/current`, which never exists there, before the first install).
+/// The runtime folder in use: `runtime/current`. On Windows an app up to 0.6.0 ran each build from its own folder; that
+/// one is in use while the build `current.txt` names still has it.
 pub fn runtime_dir(p: &Paths) -> PathBuf {
     match Os::CURRENT {
-        Os::Windows => current_build(p).map_or_else(|| p.runtime.clone(), |b| runtime_root(p).join(b)),
+        Os::Windows => {
+            current_build(p).map(|b| runtime_root(p).join(b)).filter(|d| d.is_dir()).unwrap_or_else(|| p.runtime.clone())
+        }
         _ => p.runtime.clone(),
     }
 }
 
-/// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link.
+/// `fs::rename` for Windows, tried again for up to 5 s: a server that was just stopped, or an antivirus scan of new
+/// files, can still hold a file in the folder for a moment (errors 5, access denied, and 32, sharing violation).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 20;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if tries > 1 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link. On Windows the server must
+/// be stopped: there the build's folder becomes `runtime/current` itself and the one before gets its own name back, so
+/// the server's program keeps the full path that Windows Firewall allowed.
 pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
     let name = if Os::CURRENT == Os::Windows { "current.txt.next" } else { "current.next" };
     let next = runtime_root(p).join(name);
@@ -530,6 +550,14 @@ pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
     }
     #[cfg(windows)]
     {
+        // Until the last step `current.txt` names the old build, and `runtime_dir` finds it under either name.
+        if p.runtime.exists() {
+            match current_build(p).map(|b| runtime_root(p).join(b)).filter(|own| !own.exists()) {
+                Some(own) => rename_patiently(&p.runtime, &own)?,
+                None => to_trash(&p.runtime)?, // a leftover: the build in use has its own folder
+            }
+        }
+        rename_patiently(&runtime_root(p).join(build), &p.runtime)?;
         fs::write(&next, format!("{build}\n"))?;
         fs::rename(&next, current_file(p))?; // replaces the old file (MoveFileEx with REPLACE_EXISTING)
     }
@@ -1507,7 +1535,7 @@ mod host {
         let _ = schtasks(&["/End", "/TN", TASK]);
     }
 
-    /// Writes the task (re-made at every start, so it names the runtime build `current.txt` names now), then
+    /// Writes the task (re-made at every start, so it names the runtime folder in use now), then
     /// starts it. A task the user disabled stays disabled: setup shows the "switched off" screen instead, as
     /// launchd refuses a job switched off in Login Items.
     pub fn install(p: &Paths) -> Result<(), LocalError> {

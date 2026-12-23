@@ -603,8 +603,9 @@ fn start_server(p: &Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
         }
         Err(Fault::Stopped) if prep.previous.is_some() => {
             let prev = prep.previous.take().unwrap_or_default();
-            local::point_current(p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
+            // Stopped first: Windows can't move the folder of a running server.
             local::bootout_and_wait(p).map_err(|e| Fault::Failed(e.to_string()))?;
+            local::point_current(p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
             prep.reused = launch()?;
             prep.upgrade_failed = true;
             Ok(prep)

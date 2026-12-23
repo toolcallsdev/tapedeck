@@ -39,6 +39,7 @@ protocol MusicDeck: AnyObject {
     func play()
     func pause()
     func seek(to seconds: Double)
+    func setEnd(_ seconds: Double, of id: String)   // where a song already in the deck ends
     func clear()
 }
 
@@ -64,7 +65,7 @@ struct TransitionRecord: Equatable, Sendable {
 final class QueueDeck: MusicDeck {
     private let player = AVQueuePlayer()
     private struct Entry {
-        let item: AVPlayerItem; let id: String; let end: Double?; let status: NSKeyValueObservation
+        let item: AVPlayerItem; let id: String; var end: Double?; let status: NSKeyValueObservation
         /// Reported to `onItemEnd` already: an item can advance via `didPlayToEndTimeNotification` and `currentItem` KVO.
         var ended = false
         /// Reported to `onFailed` already: an item can fail through its status and through the failed-to-end notification.
@@ -218,6 +219,13 @@ final class QueueDeck: MusicDeck {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
     }
 
+    func setEnd(_ seconds: Double, of id: String) {
+        for (key, entry) in entries where entry.id == id {
+            entries[key]?.end = seconds
+            entry.item.forwardPlaybackEndTime = CMTime(seconds: seconds, preferredTimescale: 600)
+        }
+    }
+
     func clear() {
         manualChange = true
         player.pause()
@@ -362,6 +370,12 @@ final class MusicEngine {
             plan?.fadeAt = nil
             arm(at: seconds)
         }
+    }
+
+    /// The length of a song came after it was loaded: it ends there, playing now or queued.
+    func setEnd(_ end: Double, of id: String) {
+        for d in decks { d.setEnd(end, of: id) }
+        if plan?.id == id { plan?.song.end = end }
     }
 
     func stop() {

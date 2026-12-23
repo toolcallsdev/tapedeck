@@ -61,6 +61,8 @@ final class QueueController: PlayQueue {
 
     func finished() -> Bool { run(state.onEnded()) != nil }
 
+    func setLength(_ seconds: Int, of id: String) { state.setLength(seconds, of: id) }
+
     func clear() { state.clear() }
 
     // The Now Playing queue. `k` counts the songs after the playing one, as the page lists them.

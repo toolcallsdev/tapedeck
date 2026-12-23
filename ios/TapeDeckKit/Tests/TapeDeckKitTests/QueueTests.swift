@@ -78,6 +78,15 @@ final class QueueTests: XCTestCase {
         XCTAssertFalse(q.onEnded().contains { if case .report(_, .finish) = $0 { true } else { false } })
     }
 
+    func testALengthThatCameLateGoesToEveryCopyWithoutOne() {
+        var q = Queue()
+        var known = song("a")
+        known.duration = 200
+        _ = q.playList([song("a"), song("b"), known, song("a")], start: 1, position: 0)
+        q.setLength(215, of: "a")
+        XCTAssertEqual(q.tracks.map(\.duration), [215, nil, 200, 215])
+    }
+
     func testStaleAutoplayAnswerIsDroppedAfterANewList() throws {
         var q = Queue()
         let fx = q.playList([song("a")], start: 0, position: 0)

@@ -47,6 +47,8 @@ final class Player {
     @ObservationIgnored private var seekTarget: (to: Double, at: ContinuousClock.Instant)?
     private static let seekPatience: Duration = .seconds(2)
     @ObservationIgnored private var skipsInARow = 0
+    /// Songs whose length the server is being asked for.
+    @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
     @ObservationIgnored private var resumeAfterInterruption = false
@@ -173,6 +175,8 @@ final class Player {
 
     /// Tells the engine which song follows the current one. Runs after every change to the queue or the audio route.
     private func prepareNext() {
+        askLength(queue.current)
+        askLength(queue.next)
         guard music.currentID != nil else { return }
         let crossfade = PlaybackSettings.crossfade(defaults)
         guard crossfade > 0 || PlaybackSettings.isGapless(defaults), let next = queue.next, let song = deckSong(next, playing: false) else {
@@ -182,6 +186,21 @@ final class Player {
         let overlap = CrossfadeRules.overlap(trigger: .naturalEnd, setting: crossfade, outgoingDuration: duration,
                                              incomingDuration: Double(next.duration ?? 0), incomingReady: true, airPlay: Self.onAirPlay)
         music.prepare(next: song, overlap: overlap)
+    }
+
+    /// The server lists some songs without a length (a Home row, a like imported by an older server), and the stream's header can
+    /// say twice the real one. So the server is asked for it, and the song ends there even if it is already playing.
+    private func askLength(_ track: Track?) {
+        guard !Self.demo, let track, (track.duration ?? 0) <= 0, let id = track.videoId, let client,
+              askingLength.insert(id).inserted else { return }
+        Task {
+            defer { askingLength.remove(id) }
+            guard let length = (try? await client.listenAlongTrack(id))?.duration, let end = StreamEndRules.end(serverDuration: length) else { return }
+            queue.setLength(length, of: id)
+            if current?.videoId == id { current?.duration = length }
+            music.setEnd(end, of: id)
+            upcomingChanged()
+        }
     }
 
     /// The phone is playing to an AirPlay speaker. Songs hand over gaplessly there; the two-player fade stays off.

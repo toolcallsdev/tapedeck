@@ -16,7 +16,7 @@
 //            q.setAutoplay(on)                          the "Autoplay, when the queue ends" switch
 //            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded()
-//   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:)
+//   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:), q.setLength(_:of:)
 //
 // `position` is always the playing song's position in seconds when the action happens (it decides skips).
 // Effects, and how the Mac app runs them (player/ui/src/app.rs `run`):
@@ -101,6 +101,11 @@ public struct Queue: Sendable {
     }
 
     public func isAuto(_ videoId: String) -> Bool { auto.contains(videoId) }
+
+    /// The length of a song that was queued without one, on every copy of it.
+    public mutating func setLength(_ seconds: Int, of videoId: String) {
+        for i in tracks.indices where tracks[i].videoId == videoId && (tracks[i].duration ?? 0) <= 0 { tracks[i].duration = seconds }
+    }
 
     public var autoplay: Bool { !autoplayOff }
 

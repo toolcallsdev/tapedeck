@@ -1180,7 +1180,7 @@ pub struct App {
     /// A toast's button other than Retry ("Undo"), with what it sends.
     pub(crate) toast_action: Option<(&'static str, Message)>,
     pub(crate) pl_missed: bool,
-    /// Imports this session started: total songs and Spotify's 100 cut, which only the import answer carries.
+    /// Imports this session started: total songs and whether songs were cut, which only the import answer carries.
     pub(crate) imports: HashMap<String, ImportStarted>,
     /// Imports in flight, by link, and failed playlists being retried, by id: repeats are ignored.
     pub(crate) pl_busy: std::collections::HashSet<String>,

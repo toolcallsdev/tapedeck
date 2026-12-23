@@ -119,6 +119,10 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(done.notes(started: nil, missedOpen: false), [.missed(2)])
         XCTAssertEqual(done.notes(started: nil, missedOpen: true), [.missed(2), .missedLine(0), .missedLine(1)])
 
+        // Only Spotify's cut is explained with Spotify's limit.
+        XCTAssertTrue(PlaylistText.truncated("spotify").contains("first 100 songs"))
+        XCTAssertTrue(PlaylistText.truncated("youtube").contains("first 1,000 songs"))
+
         XCTAssertEqual(MyPlaylist(id: "td-2", name: "x", state: "failed").notes(started: nil, missedOpen: false), [.failed])
         XCTAssertEqual(MyPlaylist(id: "td-3", name: "New playlist").notes(started: nil, missedOpen: false), [.empty])
     }

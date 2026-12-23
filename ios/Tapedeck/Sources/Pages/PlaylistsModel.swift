@@ -46,7 +46,7 @@ final class PlaylistsModel {
     private(set) var page: Load<MyPlaylist> = .idle
     /// A playlist made a moment ago opens with its name ready to type over.
     var renameOnOpen = false
-    /// Import answers this session got, by playlist id: the total to count toward, and Spotify's 100-song cut.
+    /// Import answers this session got, by playlist id: the total to count toward, and whether songs were cut.
     private(set) var imports: [String: ImportStarted] = [:]
     /// Links being imported and failed playlists being retried, until the server answers.
     private(set) var busy: Set<String> = []

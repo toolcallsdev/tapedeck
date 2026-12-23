@@ -160,7 +160,7 @@ struct PlaylistDetailView: View {
                 }
             }
         case .truncated:
-            Text(PlaylistText.truncated).style(Th.bodySm, Th.text3).frame(minHeight: Th.noteH)
+            Text(PlaylistText.truncated(p.source)).style(Th.bodySm, Th.text3).frame(minHeight: Th.noteH)
         case .missed(let k):
             Button { missedOpen.toggle() } label: {
                 HStack(spacing: Th.s6) {

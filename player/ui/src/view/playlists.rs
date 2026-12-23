@@ -23,6 +23,14 @@ pub(crate) fn matching_line(n: usize, total: Option<u32>) -> String {
     }
 }
 
+/// Why an import has fewer songs than its link: Spotify's own limit, or Tapedeck's (`IMPORT_LIMIT` on the server).
+pub(crate) fn truncated_line(source: Option<&str>) -> &'static str {
+    match source {
+        Some("spotify") => "Spotify shows only the first 100 songs to apps without an account.",
+        _ => "Tapedeck imports only the first 1,000 songs of a playlist.",
+    }
+}
+
 impl App {
     pub(crate) fn my_playlist_view(&self) -> El<'_> {
         let Route::MyPlaylist(id) = &self.route else { return Space::new().into() };
@@ -172,9 +180,7 @@ impl App {
             .spacing(th::S12)
             .align_y(iced::Center)
             .into(),
-            Note::Truncated => {
-                w::t("Spotify shows only the first 100 songs to apps without an account.", th::BODY_SM, th::TEXT_3).into()
-            }
+            Note::Truncated => w::t(truncated_line(p.source.as_deref()), th::BODY_SM, th::TEXT_3).into(),
             Note::Missed(k) => {
                 let caret = if self.pl_missed { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                 button(row![w::t(missed_line(k), th::BODY_SM, th::TEXT_3), w::ico(caret, th::ICON_PAGER, th::TEXT_3)].spacing(th::S6).align_y(iced::Center))

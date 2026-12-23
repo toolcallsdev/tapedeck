@@ -292,6 +292,9 @@ def _check_password(password) -> str:
     return password
 
 
+PLAYLIST_END = 1e9  # the slot every app sends for "at the end"
+
+
 def _check_slot(slot) -> float:
     if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not math.isfinite(slot) or slot < 0:
         raise ValueError("slot must be a finite number >= 0")
@@ -1175,6 +1178,10 @@ class Store:
                               (self.account, playlist_id, track["video_id"])).fetchone()
             if held:
                 return held[0]
+            if slot_f >= PLAYLIST_END:  # an import numbers on from the last song, so it can be past that slot already
+                top = db.execute("SELECT COALESCE(MAX(slot), 0) FROM playlist_items WHERE account=? AND playlist_id=?",
+                                 (self.account, playlist_id)).fetchone()[0]
+                slot_f = max(slot_f, top + 1)
             cur = db.execute(
                 "INSERT INTO playlist_items (account, playlist_id, slot, video_id, track, added)"
                 " VALUES (?,?,?,?,?,?)",

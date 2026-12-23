@@ -33,7 +33,7 @@ from .feeds import FEED_REBUILD_AFTER, FEED_TTL, SPARE_DEPTH, SPARE_QUIET, FeedC
 from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
-from .library import Log, download
+from .library import Log, download, video_of
 from .models import Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -431,6 +431,8 @@ def run_job(tracks: list[Track], log: Log, ytm: YTM, job: int | None = None, say
             continue
         done += 1
         if not created:
+            if video_of(path) == t.video_id:  # its own file, which the log knew elsewhere: the music folder was moved
+                log.moved(t.video_id, path)
             say(f"= already in library {where(path, t)}")
             if job:
                 log.update_job(job, done=done)

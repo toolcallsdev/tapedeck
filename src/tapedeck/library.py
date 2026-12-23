@@ -255,6 +255,12 @@ class Log:
                          m.get("artist"), m.get("album"), m.get("album_id"), m.get("cover")))
         self.db.commit()
 
+    def moved(self, video_id: str, path: Path) -> None:
+        """The file recorded for this song, if there is one, is at `path` now. It still belongs to the job that made it."""
+        self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
+                        (str(path), video_id))
+        self.db.commit()
+
     def job_files(self, job: int) -> list[Path]:
         return [Path(r[0]) for r in self.db.execute("SELECT path FROM files WHERE job=?", (job,))]
 

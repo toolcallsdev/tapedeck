@@ -123,3 +123,19 @@ def test_the_copy_that_is_there_is_played_when_an_older_one_is_gone(songs, tmp_p
         log.add(log.new_job(), A, None, path)
     old.unlink()
     assert log.have(A) == new
+
+
+def test_downloading_again_finds_a_file_that_was_moved_to_the_new_folder(songs, monkeypatch, tmp_path):
+    deck = service.Deck("owner")
+    first = get(deck, A, B)["id"]
+    new = tmp_path / "bigger disk"
+    config.library().rename(new)  # the owner moves the files, then picks the folder in Settings
+    monkeypatch.setenv("TAPEDECK_LIBRARY", str(new))
+    moved, theirs = (new / "Band" / "Singles" / f"Song {i}.m4a" for i in "ab")
+    theirs.write_bytes(m4a())  # a file of their own took the place of this one
+    again = get(deck, A, B)
+    assert (again["status"], again["done"], again["failed"]) == ("done", 2, 0)
+    assert deck.stream_source(A) == ("file", moved)
+    assert deck.stream_source(B)[0] == "url"
+    deck.undo(first)
+    assert not moved.exists() and theirs.exists(), "undo knows the moved file, and leaves alone what Tapedeck didn't make"

@@ -136,7 +136,10 @@ public struct HistoryEntry: Decodable, Hashable, Identifiable, Sendable {
     public var ts: Double
     public var videoId: String?
     public var title: String
+    /// Every name in one line.
     public var artist: String?
+    /// Each name; nil from a server that sends only the line.
+    public var artists: [String]?
     public var album: String?
     public var cover: String?
     /// `play`, `finish`, `skip`, `like`, `unlike` or `dislike`.
@@ -164,7 +167,7 @@ public struct HistoryEntry: Decodable, Hashable, Identifiable, Sendable {
 
     /// The entry as a song the player can play (the Mac app's `history_track`).
     public var track: Track {
-        Track(title: title, artists: artist.map { [$0] } ?? [], album: album, videoId: videoId, cover: cover)
+        Track(title: title, artists: artists ?? artist.map { [$0] } ?? [], album: album, videoId: videoId, cover: cover)
     }
 
     /// The History page, top to bottom: a day label before the first entry of each local day.

@@ -122,6 +122,20 @@ test("follow authenticates only to Backrooms, tolerates skew, mirrors pauses and
   assert.ok(!p.host);
 });
 
+test("a song that ended here stays silent until the host's next one, and plays again when the host starts it over", async t => {
+  const p = follower();
+  t.after(() => p.session.detach());
+  // At its end an element is paused, and play() then starts it from the beginning (the HTML standard).
+  Object.defineProperty(p.audio, "ended", { get() { return this.currentTime >= this.duration; } });
+  await p.frame();
+  p.audio.loaded();
+  Object.assign(p.audio, { currentTime: 220, paused: true });
+  await p.frame({ positionMs: 218500 }); // Backrooms hears of a playing song again every 100 s, this time just before its end
+  assert.equal(p.audio.paused, true);
+  await p.frame({ positionMs: 0 });
+  assert.deepEqual([p.audio.paused, p.audio.currentTime], [false, 0]);
+});
+
 test("abort prevents a late host track from taking over", async () => {
   let resolve;
   const p = follower({ getTrack: () => new Promise(done => { resolve = done; }) });

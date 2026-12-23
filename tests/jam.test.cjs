@@ -10,8 +10,9 @@ const item = (id, title, added_by = null) => ({ id, track: { video_id: title.pad
 
 function rig(over = {}) {
   const w = { now: 1_000_000, acts: [], loads: [], said: [], timers: [], answers: [] };
-  const audio = { paused: true, currentTime: 0, duration: 200, readyState: 4, seeking: false, ended: false, playbackRate: 1,
-    play() { if (w.refuse) return Promise.reject(Object.assign(new Error("no"), { name: "NotAllowedError" })); this.paused = false; return Promise.resolve(); },
+  // At its end an element is paused, and play() then starts it from the beginning (the HTML standard).
+  const audio = { paused: true, currentTime: 0, duration: 200, readyState: 4, seeking: false, get ended() { return this.currentTime >= this.duration; }, playbackRate: 1,
+    play() { if (w.refuse) return Promise.reject(Object.assign(new Error("no"), { name: "NotAllowedError" })); if (this.ended) this.currentTime = 0; this.paused = false; return Promise.resolve(); },
     pause() { this.paused = true; } };
   const state = (more = {}) => ({ id: "jam-1", rev: 1, state: "live", reason: null, name: "Sara's Jam", me: "p2", role: "guest", can_control: true,
     guest_control: true, people: [], queue: [item(1, "A"), item(2, "B"), item(3, "C")], index: 0, paused: false, position_ms: 10000,
@@ -137,6 +138,42 @@ test("a browser that refuses to start asks for a tap", async () => {
   assert.equal(w.acts.length, 0, "that tap only starts this speaker");
 });
 
+test("a song that ended here stays silent until the next one comes, and plays again when someone starts it over", async () => {
+  // A jam on a friend's server answers "it ended here" with what it heard last: the same song, at its end.
+  let last;
+  const polls = [], { w, audio, jam, state } = rig({ api: (url, opts = {}) => (opts.method ? Promise.resolve(last) : new Promise((resolve) => polls.push(resolve))) });
+  const tell = async (more) => { polls.at(-1)(state({ server_now_ms: w.now, ...more })); await settle(); };
+  const atTheEnd = async (early = 0) => { Object.assign(audio, { currentTime: 200, paused: true }); last = state({ rev: jam.state.rev, position_ms: 200000 - early, server_now_ms: w.now }); await jam.ended(); };
+  jam.enter(state({ position_ms: 195000, server_now_ms: w.now }));
+  await atTheEnd();
+  assert.equal(audio.paused, true, "the answer names the song that is over");
+  await atTheEnd(1000);
+  assert.equal(audio.paused, true, "also when this speaker was a second ahead of the others");
+  await tell({ rev: 3, position_ms: 200500, queue: [item(1, "A"), item(9, "New")] });
+  assert.equal(audio.paused, true, "someone added a song");
+  await tell({ rev: 4, position_ms: 0 });
+  assert.deepEqual([audio.paused, audio.currentTime], [false, 0], "Previous: it starts over");
+  await atTheEnd();
+  jam.hold();
+  jam.toggle();
+  assert.equal(audio.paused, true, "Catch up has nothing left to play either");
+  await tell({ rev: 5, index: 1, position_ms: 0 });
+  assert.deepEqual([w.loads.at(-1)[0], audio.paused], ["B", false]);
+});
+
+test("Pause stops this speaker when the server gives no answer, or says no", async () => {
+  for (const err of [new TypeError("Failed to fetch"), Object.assign(new Error("The Backrooms didn't answer"), { status: 502 }), Object.assign(new Error("Only the host"), { status: 403 })]) {
+    const { audio, jam, state, tick, w } = rig({ api: (url, opts = {}) => (opts.method ? Promise.reject(err) : new Promise(() => {})) });
+    jam.enter(state());
+    await assert.rejects(jam.toggle(), err, "the reason is still said");
+    assert.deepEqual([audio.paused, jam.held, w.shown.paused], [true, true, false], "paused on this device");
+    tick(5000);
+    jam.toggle();
+    assert.equal(audio.paused, false);
+    near(audio.currentTime, 15);
+  }
+});
+
 test("no answer: the music plays on and it asks again, more slowly each time", async () => {
   const { w, audio, jam, state } = rig();
   jam.enter(state());
@@ -161,11 +198,13 @@ test("the end: following stops, the song plays on, and the reason is said once",
   await settle();
   assert.equal(w.over, "host_left");
   assert.deepEqual([jam.on, audio.paused, audio.playbackRate, w.second], [false, false, 1, null]);
-  const again = rig();
-  again.jam.enter(again.state());
-  again.w.answers[0].reject(Object.assign(new Error("no"), { status: 404 }));
-  await settle();
-  assert.equal(again.w.over, "lost");
+  for (const status of [404, 403]) {  // gone, or the owner of the server no longer lets them use jams
+    const again = rig();
+    again.jam.enter(again.state());
+    again.w.answers[0].reject(Object.assign(new Error("no"), { status }));
+    await settle();
+    assert.deepEqual([again.jam.on, again.w.over], [false, "lost"], `${status}`);
+  }
 });
 
 test("starting a jam from the song already playing leaves the sound alone", () => {

@@ -8,6 +8,12 @@ public enum PlayEvent: String, Codable, Sendable, CaseIterable {
 /// Anything that can deliver one event to the server. `Client` is one; tests use fakes.
 public protocol EventSender: Sendable {
     func event(_ track: Track, _ event: PlayEvent) async throws(ClientError)
+    /// The same for one that had to wait: `at` is when it happened.
+    func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError)
+}
+
+extension EventSender {
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try await self.event(track, event) }
 }
 
 extension Client: EventSender {
@@ -16,6 +22,12 @@ extension Client: EventSender {
     public func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
         struct Body: Encodable { let track: Track; let event: PlayEvent }
         let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event)))
+    }
+
+    /// With `at` in Unix seconds. An older server ignores it and takes the event as happening now.
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) {
+        struct Body: Encodable { let track: Track; let event: PlayEvent; let at: Double }
+        let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event, at: at.timeIntervalSince1970)))
     }
 
     /// What to play when the queue runs out. `exclude` = video ids already queued.
@@ -44,6 +56,37 @@ extension Client: EventSender {
     }
 }
 
+/// The hearts tapped on this phone since it opened, by video id. Every page asks here: a page's own copy of a song keeps the
+/// `liked` it was loaded with.
+public struct Hearts: Sendable {
+    private var tapped: [String: Bool] = [:]
+
+    public init() {}
+
+    public func isLiked(_ track: Track) -> Bool {
+        track.videoId.flatMap { tapped[$0] } ?? track.liked
+    }
+
+    public mutating func set(_ track: Track, _ liked: Bool) {
+        if let id = track.videoId { tapped[id] = liked }
+    }
+
+    /// The hearts the server knows of: a list asked for now may be older than the ones still waiting to be sent.
+    public func sent(waiting: [PendingEvent]) -> Hearts {
+        var known = self
+        for e in waiting { if let id = e.track.videoId { known.tapped[id] = nil } }
+        return known
+    }
+
+    /// Songs the server just sent. What they say counts, since another device may have changed a like; not for a heart that
+    /// changed after they were asked for (`asked`: what `sent` gave then).
+    public mutating func hear(_ songs: [Track], asked: Hearts) {
+        for t in songs {
+            if let id = t.videoId, let was = asked.tapped[id], tapped[id] == was { tapped[id] = t.liked }
+        }
+    }
+}
+
 /// One event waiting to be sent, and the account it belongs to.
 public struct PendingEvent: Codable, Equatable, Sendable {
     public var id: UUID
@@ -51,9 +94,11 @@ public struct PendingEvent: Codable, Equatable, Sendable {
     public var event: PlayEvent
     /// Who listened. Files written before this field existed decode it as nil; those events can't be attributed and are dropped.
     public var account: String?
+    /// When it happened. Files written before this field existed decode it as nil: nobody knows.
+    public var at: Date?
 
-    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?) {
-        self.id = id; self.track = track; self.event = event; self.account = account
+    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?, at: Date? = nil) {
+        self.id = id; self.track = track; self.event = event; self.account = account; self.at = at
     }
 }
 
@@ -115,13 +160,18 @@ public final class Outbox: @unchecked Sendable {
     // Everything below is guarded by `lock`, which is never held across an `await`.
     private let lock = NSLock()
     private let store: OutboxStore
+    private let now: @Sendable () -> Date
     private var queue: [PendingEvent]
     private var account: String?
     private var sender: EventSender?
     private var flushing = false
+    /// When the server last answered an event that went without a time, by account. It keeps that one under the time it
+    /// arrived, so nothing sent after it may name an earlier time.
+    private var untimed: [String?: Date] = [:]
 
-    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil) {
+    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
+        self.now = now
         self.account = account
         self.sender = sender
         let loaded = store.load()
@@ -140,8 +190,35 @@ public final class Outbox: @unchecked Sendable {
     public func append(_ track: Track, _ event: PlayEvent) {
         lock.withLock {
             guard let account else { return }
-            queue.append(PendingEvent(track: track, event: event, account: account))
+            queue.append(PendingEvent(track: track, event: event, account: account, at: now()))
             store.save(queue)
+        }
+    }
+
+    /// Sends a like, unlike or dislike straight away and throws when it can't, for a page that then takes it back. While an
+    /// older one of the same song waits here, it waits behind that one instead: the server goes by the last one it hears.
+    public func send(_ track: Track, _ event: PlayEvent, through sender: EventSender) async throws(ClientError) {
+        let (who, older) = lock.withLock { (account, !opinions(on: track, by: account).isEmpty) }
+        guard !older else {
+            append(track, event)
+            await flush()
+            return
+        }
+        try await sender.event(track, event)
+        // The server keeps it under the time it arrived, so one tapped meanwhile that still waits may not name an earlier time.
+        lock.withLock {
+            let newer = opinions(on: track, by: who)
+            if newer.isEmpty { return }
+            for i in newer { queue[i].at = now() }
+            store.save(queue)
+        }
+    }
+
+    /// Where an account's likes, unlikes and dislikes of a song wait in `queue`. Called with the lock held.
+    private func opinions(on track: Track, by account: String?) -> [Int] {
+        queue.indices.filter {
+            let e = queue[$0]
+            return e.account == account && e.track.videoId == track.videoId && [PlayEvent.like, .unlike, .dislike].contains(e.event)
         }
     }
 
@@ -162,34 +239,47 @@ public final class Outbox: @unchecked Sendable {
             return true
         }
         guard started else { return .busy }
-        enum Step { case send(PendingEvent, EventSender), done, signedOut }
+        enum Step { case send(PendingEvent, EventSender, at: Date?), done, signedOut }
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
             let step: Step = lock.withLock {
                 // `self.`: a local `sender` is declared below in this scope, and older compilers bind the name to it.
                 guard let sender = self.sender, let account = self.account else { flushing = false; return .signedOut }
                 guard let head = queue.first(where: { $0.account == account }) else { flushing = false; return .done }
-                return .send(head, sender)
+                // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
+                let at = head.at.map { max($0, untimed[account] ?? $0) }
+                return .send(head, sender, at: at.flatMap { now().timeIntervalSince($0) > 10 ? $0 : nil })
             }
-            let head: PendingEvent, sender: EventSender
+            let head: PendingEvent, sender: EventSender, at: Date?
             switch step {
             case .done: return .empty
             case .signedOut: return .unauthorized
-            case .send(let h, let s): head = h; sender = s
+            case .send(let h, let s, let t): head = h; sender = s; at = t
             }
             do {
-                try await sender.event(head.track, head.event)
+                if let at {
+                    try await sender.event(head.track, head.event, at: at)
+                } else {
+                    try await sender.event(head.track, head.event)
+                }
             } catch .unauthorized {
                 lock.withLock { flushing = false }
                 return .unauthorized
             } catch {
                 if Self.retries(error) {
-                    lock.withLock { flushing = false }
-                    return .offline(error)
+                    // Another account may have signed in while this one's server gave no answer: its events go out now.
+                    let done: Bool = lock.withLock {
+                        if account == head.account { flushing = false }
+                        return !flushing
+                    }
+                    if done { return .offline(error) }
+                    continue
                 }
                 // Refused for good (or taken with an odd answer): done with it.
             }
             lock.withLock {
+                // Not for one an older version kept: the listens behind it can be from long ago, and do know when.
+                if at == nil, head.at != nil { untimed[head.account] = now() }
                 queue.removeAll { $0.id == head.id }
                 store.save(queue)
             }

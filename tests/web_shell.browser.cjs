@@ -29,6 +29,7 @@ const API = {
   "/api/feed": () => ({ shelves: [{ id: "genius-mix", title: "Quick picks", subtitle: "Picked for you", items: SONGS.slice(0, 12) }, { id: "mix-UC1", title: "Night Drive Mix", subtitle: "Night Drive and artists like them", items: SONGS.slice(5, 25) },
     { id: "listen-again", title: "Listen again", subtitle: "", items: SONGS.slice(10, 30) }, ...[1, 2, 3].map((n) => ({ id: `s${n}`, title: `Shelf ${n}`, subtitle: "", items: SONGS.slice(n, n + 12) }))] }),
   "/api/likes": () => likes, "/api/library": () => [], "/api/jobs": () => [], "/api/my/playlists": () => [{ id: "td-1", name: "Road trip", created: 1, count: 2 }],
+  "/api/my/playlists/td-1": () => ({ id: "td-1", name: "Road trip", items: SONGS.slice(0, 2).map((track, n) => ({ id: n, track })) }), "/api/social/shared/AbC": () => ({ mine: true, playlist_id: "td-1" }),
   "/api/profile": () => ({ playlists: [{ id: "td-1", name: "Road trip", count: 2, covers: [] }], top_artists: [{ name: "Night Drive", artist_id: "UC1", cover: "https://img.example/1" }] }),
   "/api/album/MPRE1": () => ({ title: "One", artists: ["Night Drive"], year: "2026", cover: "https://img.example/1", tracks: SONGS }),
   "/api/search": (u) => ({ songs: SONGS.slice(0, 5).map((t) => ({ ...t, title: `${u.searchParams.get("q")} ${t.title}` })), albums: [], artists: [{ kind: "artist", title: "Night Drive", artist_id: "UC1", artists: [] }], playlists: [] }),
@@ -345,6 +346,60 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     ok(await phone.locator("#menu").isHidden(), "and a tap outside closes it");
     ok(await phone.evaluate(() => view.scrollWidth <= view.clientWidth), "nothing scrolls sideways");
     await phone.context().close();
+
+    // Space pauses after a click on any control of the player; on a button reached with Tab it presses that button.
+    const keys = await open({ width: 1280, height: 800 });
+    await keys.locator("#view .quick .song").first().click();
+    const player = () => keys.evaluate(() => [current().title, isLiked(current()), SHUFFLE, REPEAT, R.what]);
+    for (const id of ["#next", "#np-like", "#shuffle", "#repeat", "#queue-btn", "#seek", "#volume"]) {
+      await keys.click(id);
+      await keys.evaluate(() => { if (audio.paused) return audio.play(); });
+      const was = await player();
+      await keys.keyboard.press("Space");
+      same(await player(), was, `Space after a click on ${id} does not press it again`);
+      await keys.waitForFunction(() => audio.paused);
+    }
+    // The queue is open now, so the page is narrow: Quick picks still show cover, title and length side by side.
+    same(await keys.locator("#view .quick .song").nth(1).evaluate((row) => {
+      const [cover, words, time] = [".art", ".two", ".time"].map((q) => row.querySelector(q).getBoundingClientRect());
+      return [cover.right <= words.left, words.width > row.offsetWidth / 3, words.right <= time.left];
+    }), [true, true, true], "beside the queue a quick pick's title has room between its cover and its length");
+    await keys.locator("#shuffle").focus();
+    for (let k = 0; k < 3; k++) await keys.keyboard.press(engine === "webkit" ? "Alt+Tab" : "Tab");  // Safari's own Tab skips buttons
+    ok(await keys.evaluate(() => document.activeElement.id) === "next", "Tab goes on to Next");
+    const at = (await player())[0];
+    await keys.keyboard.press("Space");
+    ok((await player())[0] !== at, "and Space there goes to the next song");
+    await keys.context().close();
+
+    // A link that moves on by itself (your own share link, an old address), opened directly: Back stays in Tapedeck.
+    for (const [link, to] of [["#/shared/AbC", "#/my/td-1"], ["#/privacy", "#/settings"]]) {
+      const direct = await open({ width: 390, height: 844 }, {}, link);
+      await direct.waitForFunction((to) => location.hash === to, to);
+      await direct.locator("#view .back").click();
+      await direct.waitForFunction((to) => location.hash !== to, to);
+      same(await direct.evaluate(() => location.hash), "#/library", `${link} opens ${to}, and Back goes to Your Library`);
+      await direct.context().close();
+    }
+
+    // A tablet: no pointer brings a row's buttons up, so they are there, and nothing takes a touch that can't be seen.
+    const tablet = await open({ width: 1080, height: 810 }, { isMobile: true, hasTouch: true });
+    const unseen = () => tablet.evaluate(() => [...document.querySelectorAll("#app button")].filter((b) => { const s = getComputedStyle(b); return b.offsetWidth && s.visibility === "visible" && s.opacity === "0" && s.pointerEvents !== "none"; }).map((b) => b.title || b.className));
+    const pick = tablet.locator("#view .quick .song").nth(1);
+    await pick.waitFor();
+    same(await unseen(), [], "on a tablet every button of Home can be seen");
+    same(await pick.evaluate((row) => { const at = [".art", ".two", ".acts", ".time"].map((q) => row.querySelector(q).getBoundingClientRect()); return at.slice(1).every((b, k) => at[k].width && at[k].right <= b.left) && at[1].width > row.offsetWidth / 3; }), true, "a quick pick has its title, More and its length side by side");
+    await tablet.evaluate(() => { location.hash = "#/album/MPRE1"; });
+    await tablet.locator("#view .song").nth(5).waitFor();
+    same([await unseen(), await tablet.locator("#view .song").nth(5).locator(".acts button").evaluateAll((all) => all.map((b) => b.title))], [[], ["Download", "Add to playlist", "Like", "More"]], "and every button of a row");
+    await tablet.locator("#view .song").nth(5).tap();
+    await tablet.locator("#queue-btn").tap();
+    const waiting = tablet.locator("#right .q-list .q-row");
+    ok(await waiting.first().locator(".q-grip").evaluate((b) => b.offsetWidth > 20 && getComputedStyle(b).opacity === "1"), "a queued song has its grip");
+    const before = await waiting.count();
+    await waiting.first().locator(".q-x").tap();
+    same([await waiting.count(), await tablet.evaluate(() => P.i)], [before - 1, 5], "and a touch on its X takes it out");
+    await tablet.context().close();
 
     // A jam's last song goes, and an answer comes after its person left: nothing of either stays.
     const late = await open({ width: 390, height: 844 });

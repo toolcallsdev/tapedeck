@@ -16,11 +16,14 @@ final class QueueController: PlayQueue {
 
     /// Where the Repeat mode is kept between launches, as the Mac keeps it in its settings file.
     static let repeatKey = "tapedeck.repeat"
+    /// The Autoplay switch, kept the same way. Nothing stored means on.
+    static let autoplayKey = "tapedeck.autoplay"
 
     init(outbox: Outbox = .app, defaults: UserDefaults = .standard) {
         self.outbox = outbox
         self.defaults = defaults
         state.setRepeat(RepeatMode(rawValue: defaults.string(forKey: Self.repeatKey) ?? "") ?? .off)
+        _ = state.setAutoplay(defaults.object(forKey: Self.autoplayKey) as? Bool ?? true)
     }
 
     private let defaults: UserDefaults
@@ -36,16 +39,23 @@ final class QueueController: PlayQueue {
     /// loads it again. Repeat All preloads the first song after the last, so the loop is gapless.
     var next: Track? {
         guard let i = state.currentIndex else { return nil }
-        if state.repeatMode == .one { return nil }
+        if state.repeatMode == .one || state.holdsAtEnd { return nil }
         if state.tracks.indices.contains(i + 1) { return state.tracks[i + 1] }
         return state.repeatMode == .all && state.tracks.count > 1 ? state.tracks.first : nil
     }
     var canSkipForward: Bool { state.canSkipForward }
+    var holdsAtEnd: Bool {
+        get { state.holdsAtEnd }
+        set { state.holdsAtEnd = newValue; onUpcoming?() }
+    }
     /// Under Repeat All the first song's Previous goes to the last song.
     var hasPrevious: Bool { (state.currentIndex ?? 0) > 0 || (state.repeatMode == .all && state.tracks.count > 1) }
 
     /// The playing song's position, which decides whether leaving it is a skip.
     private var position: Double { player?.time ?? 0 }
+
+    func newChoice() -> Int { state.newChoice() }
+    var choice: Int { state.choice }
 
     func replace(with tracks: [Track], startAt index: Int, client: Client) {
         self.client = client
@@ -60,6 +70,10 @@ final class QueueController: PlayQueue {
     }
 
     func finished() -> Bool { run(state.onEnded()) != nil }
+
+    func paused() { state.onPause() }
+
+    func setLength(_ seconds: Int, of id: String) { state.setLength(seconds, of: id) }
 
     func clear() { state.clear() }
 
@@ -79,6 +93,7 @@ final class QueueController: PlayQueue {
 
     func setAutoplay(_ on: Bool) {
         run(state.setAutoplay(on))
+        defaults.set(on, forKey: Self.autoplayKey)
         onUpcoming?()
     }
 
@@ -131,7 +146,7 @@ final class QueueController: PlayQueue {
             case .fetchAutoplay(let after, let exclude, let generation):
                 fetchAutoplay(after: after, exclude: exclude, generation: generation)
             case .pause:
-                player?.pause()
+                player?.halt()
             case .stop:
                 player?.stop()
             case .toast(let text):

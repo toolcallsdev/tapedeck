@@ -284,6 +284,33 @@ pub fn serve_off(cli: &Cli, port: u16) -> Outcome {
     run(cli.cmd().args(["serve", &format!("--https={port}"), "off"]), CLI_BUDGET)
 }
 
+/// The address Tapedeck has for its server on `local`, if any. Another app's address never counts.
+fn served(cli: &Cli, local: u16) -> Option<Served> {
+    match pick(&output(cli, &["serve", "status", "--json"])?, local) {
+        Pick::Already(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// The server moved from port `was` to `local`: its address goes along, as private or public as it was. Left behind, it
+/// would show whatever program uses `was` next.
+pub fn follow(cli: &Cli, was: u16, local: u16) {
+    let Some(s) = served(cli, was) else { return };
+    let o = if s.funnel { funnel_on(cli, s.port, local) } else { serve_on(cli, s.port, local) };
+    if o != Outcome::Done {
+        eprintln!("listen anywhere: the address still points at port {was}: {o:?}");
+    }
+}
+
+/// The server on `local` was removed: its address goes too.
+pub fn release(cli: &Cli, local: u16) {
+    let Some(s) = served(cli, local) else { return };
+    let o = serve_off(cli, s.port);
+    if o != Outcome::Done {
+        eprintln!("listen anywhere: the address on port {} is still on: {o:?}", s.port);
+    }
+}
+
 /// A bare `tailscale up` brings a signed-in Tailscale back on without changing its settings
 /// (`simpleUp` in the CLI's up.go).
 pub fn turn_on(cli: &Cli) -> Outcome {

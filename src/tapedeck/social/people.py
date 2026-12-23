@@ -34,9 +34,9 @@ def check(account: str) -> None:
 
 
 def takes_part(account: str) -> bool:
-    """Turned on, and allowed to use jams and sharing."""
+    """Still on this server, turned on, and allowed to use jams and sharing."""
     store = Store(account=account)
-    return not store.is_off(account) and store.may(account)["social"]
+    return not store.is_shut(account) and store.may(account)["social"]
 
 
 def everyone() -> list[str]:

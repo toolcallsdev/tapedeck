@@ -56,6 +56,14 @@ def test_too_large_files_are_reported_and_a_huge_folder_is_refused_before_readin
     assert "too large" in got["error"] and got["reads"] == [], "refused from sizes alone, nothing read"
 
 
+@pytest.mark.parametrize("path", ["Library.xml", "Takeout/takeout-001.zip"])
+def test_when_all_there_is_is_too_large_it_says_so_and_what_to_send(path):
+    got = _run(f'return await sendExport([big("{path}", 60 * 1024 * 1024), big("Takeout/cover.jpg", 1000)]);')
+    assert "too large" in got["error"] and path in got["error"] and "zip" in got["error"] and got["reads"] == [], got["error"]
+    got = _run('return await sendExport([big("Takeout/cover.jpg", 60 * 1024 * 1024)]);')
+    assert "No library files" in got["error"]
+
+
 def test_the_file_picker_offers_text_exports():
     picker = re.search(r'accept: "([^"]+)"', APP.read_text()[APP.read_text().index("async function importView"):])
     assert picker and ".txt" in picker.group(1).split(",")

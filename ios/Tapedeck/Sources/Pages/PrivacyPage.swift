@@ -304,7 +304,7 @@ struct PrivacyPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                notice = "Export failed: \(errorWords(error))"
+                notice = (error as? ClientError)?.needsUpdate(to: "export your data") ?? "Export failed: \(errorWords(error))"
             }
         }
     }
@@ -317,7 +317,7 @@ struct PrivacyPage: View {
     }
 
     private func resetTaste() {
-        change("Reset failed") { client in
+        change("Reset failed", needs: "reset your taste") { client in
             let res = try await client.resetTaste()
             if res.visitorReset { privacySettings?.hasVisitorId = false }
             notice = "Taste reset (\(res.removed) items removed; library & playlists kept)."
@@ -336,8 +336,9 @@ struct PrivacyPage: View {
         change("Rule not removed") { try await $0.removePrivateRule(id: rule.id) }
     }
 
-    /// The page already shows the change. If the server refuses it, show what the server has and say why.
-    private func change(_ failed: String, _ call: @escaping (Client) async throws -> Void) {
+    /// The page already shows the change. If the server refuses it, show what the server has and say why. `needs`: what an
+    /// older server can't do yet.
+    private func change(_ failed: String, needs: String? = nil, _ call: @escaping (Client) async throws -> Void) {
         guard !demo, let client = session.client else { return }
         Task {
             do {
@@ -346,7 +347,7 @@ struct PrivacyPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                notice = "\(failed): \(errorWords(error))"
+                notice = needs.flatMap { (error as? ClientError)?.needsUpdate(to: $0) } ?? "\(failed): \(errorWords(error))"
                 await load()
             }
         }

@@ -107,6 +107,15 @@ final class URLTests: XCTestCase {
         }
     }
 
+    /// iOS ignores NSAllowsArbitraryLoads when a narrower key stands beside it. With NSAllowsLocalNetworking there, only IP
+    /// addresses, .local names and names without a dot can be reached, and http://nas.lan:4540 never leaves the phone.
+    func testTheAppMayReachAPlainHttpServerByAnyName() throws {
+        let ios = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { u, _ in u.deletingLastPathComponent() }
+        let data = try Data(contentsOf: ios.appendingPathComponent("Tapedeck/Info.plist"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSAppTransportSecurity"] as? [String: Bool], ["NSAllowsArbitraryLoads": true])
+    }
+
     func testAddressesAreCleanedOrRefused() throws {
         XCTAssertEqual(try Client(address: " 192.168.1.20:4540 ").base.absoluteString, "http://192.168.1.20:4540/")
         XCTAssertEqual(try Client(address: "https://deck.tail1234.ts.net").base.absoluteString, "https://deck.tail1234.ts.net/")

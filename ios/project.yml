@@ -85,10 +85,10 @@ targets:
           - GeistMono-Medium.ttf
           - Phosphor.ttf
           - Phosphor-Fill.ttf
-        # Home servers are plain http on the LAN or a tailnet address.
+        # Home servers are plain http on the LAN or a tailnet address, by IP or by name. Only this key: iOS ignores it when
+        # NSAllowsLocalNetworking stands beside it, and a name with a dot (nas.lan, a tailnet name) is then refused.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: Tapedeck connects to the music server you run at home.
         # Signing in by scanning the Mac's "Pair a phone" code. The code is read only from this camera: the tapedeck://
         # links below never sign in (DeepLink.parse refuses pair-login), so no other app or website can hand one over.

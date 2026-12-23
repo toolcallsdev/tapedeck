@@ -95,6 +95,7 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(PlaylistText.missedLine(1), "1 song wasn't found on YouTube Music")
         XCTAssertEqual(PlaylistText.missedLine(3), "3 songs weren't found on YouTube Music")
         XCTAssertEqual(PlaylistText.matchingLine(12, total: 50), "Matching songs\u{2026} 12 of 50")
+        XCTAssertEqual(PlaylistText.matchingLine(60, total: 50), "Matching songs\u{2026} 50 of 50", "ten were there before the import")
         XCTAssertEqual(PlaylistText.matchingLine(4, total: nil), "Matching songs\u{2026} 4 so far")
     }
 
@@ -132,6 +133,10 @@ final class PlaylistTextTests: XCTestCase {
         done.missed = ["A — B", "C — D"]
         XCTAssertEqual(done.notes(started: nil, missedOpen: false), [.missed(2)])
         XCTAssertEqual(done.notes(started: nil, missedOpen: true), [.missed(2), .missedLine(0), .missedLine(1)])
+
+        // Only Spotify's cut is explained with Spotify's limit.
+        XCTAssertTrue(PlaylistText.truncated("spotify").contains("first 100 songs"))
+        XCTAssertTrue(PlaylistText.truncated("youtube").contains("first 1,000 songs"))
 
         XCTAssertEqual(MyPlaylist(id: "td-2", name: "x", state: "failed").notes(started: nil, missedOpen: false), [.failed])
         XCTAssertEqual(MyPlaylist(id: "td-3", name: "New playlist").notes(started: nil, missedOpen: false), [.empty])
@@ -245,6 +250,8 @@ final class PlaylistClientTests: XCTestCase {
         XCTAssertEqual(r.httpMethod, "POST")
         XCTAssertEqual(r.url?.path, "/api/my/playlists/import")
         XCTAssertEqual(try body(r) as? [String: String], ["link": link])
+        _ = try await client.importPlaylist(link: link, into: "td-31baa18e9403") // Retry
+        XCTAssertEqual(try body(sent()) as? [String: String], ["link": link, "into": "td-31baa18e9403"])
 
         // The live server's 400 for a link it can't read: the page shows its words.
         StubProtocol.answer = (400, #"{"error":"Paste a YouTube Music, Spotify or Apple Music playlist link"}"#)
@@ -362,12 +369,18 @@ private func message(_ body: () throws -> Upload) -> String {
 final class ExportTests: XCTestCase {
     override func tearDown() { removeScratch() }
 
-    func testAFolderSendsLibraryFilesAndNeverHistoryOrVideos() throws {
+    func testAFolderSendsLibraryFilesWithSpotifysHistoryAndNeverOtherHistoryOrVideos() throws {
         let d = try scratch("folder")
         try write(#"{"playlists":[]}"#, d.appendingPathComponent("Spotify Account Data/Playlist1.json"))
         try write("[]", d.appendingPathComponent("Spotify Account Data/StreamingHistory_music_0.json"))
+        try write("[]", d.appendingPathComponent("Spotify Account Data/watch-history.json"))
         try write("x", d.appendingPathComponent("Spotify Account Data/clip.mp4"))
-        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#], zips: [:], skipped: []))
+        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#,
+                                                            "Spotify Account Data/StreamingHistory_music_0.json": "[]"], zips: [:], skipped: []))
+        // The lifetime history comes in a download of its own.
+        let only = try scratch("history")
+        try write("[]", only.appendingPathComponent("Streaming_History_Audio_2020_0.json"))
+        XCTAssertEqual(try Export.read([only]), .files(files: ["Streaming_History_Audio_2020_0.json": "[]"], zips: [:], skipped: []))
     }
 
     func testAZipIsStreamedFromDiskAndUtf16TextIsDecoded() throws {

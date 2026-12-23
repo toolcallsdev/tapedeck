@@ -270,8 +270,11 @@ function event(track, kind) {
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
 // Along) or nothing loaded shows nothing.
+// One report at a time: the server takes them one by one, half a minute each while YouTube Music gives no answer, and six that
+// wait would leave the browser no connection for the music. What changed meanwhile is told after it, as it is by then.
 function reportNow() {
   if (!TOKEN) return;
+  if (reportNow.busy) { reportNow.again = true; return; }
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
   const now = t && t.video_id && audio.src && !handoff.following ? {
@@ -281,7 +284,11 @@ function reportNow() {
   } : null;
   if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
   reportNow.said = !!now;
-  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {});
+  reportNow.busy = true;
+  api("/api/backrooms/now", { method: "POST", body: { now } }).catch(() => {}).finally(() => {
+    reportNow.busy = false;
+    if (reportNow.again) { reportNow.again = false; reportNow(); }
+  });
 }
 
 const handoff = createHandoff({

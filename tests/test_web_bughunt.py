@@ -337,6 +337,30 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     ], [{"via": "fetch", "url": "/api/logout", "auth": "Bearer next"}]]
 
 
+def test_what_plays_is_told_one_report_at_a_time():
+    # With YouTube Music silent each report takes half a minute, one after the other; a browser has six connections for everything.
+    got = run("""
+    const nothing = () => {}, setPlayIcon = nothing, setPlaybackState = nothing, syncPosition = nothing, event = nothing, artistsOf = nothing;
+    const TOKEN = "maya", handoff = { following: false }, P = { sentPlay: true }, open = [], told = [];
+    const audio = { on: {}, src: "/api/stream/x", paused: false, currentTime: 0, duration: 200, addEventListener(name, f) { (this.on[name] ||= []).push(f); } };
+    const api = (path, { body: { now } }) => { told.push(`${now.title} ${now.position_ms / 1000}${now.paused ? " paused" : ""}`); return new Promise((yes, no) => open.push({ yes, no })); };
+    let song;
+    const current = () => song, tell = (name) => audio.on[name].forEach((f) => f()), settle = () => new Promise((r) => setTimeout(r));
+    """ + fn("reportNow") + "\n" + listeners("playing", "pause", "seeked") + """
+    (async () => {
+      for (const title of ["Harbour", "Lantern", "Meadow"]) { song = { title, video_id: title }; tell("playing"); }
+      audio.currentTime = 60; tell("seeked");
+      const waiting = open.length;
+      open.shift().no(new Error("no answer")); await settle();
+      audio.paused = true; tell("pause");
+      open.shift().yes({}); await settle();
+      open.shift().yes({}); await settle();
+      console.log(JSON.stringify({ waiting, told, left: open.length }));
+    })();
+    """)
+    assert got == {"waiting": 1, "told": ["Harbour 0", "Meadow 60", "Meadow 60 paused"], "left": 0}, "and the last one says what is true then"
+
+
 def test_prev_and_load_clear_pending_autoplay_play():
     got = run(fn("prev") + fn("load") + """
     const REPEAT = "off";

@@ -71,11 +71,18 @@ impl App {
             column(s.songs.iter().take(TOP_SONGS).enumerate().map(|(i, t)| self.track_row(i, t, TOP_COLS, true, None))),
         ]
         .width(Length::FillPortion(3));
-        let mut top_row = row![].spacing(th::S16);
-        if let Some(top) = s.artists.first().or_else(|| s.albums.first()) {
-            top_row = top_row.push(column![section_head("Top result", Space::new().into()), self.top_result(top)].width(Length::FillPortion(2)));
-        }
-        let mut page = column![top_row.push(songs), Space::new().height(th::SECTION_GAP)];
+        let first: El<'a> = match s.artists.first().or_else(|| s.albums.first()) {
+            Some(top) => {
+                let top = column![section_head("Top result", Space::new().into()), self.top_result(top)].width(Length::FillPortion(2));
+                if self.panel_width() < th::TOP_RESULT_BESIDE {
+                    column![top, songs].spacing(th::SECTION_GAP).into()
+                } else {
+                    row![top, songs].spacing(th::S16).into()
+                }
+            }
+            None => songs.into(),
+        };
+        let mut page = column![first, Space::new().height(th::SECTION_GAP)];
         for (title, items) in [("Artists", &s.artists), ("Albums", &s.albums), ("Playlists", &s.playlists)] {
             if !items.is_empty() {
                 page = page.push(self.strip(title, items, None));

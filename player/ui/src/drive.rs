@@ -438,6 +438,26 @@ fn a_short_queue_after_a_long_one_is_drawn() {
     assert_eq!((played, d.in_sight("list", "m0")), (true, true), "the first song after (another list, \"Clear queue\")");
 }
 
+/// The songs found first can be read in every window: beside the top result only where there is room for them.
+#[test]
+fn the_songs_under_a_top_result_keep_their_titles() {
+    let mut narrow = Vec::new();
+    for w in [390.0, 1100.0, 1200.0, 1280.0, 1440.0] {
+        let mut d = Drive::new(Size::new(w, 800.0));
+        let _ = d.app.open_right(crate::app::RightPanel::Queue);
+        let _ = d.app.update(Message::SearchInput("don".into()));
+        let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
+        let _ = d.app.update(Message::Go(Route::Search));
+        d.settle();
+        assert_eq!(d.app.column_shown(), w >= th::COLLAPSE_BELOW, "{w}: the queue is open beside the page");
+        let title = d.find("s0")[0].width;
+        if title < 90.0 {
+            narrow.push((w, title));
+        }
+    }
+    assert!(narrow.is_empty(), "(window, px for a title): {narrow:?}");
+}
+
 #[test]
 fn a_click_anywhere_in_the_search_field_lands_in_it() {
     let mut d = home(Size::new(1440.0, 900.0));

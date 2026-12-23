@@ -1,12 +1,12 @@
 """The feed and Autoplay learn which kind of pick a listener finishes. Every listener here is invented."""
 import random
 import sqlite3
-import time
 
 import pytest
 from starlette.testclient import TestClient
+from test_encrypted_history import lock, on_disk, person, play, sign_in
 
-from tapedeck import genius, sealed, service
+from tapedeck import genius, service
 from tapedeck.genius import build, trust
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -86,7 +86,6 @@ def test_a_play_remembers_what_suggested_it_and_agents_never_hear(client):
         for path in ("/api/history", "/api/feed", "/api/autoplay/seedSong002"):
             r = client.get(path, headers={"Authorization": f"Bearer {who}"})
             assert '"via"' not in r.text, (who, path)
-    assert client.delete("/api/history", headers=H).status_code == 200
 
 
 def test_the_feed_teaches_too(client):
@@ -98,16 +97,23 @@ def test_the_feed_teaches_too(client):
     assert Store().db.execute("SELECT via FROM events WHERE video_id=?", (vid,)).fetchone()[0]
 
 
-def test_an_encrypted_history_keeps_the_reason_sealed(tmp_path):
-    s = Store(tmp_path / "e.db")
-    heard(s, "artist", 3, 1)
-    key = sealed.Key("owner", b"k" * 32, "made-up")
-    with s._write_tx() as db:
-        sealed.put_event(db, key, {**{k: None for k in sealed._EVENT}, "ts": time.time(), "video_id": "x" * 11, "event": "finish",
-                                   "imported": 0, "via": "spotify"})
-    raw = s.db.execute("SELECT * FROM events WHERE event='enc'").fetchone()
-    assert raw["via"] is None and b"spotify" not in raw["enc_payload"]
-    assert "via=NULL" in sealed._BLANK
+def test_an_encrypted_history_keeps_the_reason_sealed(client, tmp_path):
+    person()
+    sara = sign_in(client)
+    def suggested(video_id):
+        service.default_runtime().feeds.suggest("sara", {video_id: "spotify-pick"})
+        for event in ("finish", "finish"):  # the second time they chose it themselves
+            play(client, sara, {"video_id": video_id, "title": video_id, "artists": ["A"]}, event)
+    def learned():
+        return Store(account="sara", key=Store().signed_in(sara)[1]).history_summary()["via"]
+    suggested("beforeLock1")
+    lock(client, sara)
+    assert learned() == {"spotify-pick": {"finish": 1}}
+    suggested("afterLock01")
+    assert learned() == {"spotify-pick": {"finish": 2}}
+    assert on_disk(tmp_path, ["spotify-pick"]) == {}
+    lock(client, sara, on=False)
+    assert learned() == {"spotify-pick": {"finish": 2}}
 
 
 def test_an_older_database_gets_the_column(tmp_path):

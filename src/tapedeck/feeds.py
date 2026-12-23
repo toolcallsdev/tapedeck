@@ -87,9 +87,12 @@ class FeedCache:
             for v in list(seen)[:max(0, len(seen) - SUGGESTED)]:
                 del seen[v]
 
-    def why(self, account: str, video_id: str) -> str | None:
-        """What suggested this song to them; None when nothing did, so they found it themselves."""
-        return self._suggested.get(account, {}).get(video_id)
+    def why(self, account: str, video_id: str, ends: bool) -> str | None:
+        """What suggested this song to them; None when nothing did, so they found it themselves. `ends`: they finished or
+        skipped it, and one suggestion is judged once, however often they play the song after that."""
+        with self._spares_guard:
+            seen = self._suggested.get(account, {})
+            return seen.pop(video_id, None) if ends else seen.get(video_id)
 
     def feed_lock(self, key: str) -> threading.Lock:
         with self._feed_locks_guard:
@@ -107,7 +110,8 @@ class FeedCache:
     def forget(self, account: str) -> None:
         """Drop this account's built feeds (and the agent feed, for the owner) so the next one starts from scratch."""
         keys = ("owner", "agent", "owner:locked") if account == OWNER else (f"owner:{account}", f"owner:{account}:locked")
-        self._suggested.pop(account, None)
+        with self._spares_guard:
+            self._suggested.pop(account, None)
         to_cancel: list[threading.Timer] = []
         for cache_key in keys:
             with self._spares_guard:

@@ -1099,8 +1099,9 @@ class Deck:
             items = [t.to_dict() if isinstance(t, Track) else t for t in s["items"]]
             s["items"] = flt.catalog([t for t in items if not unwanted(t)], owned, liked)
         shelves = [s for s in shelves if s["items"]]
-        if self.scope == "owner":
-            self.runtime.feeds.suggest(self.account, base.get("via") or {})
+        if self.scope == "owner" and not self.store.locked:
+            shown = {t.get("video_id") for s in shelves for t in s["items"]}
+            self.runtime.feeds.suggest(self.account, {v: k for v, k in (base.get("via") or {}).items() if v in shown})
         return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
 
     def _with_recent(self, shelves: list[dict]) -> list[dict]:
@@ -1616,7 +1617,8 @@ class Deck:
             picks.append(dict(t))
             via[t["video_id"]] = ",".join(sorted({AUTOPLAY_VIA.get(s, s) for s in c["votes"]}))
         if self.scope == "owner":
-            self.runtime.feeds.suggest(self.account, via)
+            if not self.store.locked:
+                self.runtime.feeds.suggest(self.account, via)
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
@@ -1661,8 +1663,9 @@ class Deck:
                         or type(e).__module__.startswith("ytmusicapi")):
                     raise
                 logger.warning("no catalog details for %s; storing the event as sent", track["video_id"])
-        learns = event in ("play", "finish", "skip")
-        self.store.add_event(track, event, via=self.runtime.feeds.why(self.account, track["video_id"]) if learns else None)
+        ends = event in ("finish", "skip")
+        via = self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None
+        self.store.add_event(track, event, via=via)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
         if event == "play" and agent_filter is not None and self.store.visitor_reporting():

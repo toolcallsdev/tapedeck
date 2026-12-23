@@ -548,23 +548,26 @@ fn switch_to(
     sp: &Arc<Speakers>,
     out: &Thread,
 ) -> Result<OpenStream, String> {
-    // Snapshot track generation and position at the old rate before blocking on CoreAudio open.
-    let gen_before = shared.track_gen.load(Ordering::Acquire);
-    let pos = shared.position();
-    let before = shared.out_rate.load(Ordering::Relaxed);
     let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
-    let (stream, rate) = match spatial {
+    let stream = at_its_rate(shared, cons, || match spatial {
         // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
         Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
             eprintln!("{e}: playing plain stereo");
             open()
         }),
         None => open(),
-    }?;
+    })?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Open a speaker and go over to its sample rate.
+fn at_its_rate<S>(shared: &Shared, cons: &Mutex<HeapCons<f32>>, open: impl FnOnce() -> Result<(S, u32), String>) -> Result<S, String> {
+    let before = shared.out_rate.load(Ordering::Relaxed);
+    let (stream, rate) = open()?;
     if rate != before {
-        // If a new track loaded while `open_stream` blocked, never seek the new track to the old
-        // track's timestamp; start it cleanly at 0.0 instead.
-        let target_pos = if shared.track_gen.load(Ordering::Acquire) == gen_before { pos } else { 0.0 };
+        // Asked only now, still at the old rate: opening can take seconds, and a seek or another song may have come meanwhile.
+        let target_pos = shared.position();
         // The decoder may already have read to the end: what is buffered gets dropped, so the song is not
         // over yet, and the re-seek decodes the ending again. Under end_lock until `rate_epoch` is bumped, so
         // the decoder can't mark the end in between (see `Shared::end_lock`).
@@ -576,7 +579,6 @@ fn switch_to(
         request_flush(shared, target_pos);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
-    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
@@ -2006,6 +2008,37 @@ mod tests {
             (0.3..0.9).contains(&p.position())
         });
         assert_eq!(shown, 7.0, "the position while the first seek waited");
+    }
+
+    /// Headphones with another sample rate are still connecting, and in that silence the person moves the seek bar, or a song
+    /// starts in its middle (a jam, Listen Along): the music goes on from there once they are open.
+    #[test]
+    fn a_place_asked_for_while_a_speaker_with_another_rate_opens_is_kept() {
+        for new_song in [false, true] {
+            let (mut p, mut speaker) = player_and_speaker();
+            p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+            wait("sound", 5.0, || {
+                speaker();
+                p.position() > 0.5
+            });
+            // The speaker's own ring is emptied by its next call.
+            let (shared, (_, ring)) = (p.shared.clone(), HeapRb::<f32>::new(64).split());
+            at_its_rate(&shared, &Mutex::new(ring), || {
+                if new_song {
+                    p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+                }
+                p.seek(5.0);
+                wait("the seek", 5.0, || (p.position() - 5.0).abs() < 0.1);
+                Ok(((), 48_000))
+            })
+            .unwrap();
+            let from = p.position();
+            wait("sound", 5.0, || {
+                speaker();
+                p.position() > from + 0.2
+            });
+            assert!((5.1..6.0).contains(&p.position()), "asked for 5.0, went on from {from} (new song: {new_song})");
+        }
     }
 
     /// Paused, or nothing played yet: the output stops after a second, or a Windows PC never goes to sleep and headphones

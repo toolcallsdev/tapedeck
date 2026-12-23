@@ -154,17 +154,17 @@ def song_key(track: Track | dict) -> str:
 
 
 def _key(name: str) -> str:
-    name = re.sub(r"\s*-\s*topic$|vevo$", "", (name or "").strip(), flags=re.IGNORECASE)
+    name = re.sub(r"\s*-\s*topic$|vevo$", "", (name or "").strip()[:MAX_NAME], flags=re.IGNORECASE)
     k = norm(name) or name.casefold()  # "!!!" stays "!!!"
     return k.removeprefix("the ")
 
 
 def _names(artists: list[str]) -> list[str]:
-    return [k for a in artists for k in (_key(x) for x in SPLIT_ARTISTS.split(a)) if k]
+    return [k for a in artists for k in (_key(x) for x in SPLIT_ARTISTS.split(a[:MAX_NAME])) if k]
 
 
 def _all_names(artists: list[str]) -> list[str]:
-    return [k for a in artists for k in (_key(x) for x in SPLIT_ALL_ARTISTS.split(a)) if k]
+    return [k for a in artists for k in (_key(x) for x in SPLIT_ALL_ARTISTS.split(a[:MAX_NAME])) if k]
 
 
 def _strip_credited_with(title: str, credited: set[str]) -> str:

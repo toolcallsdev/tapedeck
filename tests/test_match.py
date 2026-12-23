@@ -4,6 +4,7 @@ import pytest
 
 from tapedeck.match import best, norm, score, song_key
 from tapedeck.models import Track
+from tapedeck.ytm import YTM
 
 
 def T(title, artist, dur, vid=None):
@@ -159,8 +160,12 @@ def test_soundtrack_album_is_not_a_version():
 @pytest.mark.parametrize("crafted", ["a - " + "from " * 5_000, "(" * 12_000, "(official " * 3_000, "a" + " " * 12_000 + "b"],
                          ids=["from", "brackets", "official", "spaces"])
 def test_a_name_made_to_be_slow_is_read_in_no_time(crafted):
-    # Anyone signed in can put one in a playlist they share, and Python does nothing else while it searches a text.
+    # Anyone signed in can put one in a playlist they share or a library they bring over, and Python does nothing else while
+    # it searches a text.
+    youtube = YTM(gap=0)
+    youtube.search = lambda query, limit: [T("Song", "Band", 200)]
     began = time.process_time()
     song_key({"title": crafted, "artists": [crafted]})
     score(T(crafted, "Band", 200), T(crafted, "Band", 200))
+    youtube.match(T("Song", crafted, 200))
     assert time.process_time() - began < 1

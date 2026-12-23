@@ -829,7 +829,8 @@ if ("mediaSession" in navigator) {
 // Space plays or pauses, except on a button reached with the keyboard (Tab): there Space presses that button.
 // A button only clicked with the mouse is not :focus-visible, so Space still plays or pauses after a click. Asked when the
 // focus comes to it: once a key goes down, Chrome says yes for a clicked one too. An element that is still the active one
-// when it loses the focus gets it back: only the window lost it.
+// when it loses the focus gets it back: only the window lost it. A button that Escape gives the focus back to counts as reached
+// with the keyboard in Chrome, which then shows its ring.
 let focused = null, tabbed = false;
 document.addEventListener("focusin", (e) => { if (e.target !== focused) tabbed = e.target.matches(":focus-visible"); focused = e.target; });
 document.addEventListener("focusout", (e) => { if (e.target !== document.activeElement) focused = null; });
@@ -842,7 +843,7 @@ function shortcutKey(e) {
   if (e.code === "Space") {
     if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && tabbed) return;
     e.preventDefault();
-    $("#toggle").click();
+    if (!e.repeat) $("#toggle").click();  // held down, it is still one press
   }
   else if (e.key === "/" && slashToSearch()) e.preventDefault();
 }

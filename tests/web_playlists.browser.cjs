@@ -181,7 +181,7 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
     ok(!(await pill.count()), "Cancel takes it away");
     await more("Delete playlist");
     await page.evaluate(() => { window.toggled = 0; $("#toggle").addEventListener("click", () => { window.toggled += 1; }); });
-    await page.keyboard.down("Space");
+    for (let k = 0; k < 4; k++) await page.keyboard.down("Space");  // after the first, as a held key repeats
     ok(await page.locator("#view .del-line.on").count() === 1 && await page.evaluate(() => window.toggled) === 0, "Space holds it too, and does not play or pause as well");
     await page.keyboard.up("Space");
     const box = await go.boundingBox();

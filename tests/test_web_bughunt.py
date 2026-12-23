@@ -154,8 +154,9 @@ def test_escape_closes_one_layer_at_a_time():
     assert _escape(False, False, False, True) == {"menu": False, "story": False, "fs": False, "panel": False, "focused": "#queue-btn"}
 
 
-def _space(tag: str, keyboard_focus: bool, kind: str = "", comes_back: bool = False):
-    """Space on a control that got the focus with Tab or with a click. When a key goes down, Chrome calls it :focus-visible either way."""
+def _space(tag: str, keyboard_focus: bool, kind: str = "", then: tuple = (), held: bool = False):
+    """Space on a control that got the focus with Tab or with a click, and `then` these events. When a key goes down, Chrome calls it
+    :focus-visible either way."""
     m = re.search(r"^// Space plays or pauses, except .*?^}$", APP.read_text(), re.MULTILINE | re.DOTALL)
     assert m, "app.js has no Space shortcut"
     return run(f"""
@@ -169,8 +170,8 @@ def _space(tag: str, keyboard_focus: bool, kind: str = "", comes_back: bool = Fa
     if (!byTab) say("pointerdown");
     say("focusin");
     keyDown = true;
-    if ({json.dumps(comes_back)}) {{ say("focusout"); say("focusin"); }}  // to another window and back: the same element stays active
-    shortcutKey({{ code: "Space", key: " ", preventDefault() {{ prevented = true; }} }});
+    {json.dumps(then)}.forEach(say);
+    shortcutKey({{ code: "Space", key: " ", repeat: {json.dumps(held)}, preventDefault() {{ prevented = true; }} }});
     console.log(JSON.stringify({{ toggled, prevented }}));
     """)
 
@@ -182,9 +183,17 @@ def test_space_presses_a_button_reached_with_the_keyboard():
     assert _space("INPUT", False, "text") == {"toggled": 0, "prevented": False}
     # A button only clicked with the mouse keeps Space as play/pause, as do the seek bar and the page itself.
     assert _space("BUTTON", False) == {"toggled": 1, "prevented": True}
-    assert _space("BUTTON", False, comes_back=True) == {"toggled": 1, "prevented": True}
+    # To another window and back (the same element stays active), and a click on the button Tab had reached: clicked, both.
+    assert _space("BUTTON", False, then=("focusout", "focusin")) == {"toggled": 1, "prevented": True}
+    assert _space("BUTTON", True, then=("pointerdown",)) == {"toggled": 1, "prevented": True}
     assert _space("INPUT", False, "range") == {"toggled": 1, "prevented": True}
     assert _space("BODY", False) == {"toggled": 1, "prevented": True}
+
+
+def test_space_held_down_plays_or_pauses_once():
+    # A held key keeps sending keydown. "Hold to delete" on a playlist asks for just that, and takes only the first one for itself.
+    assert _space("BUTTON", False, held=True) == {"toggled": 0, "prevented": True}
+    assert _space("BODY", False, held=True) == {"toggled": 0, "prevented": True}
 
 
 def test_stale_desktop_view_answers_do_not_overwrite_the_current_page():

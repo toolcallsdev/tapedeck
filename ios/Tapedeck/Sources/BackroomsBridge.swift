@@ -6,7 +6,7 @@ import TapeDeckKit
 /// phone. The difference is where the link lives. The TapeDeck server holds it for the whole account, so this app
 /// stores no Backrooms token:
 /// - What this phone plays goes to the server (`POST /api/backrooms/now`), which checks the privacy rules and tells
-///   Backrooms.
+///   Backrooms, and the people on this server when this person shares with them. That needs no Backrooms link.
 /// - A pairing code is traded for a link, shown for a Yes or No, handed to the server, and dropped.
 /// - Listen Along uses the bearer that comes inside its own link, in memory, for as long as the stream is open.
 @MainActor @Observable
@@ -23,7 +23,7 @@ final class BackroomsLink {
     /// what it plays. App versions that knew only this one left it set, so `refresh` makes it a pause of the link.
     private(set) var pausedHere = false
     /// Sharing is paused, for the account (`status.paused`) or on this phone.
-    var sharingPaused: Bool { pausedHere || status?.paused == true }
+    var sharingPaused: Bool { status?.shares(pausedHere: pausedHere) == false }
     /// The friend this phone is listening along with.
     private(set) var following: String?
     /// The Mac app's toast. The toast clears it when it leaves.
@@ -363,7 +363,7 @@ final class BackroomsLink {
 
     /// Tells the server about a new song, play or pause, a seek, and every two minutes while a song plays.
     private func report() {
-        guard !demo, !busy, !refused, let player, let status, status.connected else { return }
+        guard !demo, !busy, !refused, let player, status != nil else { return }
         let sharing = following == nil && !sharingPaused
         guard sharing, let track = player.current, let id = track.videoId, DeepLink.videoId(id) else {
             if active {

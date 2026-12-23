@@ -473,7 +473,7 @@ private struct BackroomsSection: View {
         .confirmationDialog("Disconnect Backrooms?", isPresented: $disconnectConfirm, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { link.disconnect() }
         } message: {
-            Text("Tapedeck stops sharing what you play. You can connect again with a new code.")
+            Text("Tapedeck stops sharing what you play there. You can connect again with a new code.")
         }
     }
 

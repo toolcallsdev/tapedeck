@@ -296,6 +296,15 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(try sentBody(), ["base": "https://thebackrooms.app", "token": "br_app_fixture", "username": "alice", "paused": false])
     }
 
+    func testAPhoneWithoutABackroomsLinkStillSaysWhatItPlays() {
+        XCTAssertTrue(BackroomsStatus().shares(pausedHere: false))   // for the people on this server
+        XCTAssertTrue(BackroomsStatus().shares(pausedHere: true))    // that was a pause of a link that is gone
+        let linked = BackroomsStatus(connected: true, username: "alice")
+        XCTAssertTrue(linked.shares(pausedHere: false))
+        XCTAssertFalse(linked.shares(pausedHere: true))
+        XCTAssertFalse(BackroomsStatus(connected: true, username: "alice", paused: true).shares(pausedHere: false))
+    }
+
     func testReportingASongAndThenNothing() async throws {
         StubProtocol.answer = (200, #"{"shared": true}"#)
         let now = NowPlaying(videoId: "dQw4w9WgXcQ", title: "Song", artist: "Artist", positionMs: 42000, durationMs: 180000, paused: false)

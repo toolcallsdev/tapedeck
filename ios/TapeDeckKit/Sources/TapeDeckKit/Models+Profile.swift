@@ -245,6 +245,10 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
         canPause = try c.decodeIfPresent(Bool.self, forKey: .canPause) ?? false
         ended = try c.decodeIfPresent(Bool.self, forKey: .ended)
     }
+
+    /// Whether a phone says what it plays, to the server that answered this. Without a link it does too: the people on the
+    /// server see it, if this person shares with them. `pausedHere`: this phone's own pause, which is one of the link.
+    public func shares(pausedHere: Bool) -> Bool { !paused && !(connected && pausedHere) }
 }
 
 /// What this device plays, for `POST /api/backrooms/now`.

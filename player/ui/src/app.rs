@@ -3003,7 +3003,7 @@ impl App {
                         let c = Client::new(&base, None).map_err(err)?;
                         let l = c.login(&user, &pass).await.map_err(|e| match e {
                             tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
-                            tapedeck_core::Error::Status(429) => "Too many tries. Wait 10 minutes.".to_owned(),
+                            tapedeck_core::Error::Status(429) | tapedeck_core::Error::Said(429, _) => "Too many tries. Wait 10 minutes.".to_owned(),
                             e => e.to_string(),
                         })?;
                         Ok(Session { base, token: l.token })

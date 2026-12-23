@@ -555,6 +555,37 @@ fn the_menu_on_a_card_closes() {
     assert!(d.app.card_menu.is_none());
 }
 
+/// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
+#[test]
+fn a_narrow_window_shows_the_menus_it_opens() {
+    let mut d = Drive::new(Size::new(720.0, 1500.0));
+    assert!(d.app.narrow());
+    let album = Track { kind: Kind::Album, video_id: None, album_id: Some("a1".into()), ..song("First album", "c") };
+    d.app.search_q = "first".into();
+    d.app.palette.filter = Filter::Albums;
+    d.app.search = Load::Ready(SearchAll { albums: vec![album], ..Default::default() });
+    d.app.route = Route::Search;
+    d.settle();
+    let card = d.find("card")[0].center();
+    d.move_to(card);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    assert!(d.app.card_menu.is_some());
+    assert_eq!(d.find("Open album").len(), 1, "its menu is on the screen");
+    let _ = d.app.update(Message::CardMenu(None));
+
+    d.app.speaker_picker = true;
+    d.calls.borrow_mut().speaker = Some("Kitchen (AirPlay)".into());
+    d.app.route = Route::Settings;
+    d.settle();
+    let change = d.at_text("Change");
+    d.click(change);
+    d.shot("speakers-720");
+    // The list opens under the button; its first line goes back to the computer's own speaker.
+    let first = th::BUTTON_SM_H / 2.0 + 2.0 * th::S4 + th::MENU_ROW / 2.0;
+    d.click(Point::new(change.x, change.y + first));
+    assert_eq!((d.calls.borrow().speaker.clone(), d.app.speakers.is_none()), (None, true), "a press in the list picks it");
+}
+
 /// What the server's owner does not allow is not offered.
 #[test]
 fn what_a_person_may_not_do_is_not_shown() {

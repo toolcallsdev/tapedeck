@@ -84,6 +84,9 @@ impl App {
         if let Some(m) = self.account_menu() {
             layers = layers.push(m);
         }
+        if let Some(m) = self.card_menu_overlay() {
+            layers = layers.push(m);
+        }
         if let Some(m) = self.desktop_menu_overlay() {
             layers = layers.push(m);
         }

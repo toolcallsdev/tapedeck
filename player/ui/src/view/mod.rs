@@ -289,6 +289,11 @@ impl App {
         let open = self.speakers.is_some();
         let tint = if self.sleep.is_some() { th::ACCENT } else { th::TEXT_2 };
         let anchor = w::icon_button(icon::SPEAKER_HIFI, size, tint, Some(Message::SpeakerMenu(!open)));
+        self.speaker_popup(anchor)
+    }
+
+    /// `anchor` with the open speaker list on it.
+    pub(crate) fn speaker_popup<'a>(&'a self, anchor: El<'a>) -> El<'a> {
         let menu = self.speakers.as_ref().map(|names| {
             let picked = self.audio.output_device();
             let mark = |on: bool| if on { icon::CHECK } else { icon::SPEAKER_HIFI };

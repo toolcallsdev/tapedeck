@@ -9,7 +9,7 @@ from tapedeck.server import create_app
 from tapedeck.social import Social
 from tapedeck.store import Store
 
-A, B, C, D, E = (song(x) for x in "abcde")
+A, B, C, D, E, F, G = (song(x) for x in "abcdefg")
 
 
 @pytest.fixture
@@ -111,6 +111,42 @@ def test_added_songs_play_before_the_hosts_own_list_and_say_who_added_them(world
     assert titles(got) == ["Song A", "Song D", "Song E", "Song B", "Song C"]
     assert [(q["added_by"] or {}).get("name") for q in got["queue"]] == [None, "Omar", "Sara", None, None]
     assert titles(act(world.omar, path, "add", tracks=[C], next=True))[:2] == ["Song A", "Song C"]
+
+
+@pytest.mark.parametrize("to", [2, 4])
+def test_a_song_moved_down_the_queue_does_not_hold_up_the_ones_added_after_it(world, to):
+    path = together(world, A, B, C, D)
+    added = act(world.omar, path, "add", tracks=[E])["queue"][1]["id"]
+    act(world.sara, path, "move", item=added, to=to)
+    got = act(world.omar, path, "add", tracks=[F])
+    assert titles(got)[:3] == ["Song A", "Song F", "Song B"], "before the rest of the host's own list"
+    assert titles(got).index("Song E") == to + 1, "the song that was moved stays where it was put"
+    act(world.sara, path, "move", item=added, to=2)
+    assert titles(act(world.omar, path, "add", tracks=[G]))[:4] == ["Song A", "Song F", "Song E", "Song G"], "moved back up"
+
+
+def test_an_album_takes_the_place_of_the_hosts_list_also_behind_a_song_moved_down(world):
+    path = together(world, A, B, C)
+    ids = [q["id"] for q in act(world.omar, path, "add", tracks=[E])["queue"]]
+    act(world.sara, path, "move", item=ids[1], to=3)
+    assert titles(act(world.omar, path, "play_now", tracks=[F, G])) == ["Song A", "Song F", "Song E", "Song G"]
+
+
+@pytest.mark.parametrize("rest", [[], [C, D]])
+def test_a_song_moved_down_goes_before_the_ones_added_later_when_its_turn_comes(world, rest):
+    path = together(world, A, B, *rest)
+    added = act(world.omar, path, "add", tracks=[E])["queue"][1]["id"]
+    act(world.sara, path, "move", item=added, to=2)
+    act(world.sara, path, "next")
+    assert titles(act(world.omar, path, "add", tracks=[F])) == ["Song A", "Song B", "Song E", "Song F", *(s["title"] for s in rest)]
+
+
+def test_a_song_the_host_moved_up_keeps_its_place_and_the_ones_added_stay_in_order(world):
+    path = together(world, A, B, C)
+    ids = [q["id"] for q in act(world.omar, path, "add", tracks=[D])["queue"]]
+    act(world.sara, path, "move", item=ids[3], to=1)
+    assert titles(act(world.omar, path, "add", tracks=[E])) == ["Song A", "Song C", "Song D", "Song E", "Song B"]
+    assert titles(act(world.sara, path, "play_now", tracks=[F, G])) == ["Song A", "Song F", "Song C", "Song D", "Song E", "Song G"]
 
 
 def test_reordering_removing_and_jumping(world):

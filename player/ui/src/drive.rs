@@ -406,6 +406,26 @@ fn new_search_results_start_at_their_first_song() {
     d.settle();
     seen.push(d.in_sight("list", "d0"));
     assert_eq!(seen, [true; 3], "after another filter, other words, and another source with fewer songs");
+    // The covers of a filter too: a press where the first album belongs opens that one.
+    let albums = |p: &str| {
+        let album = |i: usize| Track { title: format!("{p}{i}"), kind: Kind::Album, album_id: Some(format!("{p}{i}")), ..Default::default() };
+        SearchAll { albums: (0..20).map(album).collect(), ..Default::default() }
+    };
+    d.tell(Message::PaletteFilter(Filter::Albums));
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(albums("e"))));
+    d.settle();
+    d.move_to(Point::new(800.0, 600.0));
+    for _ in 0..12 {
+        d.wheel(0.0, -60.0);
+    }
+    d.tell(Message::TopSearch("love you".into()));
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(albums("f"))));
+    d.settle();
+    let first = d.at_text("f0");
+    d.move_to(first);
+    d.press();
+    d.release();
+    assert_eq!(d.app.route, Route::Album("f0".into()));
 }
 
 /// A queue that became short is drawn, also when the long one before it was scrolled to its end.
@@ -1147,7 +1167,11 @@ fn every_row_of_the_command_pane_can_be_reached() {
     d.wheel(0.0, -600.0);
     let scrolled = !d.in_sight("pane-list", "abba 1");
     d.tell(Message::SearchInput("abb".into()));
-    assert_eq!((new, scrolled, d.in_sight("pane-list", "abba 1")), ([true; 2], true, true), "(new results, by the wheel, typing on)");
+    let typed = d.in_sight("pane-list", "abba 1");
+    d.wheel(0.0, -600.0);
+    d.tell(Message::Pasted(Some("abba".into())));
+    let pasted = d.in_sight("pane-list", "abba 1");
+    assert_eq!((new, scrolled, typed, pasted), ([true; 2], true, true, true), "(new results, by the wheel, typing on, pasting)");
 }
 
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has

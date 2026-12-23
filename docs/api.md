@@ -144,7 +144,7 @@ Search results, feed items and album tracks all have this shape:
 | POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike"}`. |
 | POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
 | GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, created, finished}]` |
-| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
+| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. 400, and nothing changes, while the folder they are in is missing or empty (its drive is not connected). |
 | GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
 | GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |

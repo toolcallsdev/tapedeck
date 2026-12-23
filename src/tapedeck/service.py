@@ -450,6 +450,9 @@ def undo_job(job: int, log: Log, say=lambda msg: None) -> int:
     files = log.job_files(job)
     if not files:
         raise NotFound(f"no files recorded for job {job}")
+    for root in {f.parents[2] for f in files if not f.exists()}:  # <root>/Album artist/Album/Song.m4a
+        if not any(root.glob("*")):  # a drive that isn't connected, not deleted files (its mount point can stay, empty)
+            raise ValueError("The folder these songs are in is missing or empty, so nothing was removed. Connect its drive and undo again")
     try:
         lib_root = config.library().resolve()
     except SystemExit:

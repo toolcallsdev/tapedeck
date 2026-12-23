@@ -909,3 +909,46 @@ def test_a_new_database_is_written_to_only_once_it_is_set_up(tmp_path, monkeypat
     first.join(10)
     second.join(10)
     assert opened.is_set()
+
+
+# ---- queries that must find their rows, not read past everybody else's --------------------------------------------
+def steps(db, call) -> int:
+    """How much work SQLite does for `call`, in hundreds of its own steps: the same on a slow computer and a fast one."""
+    n = [0]
+    db.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1), 100)
+    try:
+        call()
+    finally:
+        db.set_progress_handler(None, 0)
+    return n[0]
+
+
+def test_liked_songs_do_not_read_the_whole_history_again_and_again(tmp_path):
+    s = Store(tmp_path / "t.db")
+
+    def heard(event, ids):
+        s.db.executemany("INSERT INTO events (account, ts, video_id, title, event) VALUES (?,?,?,?,?)",
+                         [(s.account, 1000.0 + i, f"{event}{i:07d}", "Song", event) for i in ids])
+        s.db.commit()
+        s.db.execute("PRAGMA optimize")  # as at every stop
+
+    heard("like", range(5000))
+    before = steps(s.db, s.liked_tracks)
+    heard("play", range(5000, 25000))
+    assert [t["video_id"] for t in s.liked_tracks()] == [f"like{i:07d}" for i in reversed(range(5000))]
+    assert steps(s.db, s.liked_tracks) < 3 * before, "the plays are read through once at most, not once for every 500 likes"
+
+
+def test_closing_a_big_library_import_reads_it_once_not_once_per_playlist(tmp_path):
+    """It is one write, and nobody's play or like can be saved until it is done."""
+    s = Store(tmp_path / "t.db")
+    songs = [{"title": f"Song {i}", "artists": ["Band"]} for i in range(8000)]
+    iid = s.start_import("spotify", [(f"k{p}", f"List {p}", songs[:80]) for p in range(100)], songs, [])
+    s.db.execute("UPDATE import_items SET state=CASE WHEN seq % 20 THEN 'hit' ELSE 'miss' END")
+    s.db.commit()
+    s.db.execute("PRAGMA optimize")
+    read_once = steps(s.db, lambda: s.db.execute("SELECT SUM(LENGTH(want)) FROM import_items").fetchone())
+    closing = steps(s.db, lambda: s.finish_import(iid))
+    assert closing < 10 * read_once
+    lists = [s.playlist_meta(p["id"]) for p in s.playlists()]
+    assert {(p["state"], *p["missed"]) for p in lists} == {("ready", *(f"Song {i} — Band" for i in (19, 39, 59, 79)))}, "in order"

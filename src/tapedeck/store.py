@@ -1560,9 +1560,10 @@ class Store:
             for (pid,) in db.execute(
                 "SELECT DISTINCT target FROM import_items WHERE import_id=? AND what='song'", (iid,)
             ).fetchall():
+                # +seq: sorted here. By seq alone SQLite takes the primary key, and reads the whole import for every playlist.
                 missed = [_label(json.loads(r[0]), r[1]) for r in db.execute(
                     "SELECT want, state FROM import_items WHERE import_id=? AND target=? AND state IN ('miss','unchecked')"
-                    " ORDER BY seq", (iid, pid))]
+                    " ORDER BY +seq", (iid, pid))]
                 unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                        " state='pending'", (iid, pid)).fetchone()
                 db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
@@ -1823,10 +1824,11 @@ class Store:
         db = self.heard
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
+            # +ts: sorted here. By ts alone SQLite takes the index by time, and reads the whole history for every chunk.
             rows = db.execute(
                 "SELECT video_id, title, artist, artists_json, album, album_id, artist_id, cover, duration"
                 f" FROM events WHERE account=? AND video_id IN ({','.join('?' * len(chunk))})"
-                " ORDER BY ts, rowid",
+                " ORDER BY +ts, rowid",
                 (self.account, *chunk),
             )
             for r in rows:

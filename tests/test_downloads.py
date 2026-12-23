@@ -96,9 +96,12 @@ def test_each_song_is_saved_before_the_next_one_is_looked_up(songs, deck_env, mo
     monkeypatch.setattr(library, "fetch_audio", fetching)
     monkeypatch.setattr(config, "pause", lambda: seen.append("pause"))
     job = get(deck, A, B, C, "ddddddddddd", "eeeeeeeeeee")
-    assert seen == ["a", ("save a", 5, 0, 0), "b", "c", "pause", ("save c", 5, 1, 1), "d", "pause", ("save d", 5, 1, 2),
+    # The pause after "b": without the internet every lookup fails at once, and a list would be used up in minutes
+    assert seen == ["a", ("save a", 5, 0, 0), "b", "pause", "c", "pause", ("save c", 5, 1, 1), "d", "pause", ("save d", 5, 1, 2),
                     "e", "pause", ("save e", 5, 2, 2)]
     assert (job["status"], job["total"], job["done"], job["failed"]) == ("done", 5, 3, 2)
+    seen.clear()
+    assert (get(deck, B)["status"], seen) == ("failed", ["b"]), "nothing comes after it, so it is said at once"
 
 
 @pytest.fixture

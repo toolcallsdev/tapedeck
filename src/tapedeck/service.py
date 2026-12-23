@@ -558,6 +558,8 @@ def _look_up(items: list[dict], log: Log, job: int, lost: list, check, named: bo
         except Exception as e:
             logger.exception("lookup failed for %s", it)
             lost.append((it, e))
+            if n < len(items):
+                config.pause()  # without the internet each lookup fails at once: the whole list would be lost in minutes
         if not named and it.get("title"):
             log.update_job(job, label=_label([it, *items[1:]]))
             named = True

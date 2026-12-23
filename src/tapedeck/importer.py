@@ -27,6 +27,7 @@ BATCH = 10
 WORKERS = 6
 TRY_AGAIN = (5, 15, 45)  # seconds to wait before songs that got no answer are asked for again
 NO_ANSWER = object()     # an outage: says nothing about whether YouTube Music has the song
+BROKEN = object()        # the lookup failed in another way, such as an answer that can't be read
 
 
 def classify(link: str) -> tuple[str, str] | None:
@@ -129,7 +130,8 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
     """Match `wanted` (in order) and append the hits to playlist `pid`. Returns the songs that had no match.
     `open_store` makes a fresh Store; this thread and each matching thread open one, and all are closed at the end.
     `resolve(ytm, store, track_dict)` defaults to the cached matcher. A song that fails to match counts as missed and
-    the import goes on. When YouTube Music stops answering, the playlist ends as "failed" with what was found so far.
+    the import goes on. When YouTube Music stops answering, or no answer can be read, the playlist ends as "failed"
+    with what was found so far, and a song whose lookup failed is not called missing.
     If the playlist is deleted meanwhile, the import stops."""
     if resolve is None:
         def resolve(y, _store, t):
@@ -153,11 +155,12 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
             return resolve(ytm, thread_store(), t.to_dict())
         except Exception as e:  # one song's failure (a network blip, a locked database) must not end the import
             logger.exception("couldn't match %r for playlist %s", t.title, pid)
-            return NO_ANSWER if _transient(e) else None
+            return NO_ANSWER if _transient(e) else BROKEN
 
     store = None
     fallback = None
     missed: list[str] = []
+    unsure: list[str] = []  # those of `missed` whose lookup failed
     try:
         store = open_store()
         if all(t.video_id for t in wanted):
@@ -185,16 +188,18 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                         break
                     time.sleep(wait)
                     hits = list(ex.map(lambda t, hit: match(t) if hit is NO_ANSWER else hit, chunk, hits))
-                # One song that never gets an answer beside others that do is that song's trouble; more is an outage.
-                down = hits.count(NO_ANSWER) > 1 or hits == [NO_ANSWER]
+                # One song that fails beside others that don't is that song's trouble, also when it is the last one and
+                # has a batch to itself. Two without an answer, or a batch where every lookup failed, is not.
+                down = hits.count(NO_ANSWER) > 1 or (
+                    all(hit in (NO_ANSWER, BROKEN) for hit in hits) and not (i and hits == [BROKEN]))
                 found = []
                 for want, hit in zip(chunk, hits, strict=True):
-                    if hit is NO_ANSWER and down:
-                        continue
                     if isinstance(hit, dict) and hit.get("video_id"):
                         found.append({**hit, "kind": "song"})
-                    else:
-                        missed.append(_label(want))
+                        continue
+                    missed.append(_label(want))
+                    if hit in (NO_ANSWER, BROKEN):
+                        unsure.append(_label(want))
                 if found:
                     try:
                         store.add_playlist_items(pid, found)
@@ -202,6 +207,7 @@ def fill(open_store: Callable, ytm, pid: str, wanted: list[Track], resolve=None)
                         logger.info("playlist %s was deleted during its import; stopping", pid)
                         return missed
                 if down:
+                    missed = [label for label in missed if label not in unsure]
                     raise Unreachable(DOWN["youtube"])
         store.set_playlist_state(pid, "ready", missed)
     except Exception:  # runs on a background thread: log it and show "failed" on the playlist instead of raising

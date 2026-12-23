@@ -173,14 +173,15 @@ def test_one_bad_song_does_not_stop_the_import(tmp_path):
 def import_thirty(deck_env, monkeypatch):
     """Paste a Spotify playlist of 30 songs, all of them on YouTube Music. `trouble(title)` raises where it doesn't answer."""
     monkeypatch.setattr(importer, "TRY_AGAIN", (0, 0))
-    monkeypatch.setattr(spotify, "fetch", lambda ref: ("Road trip", _songs(*[f"Song {i}" for i in range(30)]), False))
     find = deck_env.match
 
-    def run(trouble):
+    def run(trouble, count=30):
         def match(want):
             trouble(want.title)
             return find(want)
 
+        songs = _songs(*[f"Song {i}" for i in range(count)])
+        monkeypatch.setattr(spotify, "fetch", lambda ref: ("Road trip", songs, False))
         monkeypatch.setattr(deck_env, "match", match)
         deck = service.Deck("owner")
         pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")["id"]
@@ -189,15 +190,20 @@ def import_thirty(deck_env, monkeypatch):
     return run
 
 
-@pytest.mark.parametrize("problem", [requests.ConnectionError("no route to host"),
-                                     YTMusicServerError("Server returned HTTP 429: Too Many Requests.")])
-def test_an_import_youtube_music_stops_answering_fails_and_blames_no_song(import_thirty, problem):
+OFFLINE = requests.ConnectionError("no route to host")
+UNREADABLE = KeyError("sectionListRenderer")  # ytmusicapi on a page that is laid out in a new way
+
+
+@pytest.mark.parametrize(("problem", "first", "count"), [
+    (OFFLINE, 13, 30), (YTMusicServerError("Server returned HTTP 429: Too Many Requests."), 13, 30),
+    (OFFLINE, 9, 30), (OFFLINE, 0, 1), (UNREADABLE, 0, 30), (UNREADABLE, 9, 30), (UNREADABLE, 0, 1)])
+def test_an_import_youtube_music_stops_answering_fails_and_blames_no_song(import_thirty, problem, first, count):
     def trouble(title):
-        if int(title.split()[1]) >= 13:
+        if int(title.split()[1]) >= first:
             raise problem
 
-    got = import_thirty(trouble)
-    assert [i["track"]["title"] for i in got["items"]] == [f"Song {i}" for i in range(13)], "what was found stays"
+    got = import_thirty(trouble, count)
+    assert [i["track"]["title"] for i in got["items"]] == [f"Song {i}" for i in range(first)], "what was found stays"
     assert (got["state"], got["missed"]) == ("failed", []), "Retry, and no song called missing"
 
 
@@ -221,6 +227,16 @@ def test_one_song_that_never_gets_an_answer_does_not_stop_the_import(import_thir
 
     got = import_thirty(trouble)
     assert (got["state"], len(got["items"]), got["missed"]) == ("ready", 29, ["Song 7 — Band"])
+
+
+def test_a_last_song_that_cannot_be_read_does_not_stop_the_import(import_thirty):
+    """It has its batch to itself; the songs before it show that YouTube Music's answers can be read."""
+    def trouble(title):
+        if title == "Song 30":
+            raise UNREADABLE
+
+    got = import_thirty(trouble, 31)
+    assert (got["state"], len(got["items"]), got["missed"]) == ("ready", 30, ["Song 30 — Band"])
 
 
 # ---- 6: limits on running imports, a thread-safe cache ------------------------------------------------------------

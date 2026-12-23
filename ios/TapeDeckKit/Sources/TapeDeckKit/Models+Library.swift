@@ -54,9 +54,9 @@ public struct Job: Decodable, Identifiable, Hashable, Sendable {
 
     public var byAgent: Bool { actor == "agent" }
 
-    /// "Started by owner · 20 songs", or "Started by an agent · 1 song".
+    /// "Started by owner · 20 songs" for the server's owner, "Started by an agent · 1 song", or "Started by sam · 1 song".
     public var startedLine: String {
-        "Started by \(byAgent ? "an agent" : "owner") · \(total) song\(total == 1 ? "" : "s")"
+        "Started by \(byAgent ? "an agent" : actor ?? "owner") · \(total) song\(total == 1 ? "" : "s")"
     }
 
     /// "7 / 20" beside the progress bar of a running job.

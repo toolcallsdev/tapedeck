@@ -23,6 +23,15 @@ pub(crate) fn status_glyph(status: &str) -> (char, iced::Color) {
     }
 }
 
+/// "Started by sara · 1 song": the server's owner is "owner", and so is a job from before jobs had names.
+fn started_line(j: &Job) -> String {
+    let who = match j.actor.as_deref() {
+        Some("agent") => "an agent",
+        who => who.unwrap_or("owner"),
+    };
+    format!("Started by {who} · {} song{}", j.total, if j.total == 1 { "" } else { "s" })
+}
+
 /// The time column: relative while the job is active, its local date and time after.
 pub(crate) fn job_time(j: &Job, now: f64) -> String {
     let created = j.created.as_deref().and_then(crate::when::parse_iso);
@@ -61,14 +70,13 @@ impl App {
         let hv = Hover::Row(k);
         let hovered = self.hover == Some(hv);
         let (glyph, gc) = status_glyph(&j.status);
-        let songs = format!("{} song{}", j.total, if j.total == 1 { "" } else { "s" });
         let who: El<'a> = if j.actor.as_deref() == Some("agent") {
-            row![w::ico(icon::ROBOT, th::ICON_CHIP, th::TEXT_2), w::t(format!("Started by an agent · {songs}"), th::SECONDARY, th::TEXT_2)]
+            row![w::ico(icon::ROBOT, th::ICON_CHIP, th::TEXT_2), w::t(started_line(j), th::SECONDARY, th::TEXT_2)]
                 .spacing(th::CHIP_GAP)
                 .align_y(iced::Center)
                 .into()
         } else {
-            w::one(format!("Started by owner · {songs}"), th::SECONDARY, th::TEXT_2).into()
+            w::one(started_line(j), th::SECONDARY, th::TEXT_2).into()
         };
         let status: El<'a> = match j.status.as_str() {
             "running" => {
@@ -133,6 +141,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_names_who_started_it() {
+        let line = |job| started_line(&serde_json::from_value(job).unwrap());
+        assert_eq!(line(serde_json::json!({"id": 4, "status": "done", "actor": "owner", "total": 20})), "Started by owner · 20 songs");
+        assert_eq!(line(serde_json::json!({"id": 3, "status": "done", "actor": "agent", "total": 50})), "Started by an agent · 50 songs");
+        assert_eq!(line(serde_json::json!({"id": 2, "status": "done", "actor": "sara", "total": 1})), "Started by sara · 1 song");
+        assert_eq!(line(serde_json::json!({"id": 1, "status": "done", "actor": null, "total": 2})), "Started by owner · 2 songs");
+    }
 
     #[test]
     fn job_times_follow_the_status() {

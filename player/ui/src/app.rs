@@ -8227,6 +8227,24 @@ mod tests {
         assert!(app.is_liked(&t));
     }
 
+    /// "Recommend again" in Settings doesn't like the song, even when its heart here is older than the "no" from the phone.
+    #[test]
+    fn a_song_recommended_again_is_not_liked() {
+        let (mut app, _) = test_app();
+        let t = song("a", "c");
+        let taken_back = || Message::TakenBack(0, Box::new(t.clone()), false, Ok(()));
+        let _ = app.update(Message::Like(t.clone()));
+        let _ = app.update(Message::LikeSaved(0, Box::new(t.clone()), true, Ok(())));
+        assert_eq!(app.update(Message::TakeBack(Box::new(t.clone()))).units(), 2, "the request and the toast");
+        assert_eq!(app.update(taken_back()).units(), 0, "a like nobody pressed");
+        assert!(!app.is_liked(&t));
+        // A heart pressed before the answer still goes after it.
+        let _ = app.update(Message::TakeBack(Box::new(t.clone())));
+        assert_eq!(app.update(Message::Like(t.clone())).units(), 1, "only the toast");
+        assert_eq!(app.update(taken_back()).units(), 1, "now the like goes");
+        assert!(app.is_liked(&t));
+    }
+
     /// A heart changed on the phone after it was changed here: Liked Songs from the server puts it right.
     #[test]
     fn a_like_changed_on_another_device_shows_here() {

@@ -974,7 +974,7 @@ class Deck:
                     "tracks": self._catalog(tracks)}
         p, tracks = self.ytm.playlist_tracks(playlist_id, limit=importer.IMPORT_LIMIT)
         return {"playlist_id": playlist_id, "title": p.get("title"), "cover": cover_url(p.get("thumbnails")),
-                "tracks": self._catalog(tracks)}
+                "tracks": self._catalog(tracks[:importer.IMPORT_LIMIT])}
 
     def radio(self, video_id: str) -> list[dict]:
         """Songs like this one, without the ones this person doesn't want recommended."""

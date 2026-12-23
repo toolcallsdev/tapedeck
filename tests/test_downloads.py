@@ -12,7 +12,7 @@ from mutagen.mp4 import MP4
 from social_kit import World
 from ytmusicapi.continuations import get_continuations_2025
 
-from tapedeck import cli, config, library, service, spotify
+from tapedeck import cli, config, importer, library, service, spotify
 from tapedeck.models import Track
 from tapedeck.ytm import YTM
 
@@ -248,6 +248,8 @@ def test_a_long_playlist_is_shown_and_downloaded_to_its_last_song(songs, deck_en
     assert (job["status"], job["total"], job["done"]) == ("done", 450, 450)
     assert deck.log.owned() == every
     assert {t["video_id"] for t in deck.playlist("PLlong")["tracks"]} == every, "its page has the songs it downloads"
+    ytm.api = LongPlaylist(1450)
+    assert len(deck.playlist("PLlonger")["tracks"]) == importer.IMPORT_LIMIT, "a page stops where an import does"
 
 
 def test_undo_is_offered_only_where_a_download_added_files(songs):

@@ -46,6 +46,7 @@ YT_NOT_SHARED = ("YouTube Music won't show this playlist: it's private or it doe
                  "the link again.")
 YT_LIKED = ("Your Liked Music is private to your account, so a link to it can't be read. In YouTube Music, add the "
             "songs to a playlist, set it to Public or Unlisted, and paste that playlist's link.")
+FROM_EXPORT = "This playlist came from a library export. Import the export again to finish it."
 SPOTIFY_LIKED = ("Liked Songs can't be read from a link. In Spotify, select Create then Playlist, add your liked songs "
                  "to it, and paste that playlist's link.")
 
@@ -80,6 +81,8 @@ def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
     At most IMPORT_LIMIT songs come back; `truncated` says the source had more."""
     if re.search(r"open\.spotify\.com/(?:intl-[\w-]+/)?collection/tracks", link):
         raise ValueError(SPOTIFY_LIKED)
+    if link.startswith("export:"):  # Store.start_import's mark, which the apps' Retry sends back as a link
+        raise ValueError(FROM_EXPORT)
     kind = classify(link)
     if not kind:
         raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")

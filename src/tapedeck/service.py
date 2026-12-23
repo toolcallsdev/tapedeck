@@ -1217,6 +1217,8 @@ class Deck:
             raise LookupError("no such playlist")
         if role != "owner":  # where it was imported from, and what wasn't found (it can be a song they hide), is theirs
             meta |= {"source_url": None, "missed": []}
+            if meta["state"] == "failed":  # nothing they can retry, and the apps would show a Retry that never ends
+                meta["state"] = "ready"
         return {**meta, "role": role, **sharing.page_extras(store, pid), "items": self.playlist_items(pid)}
 
     def rename_playlist(self, pid: str, name) -> bool:

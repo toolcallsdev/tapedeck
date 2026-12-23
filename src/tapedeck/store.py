@@ -1507,9 +1507,8 @@ class Store:
                     " ORDER BY seq", (iid, pid))]
                 unsettled = db.execute("SELECT 1 FROM import_items WHERE import_id=? AND target=? AND"
                                        " state='pending'", (iid, pid)).fetchone()
-                pl_state = "failed" if (unsettled or state == "failed") else "ready"
                 db.execute("UPDATE playlists SET state=?, missed=?, updated=? WHERE account=? AND id=?",
-                           (pl_state, json.dumps(missed) if missed else None, now, self.account, pid))
+                           ("failed" if unsettled else "ready", json.dumps(missed) if missed else None, now, self.account, pid))
             if imp:
                 empty_state = "failed" if state == "failed" else "ready"
                 db.execute(

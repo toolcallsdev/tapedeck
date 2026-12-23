@@ -322,6 +322,21 @@ def test_an_outage_that_never_ends_fails_the_import_with_a_way_out(ytm, monkeypa
     assert store.playlists()[0]["state"] == "failed"
 
 
+def test_a_stopped_import_marks_only_unfinished_playlists_and_their_retry_says_what_to_do(client):
+    store = Store(account="owner")
+    song = {"title": "Panama", "artists": ["Van Halen"]}
+    iid = store.start_import("spotify", [("Road trip", "Road trip", [song]), ("Gym", "Gym", [song])], [], [])
+    store.settle_items(iid, [(store.pending_items(iid, 1)[0], {**song, "video_id": "panamaxxxxx"})])
+    store.finish_import(iid, "failed", "YouTube Music stopped answering. Import again to finish.")
+    lists = {p["name"]: p for p in client.get("/api/my/playlists", headers=H).json()}
+    assert {name: p["state"] for name, p in lists.items()} == {"Road trip": "ready", "Gym": "failed"}
+    page = client.get(f"/api/my/playlists/{lists['Gym']['id']}", headers=H).json()
+    # The apps' Retry sends whatever source_url the page has as a link.
+    r = client.post("/api/my/playlists/import", json={"link": page["source_url"]}, headers=H)
+    assert (r.status_code, r.json()["error"]) == (
+        400, "This playlist came from a library export. Import the export again to finish it.")
+
+
 # ---- followed artists shape the feed -----------------------------------------------------------------------------
 def test_followed_artists_give_mixes_with_no_listening(deck_env, tmp_path):
     s = Store(tmp_path / "t.db")

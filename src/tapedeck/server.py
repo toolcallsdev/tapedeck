@@ -660,7 +660,7 @@ async def r_backrooms(request):
 
     def apply():
         paused = backrooms.status(account)["paused"]
-        out = (backrooms.pause(account, data, linked=request.query_params.get("linked") == "1") if request.method == "PATCH"
+        out = (backrooms.pause(account, data, linked=request.query_params.get("linked")) if request.method == "PATCH"
                else backrooms.adopt(account, data))
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)

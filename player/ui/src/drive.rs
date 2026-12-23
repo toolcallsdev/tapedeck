@@ -598,6 +598,8 @@ fn a_jam_begun_on_another_device_is_offered_and_not_started() {
     let p = d.at_text("Listen here");
     d.click(p);
     assert!(d.app.social.busy, "asks the server where the jam is now");
+    let _ = d.app.update(polled(Some(jam_state(1, 0, false, 0.0))));
+    assert!(!d.find("Listen here").is_empty(), "the card stays until that answer is here");
     let _ = d.app.update(so(So::Entered(false, Ok(jam_state(2, 1, false, 0.0)))));
     assert_eq!(d.app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
     let _ = d.app.update(so(So::Leave));

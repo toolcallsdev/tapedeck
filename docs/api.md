@@ -284,7 +284,7 @@ Up to **32** people. **The source of truth is the Tapedeck server the host is si
 
 | Call | |
 |---|---|
-| `GET /api/jams` | `{"jam": State\|null, "invites": [{"code", "name", "host": Person, "people": 3}]}`. Ask at start and every 30 s: a jam survives a reload and a server restart. Go on with the `jam` of the first answer when nothing plays on this device; otherwise it was begun on another device, so offer it and don't start it |
+| `GET /api/jams` | `{"jam": State\|null, "invites": [{"code", "name", "host": Person, "people": 3}]}`. Ask at start and every 30 s: a jam survives a reload and a server restart. Go on with the `jam` of the first answer when nothing plays on this device. Any other time offer it and don't start it: it was begun on another device |
 | `POST /api/jams {"queue": [Track], "index", "position_ms", "paused"}` | 201 State. Your current queue becomes the jam's. Songs you hide from agents stay out: `left_out` in this one answer says how many, and a hidden song that is playing makes way for the next. 409 if you are already in one. The song you are playing is the one that plays: don't reload it |
 | `POST /api/jams/join {"code"}` | State. 404 over or wrong code, 409 full or you are in another jam |
 | `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row |

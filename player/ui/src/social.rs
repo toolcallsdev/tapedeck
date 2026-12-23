@@ -630,8 +630,10 @@ impl App {
             Msg::Jams(Ok(j)) => {
                 self.social.invites = j.invites.into_iter().filter(|i| !self.social.waved.contains(&i.code)).collect();
                 let first = !std::mem::replace(&mut self.social.looked, true);
-                let jam = j.jam.filter(|s| self.social.jam.is_none() && !self.social.busy && s.state != "ended" && self.social.left.as_ref() != Some(&s.id));
+                let jam = j.jam.filter(|s| self.social.jam.is_none() && s.state != "ended" && self.social.left.as_ref() != Some(&s.id));
                 match jam {
+                    // Starting or joining one: that answer says which jam it is, and until then the panel stays as it is.
+                    _ if self.social.busy => Task::none(),
                     // Another start of the app: go on with it when nothing plays here. Any other time it was begun on
                     // another device, and playing it here is this person's to choose.
                     Some(s) if first && self.current_track().is_none() => self.social_update(Msg::Entered(false, Ok(s))),

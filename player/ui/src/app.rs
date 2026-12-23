@@ -3662,8 +3662,7 @@ impl App {
             Message::Prev => match self.queue.prev(self.position) {
                 Some(fx) => self.run(fx),
                 None => {
-                    self.held_at_end = false;
-                    self.audio.seek(0.0);
+                    self.seek_here(0.0);
                     Task::none()
                 }
             },

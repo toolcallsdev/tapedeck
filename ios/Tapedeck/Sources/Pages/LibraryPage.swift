@@ -260,6 +260,8 @@ struct LibraryPage: View {
                 DSEmpty(symbol: "music.note.list", title: "Make your first playlist", message: "Collect songs you love in one place.",
                         action: (label: "New playlist", run: { Task { await model.newPlaylist() } }))
                     .padding(.top, 32)
+            } else if entries.isEmpty && (filter == .albums || filter == .artists), let f = store.failure {
+                LibraryFailure(error: f) { Task { await reload() } }
             } else if entries.isEmpty && (filter == .albums || filter == .artists) {
                 DSEmpty(symbol: filter == .albums ? "square.stack" : "person.2", title: filter == .albums ? "No albums yet" : "No artists yet",
                         message: "Like or download songs and they show up here.")

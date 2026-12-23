@@ -214,6 +214,16 @@ def test_cli_finds_people_by_the_name_they_sign_in_with(deck_env, capsys, monkey
     assert "nina (login: ninamaria) removed" in capsys.readouterr().out
     cli.main(["account", "remove", "nina"])  # one person again
     assert Store().accounts() == []
+    # The owner is a person too: NAME can be "owner", and the command line lets somebody else sign in as that.
+    s.set_login("owner", "maya", pw)
+    s.add_account("ben")
+    s.set_login("ben", "owner", pw)
+    monkeypatch.setattr("sys.stdin", io.StringIO("a-third-long-password\n"))
+    with pytest.raises(SystemExit, match="two people"):
+        cli.main(["account", "password", "owner", "--password-stdin"])
+    assert (s.check_login("maya", pw), s.check_login("owner", pw)) == ("owner", "ben")
+    with pytest.raises(SystemExit, match="owner can't be removed"):
+        cli.main(["account", "remove", "maya"])
 
 
 # ---- review fixes (2026-11-03) -----------------------------------------------------------------

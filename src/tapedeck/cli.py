@@ -329,7 +329,7 @@ def cmd_account(a) -> None:
         # have the old username since.
         name = a.name.strip().lower()
         a.name = store.account_for_username(name) or name
-        if a.name != name and name in [r["name"] for r in store.accounts()]:
+        if a.name != name and name in ("owner", *(r["name"] for r in store.accounts())):
             raise SystemExit(f"{name!r} is two people: {name} (login: {store.login_for(name) or 'none'}) and {a.name} (login: {name}). "
                              "Use the name only one of them has. Nothing was changed")
     if a.action == "add":
@@ -365,6 +365,8 @@ def cmd_account(a) -> None:
         store.set_login(a.name, user, pw, current, a.forget_history)
         print(f"{a.name} signs in as {user!r}; their other devices were signed out")
     elif a.action == "remove":
+        if a.name == "owner":
+            raise SystemExit("the owner can't be removed")
         login = store.login_for(a.name) if a.name else None
         if not a.name or not store.remove_account(a.name):
             raise SystemExit(f"no account {a.name!r}")

@@ -287,6 +287,12 @@ async fn share_request(url: url::Url, local_token: String, connection: Option<Co
     Some(request.bearer_auth(local_token).send().await.ok()?.status().as_u16())
 }
 
+/// Pause or resume the copy a server has, without handing it the token. 409: it has none. 405: it is from before 0.6.0.
+async fn pause_request(url: url::Url, local_token: String, paused: bool) -> Option<u16> {
+    let http = reqwest::Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
+    Some(http.patch(url).json(&json!({"paused": paused})).bearer_auth(local_token).send().await.ok()?.status().as_u16())
+}
+
 /// Where the Backrooms link may go. Whoever runs the signed-in server can read the copy it keeps, and act as you
 /// on Backrooms with it.
 #[derive(Clone, Debug, PartialEq)]
@@ -354,6 +360,9 @@ fn scope(server: &url::Url, own_port: u16, owner_ok: impl Fn(u16) -> bool) -> Sc
 #[derive(Debug, PartialEq)]
 enum Step {
     Put,
+    /// Pause the server's copy (`pause_request`). Without one it could not hide this listener from the people on it, and
+    /// would close the jam they opened to the Backrooms.
+    Pause,
     /// Take the server's copy down. A DELETE carries no Backrooms token.
     Delete,
     Nothing,
@@ -369,9 +378,11 @@ fn question(server: &str, plain: bool) -> String {
 fn step(scope: Scope, c: &Connection) -> Step {
     match scope {
         Scope::Own => Step::Put,
-        // Pausing anywhere else takes the copy down rather than handing the token over again; that includes a server the
-        // link is never sent to now, which may still hold a copy an older app version sent.
-        _ if c.paused => Step::Delete,
+        // A server the link is not sent to may still hold a copy an older app version sent: a pause takes that down.
+        Scope::Refuse if c.paused => Step::Delete,
+        Scope::Ask(_) | Scope::AskPlain(_) if c.paused && c.server_share == Some(false) => Step::Delete,
+        // Pausing anywhere else never hands the token over again.
+        _ if c.paused => Step::Pause,
         Scope::Refuse => Step::Nothing,
         Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(true) => Step::Put,
         Scope::Ask(_) | Scope::AskPlain(_) if c.server_share == Some(false) => Step::Nothing,
@@ -480,6 +491,8 @@ pub struct Bridge {
     /// The link to hand the server on the next sync (attach and Pause sharing happen outside a Task), with the
     /// server it was queued for: a sign-in change before the sync must not send it somewhere else.
     share: Option<(Client, Connection)>,
+    /// That link was queued by Resume.
+    resumed: bool,
     gate: Gate,
     /// The queued link while `scope` runs, numbered so a newer one (or a disconnect) makes its answer stale.
     checking: Option<(u64, Client, Connection)>,
@@ -508,6 +521,7 @@ impl Bridge {
     fn attach(&mut self, app: &mut App, c: Connection) {
         app.backrooms = Some(BackroomsProfile { username: Some(c.username.clone()), paused: c.paused, ..Default::default() });
         self.share = Some((app.client().clone(), c.clone()));
+        self.resumed = false;
         self.asking = None;
         self.writer = Some(Writer::new(c, app.client().clone()));
     }
@@ -546,6 +560,7 @@ impl Bridge {
                     profile.asking = None;
                     self.asking = None;
                     self.share = Some((writer.local.clone(), c.clone()));
+                    self.resumed = !c.paused;
                     if self.persist && !session::save_connection(&writer.local, Some(c)) {
                         return self.disconnect(app);
                     }
@@ -625,8 +640,27 @@ impl Bridge {
         if !self.writer.as_ref().is_some_and(|w| same_account(&w.local, &server)) {
             return Task::none();
         }
-        match step(scope, &c) {
+        let Some(token) = server.token().map(str::to_owned) else { return Task::none() };
+        let url = server.url("api/backrooms", &[]);
+        let resumed = std::mem::take(&mut self.resumed);
+        match step(scope.clone(), &c) {
+            // The copy the server kept through the pause goes on, without the token and without a question. Only when it has
+            // none does this link take the way of a new one.
+            Step::Put | Step::Ask { .. } if resumed && scope != Scope::Own => {
+                self.checking = Some((seq, server, c));
+                Task::future(async move {
+                    let goes_on = matches!(pause_request(url, token, false).await, Some(200..=299));
+                    (!goes_on).then_some(Event::Scoped(seq, scope))
+                })
+                .and_then(|new| Task::done(Msg::Backrooms(new)))
+            }
             Step::Put => share(&server, Some(c)),
+            Step::Pause => Task::future(async move {
+                if pause_request(url.clone(), token.clone(), true).await == Some(405) {
+                    share_request(url, token, None).await;
+                }
+            })
+            .discard(),
             Step::Delete => share(&server, None),
             Step::Nothing => Task::none(),
             Step::Ask { question, keep } => {
@@ -940,10 +974,11 @@ mod tests {
             .collect()
     }
 
-    /// The next sync's check, run, then acted on.
+    /// The next sync's check, run, then acted on until nothing more comes of it.
     fn settle(bridge: &mut Bridge, app: &mut App) {
-        for event in run(bridge.sync(app, false, false)) {
-            let _ = run(bridge.update(app, event));
+        let mut events = run(bridge.sync(app, false, false));
+        while let Some(event) = events.pop() {
+            events.extend(run(bridge.update(app, event)));
         }
     }
 
@@ -986,10 +1021,11 @@ mod tests {
         assert!(matches!(&asked, Step::Ask { question, .. } if question.contains("isn't encrypted")));
         assert_eq!(step(plain(), &link(false, Some(true))), Step::Put);
         assert_eq!(step(plain(), &link(false, Some(false))), Step::Nothing);
-        // Pausing never hands the token over again, and never asks: the copy is taken down.
+        // Pausing never hands the token over again, and never asks. A server that may not have the link loses its copy.
         for scope in [https(), local(), plain(), Scope::Refuse] {
             for saved in [None, Some(true), Some(false)] {
-                assert_eq!(step(scope.clone(), &link(true, saved)), Step::Delete);
+                let refused = scope == Scope::Refuse || (saved == Some(false) && scope != local());
+                assert_eq!(step(scope.clone(), &link(true, saved)), if refused { Step::Delete } else { Step::Pause }, "{scope:?} {saved:?}");
             }
         }
     }
@@ -1002,6 +1038,7 @@ mod tests {
         };
         static PORT: AtomicU16 = AtomicU16::new(0);
         static OWN: AtomicBool = AtomicBool::new(false);
+        static OLD: AtomicBool = AtomicBool::new(false);
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         PORT.store(server.local_addr().unwrap().port(), Ordering::SeqCst);
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1019,8 +1056,9 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
+                let status = if OLD.load(Ordering::SeqCst) && line.starts_with("PATCH ") { "405 Method Not Allowed" } else { "200 OK" };
                 log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             }
         });
         let requests = || std::mem::take(&mut *seen.lock().unwrap());
@@ -1046,21 +1084,34 @@ mod tests {
         assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains("br_app_fixture"), "{sent:?}");
         assert_eq!(bridge.writer.as_ref().unwrap().connection.server_share, None);
 
-        // Pausing takes the copy down without the token, and without a question.
+        // Pausing and resuming leave the server its copy: only with it can the server hide what plays from the people on it
+        // and keep a jam open to the Backrooms. No token goes along, and there is no question.
+        for paused in [true, false] {
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            settle(&mut bridge, &mut app);
+            assert_eq!(requests(), [format!(r#"PATCH /api/backrooms {{"paused":{paused}}}"#)]);
+            assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+        }
+        // A server from before 0.6.0 can't be told: its copy is taken down, and resuming asks again.
+        OLD.store(true, Ordering::SeqCst);
         let _ = bridge.controls(&mut app, Message::PauseSharing);
         settle(&mut bridge, &mut app);
-        let sent = requests();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with("DELETE /api/backrooms ") && !sent[0].contains("br_app_"), "{sent:?}");
+        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":true}"#, "DELETE /api/backrooms "]);
         assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        settle(&mut bridge, &mut app);
+        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":false}"#]);
+        assert!(app.backrooms.as_ref().unwrap().asking.is_some());
 
         // The own server gets it straight away, paused state and all.
         OWN.store(true, Ordering::SeqCst);
-        let _ = bridge.controls(&mut app, Message::PauseSharing);
-        settle(&mut bridge, &mut app);
-        let sent = requests();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains(r#""paused":false"#), "{sent:?}");
+        for paused in [true, false] {
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            settle(&mut bridge, &mut app);
+            let sent = requests();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains(&format!(r#""paused":{paused}"#)), "{sent:?}");
+        }
     }
 
     #[test]

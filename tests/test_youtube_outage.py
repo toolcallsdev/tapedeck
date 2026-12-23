@@ -1,7 +1,9 @@
 """What people get when YouTube refuses a song, limits the server, or doesn't answer at all: the right words, and a
 server that keeps answering everything else."""
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +11,8 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import service, stream
+from tapedeck import server, service, stream
+from tapedeck.library import Log
 from tapedeck.server import create_app
 
 OWNER = "owner-token-0123456789"
@@ -86,3 +89,37 @@ def test_a_song_no_address_works_for_is_tried_twice_and_then_said_to_fail(client
     monkeypatch.setattr("tapedeck.server.requests.get", lambda url, **kw: tries.append(url) or _refused())
     r = client.get(f"/api/stream/{SONG}", headers=H)
     assert (r.status_code, "YouTube didn't answer" in r.json()["error"], len(tries)) == (502, True, 2)
+
+
+def test_covers_that_wait_for_youtube_hold_up_nothing_else(client, tmp_path, monkeypatch):
+    song = tmp_path / "lib" / "A" / "x.m4a"
+    song.parent.mkdir(parents=True)
+    song.write_bytes(b"music")
+    log = Log()
+    log.add(log.new_job(), SONG, None, song)
+    log.close()
+    back, asked = threading.Event(), []
+    here = "/api/cover?u=https://i.ytimg.com/vi/here/hq.jpg"
+
+    def fetch(u):
+        if "/here/" in u:
+            return _answer(200, b"\xff\xd8\xffjpeg", **{"content-type": "image/jpeg"})
+        asked.append(u)
+        back.wait(30)  # nothing comes back until the request gives up
+        raise requests.ConnectTimeout("no answer")
+
+    monkeypatch.setattr(server, "_fetch_cover", fetch)
+    assert client.get(here, headers=H).status_code == 200
+    with ThreadPoolExecutor(70) as pool:
+        try:
+            covers = [pool.submit(client.get, f"/api/cover?u=https://i.ytimg.com/vi/v{i}/hq.jpg", headers=H) for i in range(60)]
+            seen = -1
+            while seen != len(asked):  # until no more of them get through to YouTube
+                seen = len(asked)
+                time.sleep(0.3)
+            others = {p: pool.submit(client.get, p, headers=H) for p in ("/api/health", "/api/library", f"/api/stream/{SONG}", here)}
+            wait(others.values(), timeout=10)
+            assert [p for p, f in others.items() if not f.done()] == []
+        finally:
+            back.set()
+    assert {f.result().status_code for f in others.values()} == {200} and {f.result().status_code for f in covers} == {502}

@@ -1539,11 +1539,22 @@ def _cover_unkept(u: str) -> tuple[bytes, str, str] | str:
     return _cover(u, keep=False)
 
 
-def r_cover(request):
+COVER_SLOTS = 24  # covers fetched from YouTube at a time: as many as the iPhone loads ahead when it opens Home
+
+
+async def r_cover(request):
     """Fetches artwork on the server so the phone never talks to Google, and always hands out JPEG/PNG."""
+    import anyio
     rt = _rt(request)
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
+    # A cover that isn't here yet can wait 15 s and more for YouTube. Those get threads of their own: every other
+    # request, songs on this server's disk included, shares AnyIO's 40 and must not run out of them.
+    slots = None if await _thread(lambda: rt.covers.has(u)) else request.app.state.cover_slots
+    return await anyio.to_thread.run_sync(_cover_response, request, rt, u, limiter=slots)
+
+
+def _cover_response(request, rt, u):
     private = Store(account=request.state.account).encrypted
     if rt is service.default_runtime():
         got = _cover_unkept(u) if private else _cover(u)
@@ -1696,6 +1707,8 @@ class _LazyMCP:
 
 def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
                runtime: service.Runtime | None = None, social: Social | None = None) -> Auth:
+    import anyio
+
     from .social.routes import ROUTES as social_routes  # it uses this module's helpers
     toks = toks or tokens()
     rt = runtime if runtime is not None else service.default_runtime()
@@ -1703,7 +1716,6 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        import anyio
         service.reconcile_jobs()
         service.fail_interrupted_imports()  # a playlist-link import the last run left half done can't resume
         service.resume_imports(runtime=rt)  # a library import the last run left half done carries on
@@ -1838,6 +1850,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         SignedOut: _signed_out, sealed.Refused: _err(409), sealed.NeedsForget: _needs_forget, TooManyTries: _err(429), avatar.Refused: _refused_picture, UsernameTaken: _err(409), ValueError: _err(400), Unreachable: _err(502), KeyError: _internal, IndexError: _internal, stream.Blocked: _blocked,
         requests.RequestException: _upstream})
     app.state.runtime = rt
+    app.state.cover_slots = anyio.CapacityLimiter(COVER_SLOTS)
     app.state.live = Live()
     app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")

@@ -29,8 +29,20 @@ def safe(name: str | None) -> str:
 
 
 def target_path(root: Path, album_artist: str, album: str, track: int | None, title: str) -> Path:
-    stem = f"{track:02d} {safe(title)}" if track else safe(title)
-    return Path(root) / safe(album_artist) / safe(album) / f"{stem}.m4a"
+    names = [safe(album_artist), safe(album), f"{track:02d} {safe(title)}" if track else safe(title)]
+    if os.name == "nt":
+        names = _for_windows(root, names)
+    return Path(root) / names[0] / names[1] / f"{names[2]}.m4a"
+
+
+def _for_windows(root: Path, names: list[str]) -> list[str]:
+    """Windows takes no path over 259 characters and no name of a device. The longest names are cut, all to one length,
+    until the path fits with the id that _place can add; two songs cut to the same name are told apart by that id."""
+    room = 259 - len(str(root)) - len("///.m4a") - len(" [aaaaaaaaaaa]")
+    sizes = [len(n.encode("utf-16-le")) // 2 for n in names]  # as Windows counts
+    most = next((n for n in range(180, 20, -1) if sum(min(size, n) for size in sizes) <= room), 20)
+    cut = [n.encode("utf-16-le")[:2 * most].decode("utf-16-le", errors="ignore").rstrip(" .") for n in names]
+    return [f"_{n}" if re.match(r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) *(\.|$)", n, re.IGNORECASE) else n for n in cut]
 
 
 def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
@@ -48,6 +60,24 @@ def tag(path: Path, meta: dict, cover: bytes | None = None) -> None:
     elif cover and cover[:4] == b"\x89PNG":
         m["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_PNG)]  # anything else (e.g. WebP) is skipped
     m.save()
+
+
+def video_of(path: Path) -> str | None:
+    """The song a file Tapedeck downloaded holds, from its comment (YTM.meta writes it). None for any other file."""
+    from mutagen import MutagenError
+    from mutagen.mp4 import MP4
+    try:
+        comment = (MP4(path).get("\xa9cmt") or [""])[0]
+    except MutagenError:
+        return None
+    found = re.match(r"ytm:(\S+)", comment)
+    return found[1] if found else None
+
+
+def _place(dest: Path, video_id: str) -> Path:
+    """Where this song goes: `dest`, or a name with its id when another recording has that one (the clean and the explicit
+    release of an album have the same titles and track numbers)."""
+    return dest if video_of(dest) in (None, video_id) else dest.with_name(f"{dest.stem} [{video_id}].m4a")
 
 
 def fetch_audio(video_id: str, workdir: Path) -> tuple[Path, dict]:
@@ -160,6 +190,8 @@ class Log:
                                WHERE status IS NULL""")
             # songs an agent asked for itself: never hidden from agents (hiding them would reveal a privacy rule)
             self.db.execute("CREATE TABLE IF NOT EXISTS asked (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
+            # the same for other people here, in a table of its own: 0.6.0 takes everything in `asked` for the agent's
+            self.db.execute("CREATE TABLE IF NOT EXISTS asked_people (job INTEGER, video_id TEXT, UNIQUE(job, video_id))")
             self.db.execute("CREATE INDEX IF NOT EXISTS files_vid ON files(video_id)")
             self.db.execute("CREATE INDEX IF NOT EXISTS files_job ON files(job)")
             if started_tx:
@@ -173,12 +205,16 @@ class Log:
         if self._owns_db and self._db is not None:
             self._db.close()
 
-    def ask(self, job: int, video_ids: list[str]) -> None:
-        self.db.executemany("INSERT OR IGNORE INTO asked VALUES (?,?)", [(job, v) for v in video_ids if v])
+    def ask(self, job: int, video_ids: list[str], actor: str = "agent") -> None:
+        table = "asked" if actor == "agent" else "asked_people"
+        self.db.executemany(f"INSERT OR IGNORE INTO {table} VALUES (?,?)", [(job, v) for v in video_ids if v])
         self.db.commit()
 
     def asked(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT video_id FROM asked")}
+
+    def asked_by(self, person: str) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT a.video_id FROM asked_people a JOIN jobs j ON a.job=j.id WHERE j.actor=?", (person,))}
 
     def job(self, job: int) -> dict | None:
         row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
@@ -206,14 +242,17 @@ class Log:
         self.db.commit()
 
     def jobs(self, n: int | None = 20) -> list[dict]:
-        return [dict(r) for r in self.db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (-1 if n is None else n,))]
+        """`added`: the files a job made, which are what undo deletes. `done` also counts songs that were there already."""
+        return [dict(r) for r in self.db.execute("""SELECT *, (SELECT COUNT(*) FROM files WHERE job=jobs.id) AS added
+                                                    FROM jobs ORDER BY id DESC LIMIT ?""", (-1 if n is None else n,))]
 
     def owned(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT video_id FROM files WHERE video_id IS NOT NULL")}
 
     def files(self, n: int | None = 200) -> list[dict]:
-        rows = [dict(r) for r in self.db.execute("SELECT * FROM files ORDER BY created DESC LIMIT ?",
-                                                 (-1 if n is None else n,))]
+        """`actor` is whose download brought the song (the first version named no one)."""
+        rows = [dict(r) for r in self.db.execute("""SELECT f.*, COALESCE(j.actor, 'owner') AS actor FROM files f
+                LEFT JOIN jobs j ON f.job=j.id ORDER BY f.created DESC LIMIT ?""", (-1 if n is None else n,))]
         for r in rows:  # phase-1 rows have only a path: Artist/Album/NN Title.m4a
             p = Path(r["path"])
             r["title"] = r.get("title") or re.sub(r"^\d{2} ", "", p.stem)
@@ -222,15 +261,25 @@ class Log:
         return rows
 
     def have(self, video_id: str) -> Path | None:
-        row = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchone()
-        return Path(row[0]) if row and os.path.exists(row[0]) else None  # Path.exists raises for a folder we can't open
+        """The newest copy that is still there: a song can have one in an earlier music folder too."""
+        rows = self.db.execute("SELECT path FROM files WHERE video_id=? ORDER BY rowid DESC", (video_id,)).fetchall()
+        return next((Path(r[0]) for r in rows if os.path.exists(r[0])), None)  # Path.exists raises for a folder we can't open
 
     def add(self, job: int, video_id: str, spotify_id: str | None, path: Path, meta: dict | None = None) -> None:
         m = meta or {}
+        copies = self.db.execute("SELECT path FROM files WHERE video_id=?", (video_id,)).fetchall()
+        self.db.executemany("DELETE FROM files WHERE path=?",  # this file takes the place of a lost one
+                            [(r[0],) for r in copies if not Path(r[0]).exists()])
         self.db.execute("""INSERT OR REPLACE INTO files (job, video_id, spotify_id, path, created, title, artist, album,
                            album_id, cover) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                         (job, video_id, spotify_id, str(path), datetime.now(UTC).isoformat(), m.get("title"),
                          m.get("artist"), m.get("album"), m.get("album_id"), m.get("cover")))
+        self.db.commit()
+
+    def moved(self, video_id: str, path: Path) -> None:
+        """The file recorded for this song, if there is one, is at `path` now. It still belongs to the job that made it."""
+        self.db.execute("UPDATE OR REPLACE files SET path=? WHERE rowid=(SELECT MAX(rowid) FROM files WHERE video_id=?)",
+                        (str(path), video_id))
         self.db.commit()
 
     def job_files(self, job: int) -> list[Path]:
@@ -275,7 +324,7 @@ def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
     meta = {**meta}
     pre_artist = meta.get("album_artist") or meta.get("artist")
     if meta.get("title") and meta.get("album") and pre_artist:
-        early_dest = target_path(root, pre_artist, meta["album"], meta.get("track"), meta["title"])
+        early_dest = _place(target_path(root, pre_artist, meta["album"], meta.get("track"), meta["title"]), video_id)
         if early_dest.exists():
             return early_dest, False
     with tempfile.TemporaryDirectory(prefix="tapedeck-") as tmp:
@@ -285,12 +334,12 @@ def download(meta: dict, video_id: str, root: Path) -> tuple[Path, bool]:
         meta["artist"] = meta.get("artist") or info.get("artist") or info.get("uploader")
         meta["album_artist"] = meta.get("album_artist") or meta["artist"]
         meta["year"] = meta.get("year") or info.get("release_year")
-        dest = target_path(root, meta["album_artist"], meta["album"], meta.get("track"), meta["title"])
+        dest = _place(target_path(root, meta["album_artist"], meta["album"], meta.get("track"), meta["title"]), video_id)
         if dest.exists():
             return dest, False
         tag(src, meta, fetch_cover(meta.get("cover_url") or info.get("thumbnail")))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.parent / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part"
+        part = dest.parent / f".{os.getpid()}.{threading.get_ident()}.part"  # short: Windows limits the whole path
         try:
             try:
                 os.replace(src, part)

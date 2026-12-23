@@ -15,6 +15,7 @@ from functools import cached_property
 from pathlib import PurePath
 
 from . import __version__, avatar, live, navidrome, sealed
+from .models import UNTITLED
 from .privacy import Filter
 from .service import BadRequest, Deck, NotFound, clamp
 from .settings import ServerSettings, check_may
@@ -220,10 +221,11 @@ class Admin:
     def now_playing(self) -> list[dict]:
         out = []
         for p in self._live.playing():
-            private = self._hidden(p["account"], p["track"]) or Store(account=p["account"]).encrypted
+            encrypted = Store(account=p["account"]).encrypted
+            private = encrypted or self._hidden(p["account"], p["track"])
             if face := self._faces.get(p["account"]):
-                out.append({"user": face, "device": p["device"], "started": p["started"], "private": private,
-                            "track": None if private else p["track"]})
+                out.append({"user": {**face, "history_encrypted": encrypted}, "device": p["device"], "started": p["started"],
+                            "private": private, "track": None if private else p["track"]})
         return out
 
     def overview(self) -> dict:
@@ -297,7 +299,8 @@ class Admin:
             private = self._hidden(r["account"], t)
             by = f" by {', '.join(t['artists'])}" if t["artists"] else ""
             text = f"{who} played a private song" if private else f"{who} played {t['title'] or 'a song'}{by}"
-            yield r["id"], self._entry(r["ts"], "play", text, r["account"], private, None if private else t)
+            yield r["id"], self._entry(r["ts"], "play", text, r["account"], private,
+                                       None if private else {**t, "title": t["title"] or UNTITLED})
 
     def _downloads(self, ts: float, top: int, n: int):
         done = [(_when(j["finished"] or j["created"]), j["id"], j) for j in self._all_jobs()
@@ -343,14 +346,10 @@ class Admin:
         return [{**j, "actor": j["actor"] or OWNER} for j in self.deck.log.jobs(None)]  # the first version named no one
 
     def _job_hidden(self, j: dict) -> bool:
-        """A download by the owner, or by an agent for them, that their privacy rules keep from the one asking. Until
-        all its files are there nothing shows what it holds, so then it is hidden too."""
+        """A download by the owner, or by an agent for them, that their privacy rules keep from the one asking."""
         if j["actor"] not in (OWNER, "agent") or not self._owners_rules:
             return False
-        rows = self.deck.log.job_rows(j["id"])
-        if j["status"] != "done" or j["failed"] or len(rows) < max(j["total"] or 0, j["done"] or 0, 1):
-            return True
-        return any(self._owners_rules.hidden(r) for r in rows)
+        return self._owners_rules.hides_download(j, self.deck.log.job_rows(j["id"]))
 
     def jobs(self, limit=50) -> list[dict]:
         """Everyone's downloads and library imports: what is unfinished first, then newest first."""
@@ -360,9 +359,9 @@ class Admin:
             private = self._job_hidden(j)
             out.append({"kind": "download", "id": j["id"], "label": None if private else j["label"] or "Download",
                         "private": private, "status": j["status"], "total": j["total"] or 0, "done": j["done"] or 0,
-                        "failed": j["failed"] or 0, "error": None if private else j["error"],
+                        "added": j["added"], "failed": j["failed"] or 0, "error": None if private else j["error"],
                         "created": _when(j["created"]), "finished": _when(j["finished"]) if j["finished"] else None,
-                        "actor": j["actor"], "can_undo": bool(j["done"] and j["status"] in ("done", "failed")
+                        "actor": j["actor"], "can_undo": bool(j["added"] and j["status"] in ("done", "failed")
                                                               and (self.role == OWNER or j["actor"] == self.account))})
         for i in self.store.all_imports(limit):
             running = i["state"] == "matching"

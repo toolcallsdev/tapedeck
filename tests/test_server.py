@@ -128,6 +128,25 @@ def test_mcp_lists_tools_and_runs_them_in_agent_scope(client, tmp_path):
     assert rows == []
 
 
+def test_an_agent_is_told_why_a_tool_was_refused(client, tmp_path, monkeypatch):
+    def told(tool, **arguments):
+        res = _mcp(client, "tools/call", {"name": tool, "arguments": arguments})["result"]
+        assert res["isError"] is True
+        return res["content"][0]["text"]
+
+    assert "empty search" in told("search_music", query=" ")
+    log = Log()
+    job = log.new_job(label="x", actor="agent")
+    assert f"job {job} is still running; undo it when it has finished" in told("undo_download", job_id=job)
+    # what the system says can name a file, and an agent sees no paths
+    log.add(job, "aaaaaaaaaaa", None, tmp_path / "a.m4a", {"title": "s", "artist": "Someone"})
+    log.update_job(job, status="done")
+    monkeypatch.setattr("pathlib.Path.unlink", lambda self, **kw: (_ for _ in ()).throw(PermissionError(1, "Not permitted", str(self))))
+    assert told("undo_download", job_id=job) == "Error executing tool undo_download"
+    client.put("/api/permissions", headers=h(OWNER), json={"feed": False})
+    assert "the owner has turned off agent access to your feed" in told("genius_feed")
+
+
 # ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------
 # Setup also needs the one-time code the server prints in its log at start, so a stranger who reaches a fresh install
 # (through a reverse proxy every visitor looks local) can't claim it.

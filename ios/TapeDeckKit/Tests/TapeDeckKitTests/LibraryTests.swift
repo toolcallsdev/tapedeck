@@ -33,7 +33,7 @@ final class LibraryClientTests: XCTestCase {
         let r = try XCTUnwrap(StubProtocol.seen.first)
         XCTAssertEqual(r.httpMethod, "GET")
         XCTAssertEqual(r.url?.path, "/api/library")
-        XCTAssertEqual(r.url?.query, "limit=500")
+        XCTAssertEqual(r.url?.query, "limit=5000")
         XCTAssertEqual(r.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
     }
 
@@ -147,6 +147,12 @@ final class LibraryTextTests: XCTestCase {
         XCTAssertEqual(jobs.map(\.isActive), [true, true, false])
         XCTAssertEqual(jobs.map(\.canUndo), [false, false, true])
         XCTAssertEqual(jobs[0].progress, 0.35, accuracy: 0.0001)
+    }
+
+    func testUndoIsOnlyOfferedWhereADownloadAddedFiles() throws {
+        // Every song of the second one was in the library already. An older server (the third) doesn't say.
+        let json = #"[{"id":3,"status":"done","done":2,"added":1},{"id":2,"status":"done","done":2,"added":0},{"id":1,"status":"done","done":2}]"#
+        XCTAssertEqual(try JSONDecoder().decode([Job].self, from: Data(json.utf8)).map(\.canUndo), [true, false, true])
     }
 
     func testJobRowsSayWhatTheMacSays() throws {

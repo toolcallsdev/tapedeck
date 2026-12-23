@@ -63,7 +63,8 @@ def show(tracks: list[Track]) -> None:
             print(f"{i:>3}. {t.title} — {t.artist}  ({t.album or 'single'}, {fmt_dur(t.duration)})")
 
 
-def from_spotify(link: str, ytm) -> list[Track]:
+def from_spotify(link: str, ytm, lost: list | None = None) -> list[Track]:
+    """The songs of a Spotify link that were found. One whose search failed is only told; it goes to `lost` as (song, error)."""
     from . import spotify
     name, wanted, truncated = spotify.fetch(link)
     print(f"Spotify: {name} — {len(wanted)} track(s)", file=sys.stderr)
@@ -71,7 +72,13 @@ def from_spotify(link: str, ytm) -> list[Track]:
         print("  note: Spotify's public page lists only the first 100 tracks of a playlist", file=sys.stderr)
     found = []
     for w in wanted:
-        hit = ytm.match(w)
+        try:
+            hit = ytm.match(w)
+        except Exception as e:  # noqa: BLE001 - one failed search leaves out that song, not the whole list
+            print(f"  ✗ {e}  {w.title} — {w.artist}", file=sys.stderr)
+            if lost is not None:
+                lost.append((w, e))
+            continue
         mark = f"✓ {hit.video_id}" if hit else "✗ no confident match"
         print(f"  {mark}  {w.title} — {w.artist}", file=sys.stderr)
         if hit:
@@ -80,8 +87,8 @@ def from_spotify(link: str, ytm) -> list[Track]:
     return found
 
 
-def resolve(refs: list[str], ytm) -> list[Track]:
-    """Numbers (from the last search), YTM video ids/URLs, Spotify links, album results → playable tracks."""
+def resolve(refs: list[str], ytm, lost: list | None = None) -> list[Track]:
+    """Numbers (from the last search), YTM video ids/URLs, Spotify links, album results → playable tracks. `lost`: see from_spotify."""
     from . import spotify
     last, out = None, []
     for ref in refs:
@@ -92,7 +99,7 @@ def resolve(refs: list[str], ytm) -> list[Track]:
             t = last[int(ref) - 1]
             out += ytm.album_tracks(t.album_id) if t.kind == "album" else [t]
         elif spotify.parse_link(ref):
-            out += from_spotify(ref, ytm)
+            out += from_spotify(ref, ytm, lost)
         elif VIDEO_ID.match(ref) or YTM_WATCH.search(ref):
             vid = ref if VIDEO_ID.match(ref) else YTM_WATCH.search(ref).group(1)
             out.append(ytm.song(vid))
@@ -130,7 +137,8 @@ def cmd_get(a) -> None:
     from . import service
     deck = service.Deck(scope(), ytm=_make_ytm())
     deck._allowed("download", "downloading")
-    tracks = resolve(a.ref, deck.ytm)
+    lost: list = []
+    tracks = resolve(a.ref, deck.ytm, lost)
     scanned = False
 
     def say(m: str) -> None:
@@ -142,15 +150,15 @@ def cmd_get(a) -> None:
     made: list[int] = []
     try:
         job, done, failed = service.run_job(
-            tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, made=made.append,
+            tracks, deck.log, deck.ytm, say=say, actor=deck.scope, show_paths=deck.filter.owner, lost=lost, made=made.append,
         )
     except BaseException:  # Ctrl-C: nothing else would close the job, and a running one can't be undone
         for job in made:
-            deck.log.update_job(job, status="failed", total=len(tracks), error="stopped before it finished")
+            deck.log.update_job(job, status="failed", total=len(tracks) + len(lost), error="stopped before it finished")
         raise
     if job:
         deck.log.update_job(
-            job, status="failed" if failed and not done else "done", total=len(tracks), failed=len(failed),
+            job, status="failed" if failed and not done else "done", total=len(tracks) + len(lost), failed=len(failed),
         )
     if a.scan and not scanned:
         service._scan(say)
@@ -165,8 +173,10 @@ def cmd_status(a) -> None:
     rows = deck.library(a.n)
     print(f"{deck.log.count() if deck.filter.owner else len(rows)} file(s) downloaded")
     for r in rows:
-        where = r["path"] if deck.filter.owner else f"{r['title']} — {', '.join(r['artists'])}"
-        print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {where}")
+        if deck.filter.owner:
+            print(f"  job {r['job']}  {(r.get('created') or '')[:19]}  {r['path']}")
+        else:  # an agent isn't told the job, the time or the path
+            print(f"  {r['title']} — {', '.join(r['artists'])}")
 
 
 def cmd_undo(a) -> None:
@@ -427,5 +437,5 @@ def main(argv: list[str] | None = None) -> None:
         p.error("search needs a query or --spotify LINK")
     try:
         a.fn(a)
-    except (LookupError, PermissionError, ValueError) as e:
+    except (LookupError, OSError, ValueError) as e:  # OSError: no permission, or YouTube Music didn't answer
         raise SystemExit(str(e)) from e

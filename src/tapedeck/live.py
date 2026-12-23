@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import config, navidrome
 from .library import Log
+from .models import UNTITLED
 
 logger = logging.getLogger("tapedeck")
 
@@ -135,7 +136,8 @@ def _song(t: dict) -> dict:
     out = {k: t[k][:500] if isinstance(t.get(k), str) else None
            for k in ("video_id", "title", "album", "album_id", "artist_id", "cover")}
     artists, length = t.get("artists"), t.get("duration")
-    return {**out, "artists": [a[:200] for a in artists if isinstance(a, str)][:20] if isinstance(artists, list) else [],
+    return {**out, "title": out["title"] or UNTITLED,
+            "artists": [a[:200] for a in artists if isinstance(a, str)][:20] if isinstance(artists, list) else [],
             "duration": int(length) if isinstance(length, (int, float)) and 0 < length < 86400 else None}
 
 

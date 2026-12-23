@@ -1,6 +1,7 @@
 """Owner 2026-11-20: use YouTube Music's, Spotify's and SoundCloud's own recommenders with one tapedeck profile
 (no Google account), and only ever the audio versions of songs, never the music videos."""
 import random
+import threading
 import time
 
 import pytest
@@ -201,3 +202,30 @@ def test_a_slow_or_broken_service_just_doesnt_vote():
     t0 = time.monotonic()
     votes = outside.Sources([Slow(), Broken(), Good()], budget=0.3).similar({"title": "x", "artists": ["A"]})
     assert votes == {"good": [Track(title="ok", artists=["B"]).to_dict()]} and time.monotonic() - t0 < 1.5
+
+
+def test_radio_does_not_wait_for_soundcloud_whose_songs_it_does_not_play(deck_env, monkeypatch):
+    back = threading.Event()
+
+    class Spotify:
+        name = "spotify"
+
+        def similar(self, seed):
+            return [Track(title="From Spotify", artists=["B"])]
+
+    class SoundCloud:
+        name = "soundcloud"
+
+        def similar(self, seed):
+            back.wait(8)
+            return [Track(title="From SoundCloud", artists=["C"])]
+
+    sources = outside.Sources([Spotify(), SoundCloud()])
+    monkeypatch.setattr(service, "_outside", sources)
+    began = time.monotonic()
+    first = service.Deck("owner").radio("seedSong001")[0]
+    took = time.monotonic() - began
+    back.set()
+    assert first["title"] == "From Spotify" and took < 5
+    assert set(sources.similar(deck_env.song("seedSong001").to_dict())) == {"spotify", "soundcloud"}, "Home and Autoplay hear both"
+    sources.close()

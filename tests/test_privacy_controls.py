@@ -210,6 +210,30 @@ def test_proxy_config_validation_masking_persistence_and_hot_reload(client, tmp_
     assert "TAPEDECK_LIBRARY=/srv/music" in env_file.read_text()
 
 
+def test_a_saved_proxy_reaches_an_import_or_download_that_is_already_running(client, monkeypatch):
+    """Each keeps the YouTube Music client it started with until it is done."""
+    from tapedeck import ytm
+
+    monkeypatch.setenv("TAPEDECK_PROXY", "")
+    used = []
+
+    class Net:
+        status_code, reason, text = 200, "OK", "{}"
+
+        def request(self, method, url, **kw):
+            used.append((kw["proxies"] or {}).get("https"))
+            return self
+    monkeypatch.setattr(ytm, "thread_session", lambda *a, **kw: Net())
+    running = ytm.YTM(gap=0)
+    running.search("first song")
+    assert set(used) == {None}
+    for url in ("socks5h://127.0.0.1:1080", None):
+        used.clear()
+        assert client.put("/api/proxy", headers=h(OWNER), json={"url": url}).status_code == 200
+        running.search(f"next song, with {url}")
+        assert set(used) == {url}
+
+
 def test_proxy_test_endpoint_checks_candidate_without_saving(client, monkeypatch):
     from tapedeck import stream
 

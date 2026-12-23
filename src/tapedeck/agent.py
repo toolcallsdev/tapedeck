@@ -2,9 +2,12 @@
 appear in anything personal (library, feed, taste, likes, jobs), there are no file paths or timestamps, and
 the privacy rules themselves can't be read or changed from here."""
 import anyio
+import requests
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
-from .service import Deck
+from .models import Unreachable
+from .service import Conflict, Deck
 
 INSTRUCTIONS = """tapedeck is the owner's private music service: anonymous YouTube Music catalog + Spotify links,
 ad-free streaming, and downloads into their Navidrome library. You see it through an agent view:
@@ -17,7 +20,16 @@ ad-free streaming, and downloads into their Navidrome library. You see it throug
 
 
 async def _run(fn):
-    return await anyio.to_thread.run_sync(fn)
+    """The MCP library passes on only the words of a ToolError, so what Tapedeck itself refuses, or can't find, becomes one:
+    then the agent can tell the user why."""
+    try:
+        return await anyio.to_thread.run_sync(fn)
+    except (KeyError, IndexError, requests.RequestException):
+        raise
+    except (PermissionError, LookupError, ValueError, Conflict, Unreachable) as e:
+        if getattr(e, "errno", None):  # the system's words, not ours: they can name a file
+            raise
+        raise ToolError(str(e)) from e
 
 
 def build_mcp(runtime=None) -> MCPServer:

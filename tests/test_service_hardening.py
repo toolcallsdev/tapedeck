@@ -623,7 +623,7 @@ def test_download_worker_survives_sqlite_error_and_processes_next_job(deck_env, 
 
     real_expand = service.expand
 
-    def fake_expand(items, ytm, say=lambda msg: None):
+    def fake_expand(items, ytm, say=lambda msg: None, lost=None):
         if items[0]["video_id"] == "fail0000001":
             raise RuntimeError("boom")
         return real_expand(items, ytm, say)

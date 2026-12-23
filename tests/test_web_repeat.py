@@ -1,6 +1,7 @@
 """The web player has a repeat button (Off, All, One): in every player, with its icons, and it really loops."""
 import glob
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -27,10 +28,10 @@ def test_every_player_has_a_repeat_button_and_the_glyphs_exist():
 
 
 def find_playwright_and_chromium():
-    core = os.environ.get("PLAYWRIGHT_CORE") or next(iter(sorted(glob.glob(str(Path.home() / ".npm/_npx/*/node_modules/playwright-core")))), None)
-    cache = Path.home() / "Library/Caches/ms-playwright"
-    shells = sorted(glob.glob(str(cache / "chromium_headless_shell-*/*/chrome-headless-shell"))) or sorted(
-        glob.glob(str(Path.home() / ".cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)  # HOME is an empty folder in tests
+    core = os.environ.get("PLAYWRIGHT_CORE") or next(iter(sorted(glob.glob(str(home / ".npm/_npx/*/node_modules/playwright-core")))), None)
+    shells = sorted(glob.glob(str(home / "Library/Caches/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))) or sorted(
+        glob.glob(str(home / ".cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
     )
     chromium = os.environ.get("CHROMIUM_PATH") or (shells[-1] if shells else None)
     return core, chromium

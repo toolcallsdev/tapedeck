@@ -165,6 +165,27 @@ fn a_long_list_scrolls_all_the_way() {
     assert!(d.app.queue.current().is_none());
 }
 
+/// "Save picture" cuts the card out of a picture of the window, so the cut has to be where the card is drawn.
+#[test]
+fn the_story_is_cut_out_where_it_is_drawn() {
+    for (w, h, following) in [(1440.0, 900.0, false), (390.0, 900.0, false), (500.0, 900.0, false), (1440.0, 900.0, true)] {
+        let what = format!("{w} x {h}, following: {following}");
+        let mut d = Drive::new(Size::new(w, h));
+        d.app.route = Route::Profile;
+        d.app.recap = Load::Ready(tapedeck_core::Recap { plays: 3, minutes: 9, label: "This week".into(), ..Default::default() });
+        d.app.following = following.then(|| "maya".to_owned());
+        let _ = d.app.update(Message::Story(Some(1)));
+        // The button stands in the middle of the card, 20 px above its lower edge.
+        let save = d.at_text("Save picture");
+        let (middle, bottom) = (save.x, save.y + th::BAR_FIELD_H / 2.0 + th::S20);
+        let shot = window::Screenshot::new(vec![0u8; (w * h) as usize * 4], Size::new(w as u32, h as u32), 1.0);
+        let cut = card_in(&shot, d.app.window, crate::view::story_size(d.app.window));
+        assert!(shot.crop(cut).is_ok(), "{what}: {cut:?} is not inside the picture");
+        assert!((cut.x as f32 + cut.width as f32 / 2.0 - middle).abs() <= 1.5, "{what}: {cut:?}, the card's middle is {middle}");
+        assert!(((cut.y + cut.height) as f32 - bottom).abs() <= 1.5, "{what}: {cut:?}, the card ends at {bottom}");
+    }
+}
+
 #[test]
 fn cards_rows_and_the_player_work_under_the_mouse_and_a_finger() {
     let mut d = home(Size::new(1440.0, 900.0));

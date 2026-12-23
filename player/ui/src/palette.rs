@@ -410,14 +410,10 @@ pub fn import_link(q: &str) -> Option<(Source, String)> {
         return ok.then(|| (Source::Spotify, q.to_owned()));
     }
     let rest = q.strip_prefix("https://music.apple.com/").or_else(|| q.strip_prefix("https://embed.music.apple.com/"))?;
-    let mut seg = rest.split('/');
-    let (cc, kind, slug, id) = (seg.next()?, seg.next()?, seg.next()?, seg.next()?);
-    let id = id.split(['?', '#']).next().unwrap_or("");
-    let ok = cc.len() == 2
-        && cc.chars().all(|c| c.is_ascii_lowercase())
-        && matches!(kind, "playlist" | "album")
-        && !slug.is_empty()
-        && !id.is_empty();
+    // The name between the kind and the id is optional, and the country may be in upper case.
+    let mut seg = rest.split(['?', '#']).next()?.split('/');
+    let (cc, kind, first) = (seg.next()?, seg.next()?, seg.next()?);
+    let ok = cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) && matches!(kind, "playlist" | "album") && !first.is_empty();
     ok.then(|| (Source::Apple, q.to_owned()))
 }
 
@@ -576,10 +572,13 @@ mod tests {
         assert_eq!(src("spotify:album:1A2GTWGtFfWp7KSQTwWOyo"), Some(Source::Spotify));
         assert_eq!(src("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"), Some(Source::Apple));
         assert_eq!(src("https://music.apple.com/gb/album/currents/1440838039?i=1"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/us/playlist/pl.u-AbCdEf123"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/US/playlist/my-mix/pl.u-AbCdEf123?l=en"), Some(Source::Apple));
         // Songs, other pages and words are not playlists.
         assert_eq!(src("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"), None);
         assert_eq!(src("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"), None);
         assert_eq!(src("https://music.apple.com/us/artist/tame-impala/462715"), None);
+        assert_eq!(src("https://music.apple.com/us/playlist/?l=en"), None);
         assert_eq!(src("today's hits"), None);
     }
 

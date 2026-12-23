@@ -213,7 +213,7 @@ def test_stale_activity_answers_do_not_draw_or_arm_timer():
     const view = { replaceChildren(...x) { draws.push(x.length ? x[0] : "empty"); } };
     const h = (tag, attrs = {}) => attrs.text || tag;
     const pageHead = (t) => t, pillButton = () => "b", loadingRows = () => ["loading"], failed = () => "failed", empty = () => "empty", fillButton = () => "fill";
-    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row";
+    const running = (jobs) => jobs, sect = () => "sect", box = () => "box", jobRow = () => "row", ME = {};
     view.querySelector = () => ({});
     let resolveJobs, rejectJobs;
     let call = 0;

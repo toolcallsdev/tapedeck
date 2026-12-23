@@ -2395,7 +2395,7 @@ async function vActivity() {
   const head = pageHead("Activity", { sub: "Downloads into your music folder", tools: [pillButton("Refresh", () => vActivity(), "ghost")] });
   if (!view.querySelector(".jobs")) view.replaceChildren(...loadingRows(head));
   try {
-    const jobs = await api("/api/jobs?limit=50");
+    const [jobs] = await Promise.all([api("/api/jobs?limit=50"), ME || loadMe()]);  // the rows say which downloads are yours
     if (!live()) return;
     const run = running(jobs), rest = jobs.filter((j) => !run.includes(j));
     view.replaceChildren(head, h("div", { class: "jobs" }, ...(jobs.length ? [...(run.length ? [sect("Running", "", box(...run.map(jobRow)))] : []), ...(rest.length ? [sect("Finished", "Undo removes exactly the files a download added.", box(...rest.map(jobRow)))] : [])]
@@ -2406,7 +2406,7 @@ async function vActivity() {
 function jobRow(j) {
   const run = j.status === "queued" || j.status === "running", ic = run ? "download-simple" : j.status === "failed" ? "warning" : j.status === "undone" ? "arrow-counter-clockwise" : "check-circle";
   const done = run ? (j.total ? `${j.done || 0} of ${j.total} songs` : j.status === "queued" ? "waiting" : "starting") : `${plural(j.done || 0, "song")}${j.failed ? `, ${j.failed} failed` : j.status === "undone" ? ", undone" : ""}`;
-  const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : "You", when(j.created), done].filter(Boolean).join(" · "),
+  const row = setRow(ic, j.label || "Download", [j.actor === "agent" ? "An agent" : ME && j.actor && j.actor !== ME.account ? j.actor : "You", when(j.created), done].filter(Boolean).join(" · "),
     run && j.total ? meter((j.done || 0) / j.total) : null, !run && j.done && j.status !== "undone" ? pillButton("Undo", () => undo(j), "ghost") : null);
   row.title = j.error || "";
   row.classList.add(j.status);

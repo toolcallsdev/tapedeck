@@ -2696,6 +2696,7 @@ mod tests {
         struct Kept {
             volume: Mutex<Option<f32>>,
             tip: AtomicBool,
+            autoplay_off: AtomicBool,
         }
         /// Stands in for the Keychain store (which writes under the real home): it keeps what it is given.
         struct Shared(std::sync::Arc<Kept>);
@@ -2717,6 +2718,12 @@ mod tests {
             fn save_shortcuts_shown(&self) {
                 self.0.tip.store(true, Ordering::Relaxed);
             }
+            fn autoplay(&self) -> bool {
+                !self.0.autoplay_off.load(Ordering::Relaxed)
+            }
+            fn save_autoplay(&self, on: bool) {
+                self.0.autoplay_off.store(!on, Ordering::Relaxed);
+            }
         }
         let p = paths(&tmp("kept"));
         for local in [false, true] {
@@ -2733,6 +2740,8 @@ mod tests {
             assert!(!s.shortcuts_shown() && s.volume().is_none());
             s.save_volume(0.3);
             s.save_shortcuts_shown();
+            s.save_autoplay(false);
+            assert!(!s.autoplay(), "local mode {local}: Autoplay stays off");
             assert_eq!(s.volume(), Some(0.3), "local mode {local}: the volume is kept");
             assert!(s.shortcuts_shown(), "local mode {local}: the tip is said once, not on every launch");
         }

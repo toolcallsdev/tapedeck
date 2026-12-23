@@ -575,6 +575,36 @@ mod tests {
         assert_eq!(ids(&q).len(), 5);
     }
 
+    /// Autoplay's picks are for when the queue ends: what the listener adds plays before them, in the order it was added.
+    #[test]
+    fn added_songs_play_before_autoplays_picks() {
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a"), song("b")], 0, 0.0)).unwrap();
+        q.autoplay_arrived(g, vec![song("p1"), song("p2"), song("p3")]);
+        assert_eq!(q.enqueue(&song("x"), false, 0.0), vec![Effect::Toast("Added to queue: X".into())]);
+        q.enqueue(&song("y"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "b", "x", "y", "p1", "p2", "p3"]);
+        // A pick chosen by hand is the listener's from then on: with Play next, or taken out and added again.
+        q.enqueue(&song("p3"), true, 0.0);
+        q.remove(6, true, 0.0);
+        q.enqueue(&song("p2"), false, 0.0);
+        q.enqueue(&song("z"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "p3", "b", "x", "y", "p2", "z", "p1"]);
+        assert!(!q.is_auto("p3") && !q.is_auto("p2") && q.is_auto("p1"));
+        // Shuffle off puts the list back in its order, the added songs after it, and the picks last.
+        q.set_shuffle(Some(42));
+        q.enqueue(&song("w"), false, 0.0);
+        q.set_shuffle(None);
+        assert_eq!(ids(&q), ["a", "p3", "b", "x", "y", "p2", "z", "w", "p1"]);
+        // While a pick plays, an added song comes right after it.
+        let mut q = Queue::default();
+        let g = fetch_gen(&q.play_list(&[song("a")], 0, 0.0)).unwrap();
+        q.autoplay_arrived(g, vec![song("p1"), song("p2"), song("p3")]);
+        q.jump(1, 100.0);
+        q.enqueue(&song("x"), false, 0.0);
+        assert_eq!(ids(&q), ["a", "p1", "x", "p2", "p3"]);
+    }
+
     #[test]
     fn current_index_follows_the_playing_track_through_moves() {
         let mut q = Queue::default();

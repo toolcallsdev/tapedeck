@@ -45,7 +45,7 @@ import XCTest
         r.link.answerLink(yes: true)
         XCTAssertEqual(r.link.following, "alice")
         Friend.plays(a, at: 5)
-        await until("A and Autoplay's songs") { plays(r, a) && r.player.upcoming.count == 10 }
+        await until("A and Autoplay's songs") { plays(r, a) && r.queue.tracks.count == 11 }
         r.deck.tick(6)
         await rest()
         XCTAssertEqual(r.link.following, "alice")

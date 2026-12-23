@@ -232,7 +232,7 @@
   .film-box { position: relative; margin-top: clamp(32px, 4vw, 48px); }
   .film-box video { width: 100%; background: #000; }
   .film-box .btn { position: absolute; left: clamp(12px, 2vw, 24px); bottom: clamp(12px, 2vw, 24px); box-shadow: 0 8px 28px rgb(0 0 0 / .4); }
-  html:not(.js) .film-box .btn { display: none; }
+  html:not(.js) .film-box .btn, .film-box .btn[hidden] { display: none; }
 
   /* Downloads */
   .downloads { padding: clamp(96px, 10vw, 150px) 0 0; }
@@ -510,11 +510,11 @@
       <div class="wrap">
         <div class="copy">
           <h2>The 15-second film.</h2>
-          <p>Setup in one window, search, and the phone layout. It was made before the new look, so the app in it looks different from the pictures above.</p>
+          <p>One phone starts a song and a whole building joins the jam. Everyone hears the same second, on Mac, Windows and Linux.</p>
         </div>
         <div class="window film-box ease">
           <video id="film" src="/assets/tapedeck-film.mp4" poster="/assets/film-poster.webp" width="1920" height="1080" controls playsinline preload="none"
-                 aria-label="A 15-second film of an earlier tapedeck Mac app: setup in one window, Discover, search, and the phone layout"></video>
+                 aria-label="A 15-second film: a song starts on a phone, the windows of a building light up and spell JAM, then tapedeck plays on a Mac, a Windows laptop and a Linux screen"></video>
           <button class="btn" id="sound" type="button"><i class="ph ph-speaker-high" aria-hidden="true"></i>Play with sound</button>
         </div>
       </div>

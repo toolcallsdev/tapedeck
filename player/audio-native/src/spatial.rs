@@ -16,11 +16,12 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Handed over this long before it is heard: enough for Bluetooth, and short enough that Pause still feels immediate.
 const LEAD: f64 = 0.15;
 const PIECE: usize = 480;
+const STUCK: Duration = Duration::from_secs(2);
 /// AVAudioSpatializationFormatMonoStereoAndMultichannel
 const EVERYTHING: usize = 7;
 /// AVQueuedSampleBufferRenderingStatusFailed
@@ -183,45 +184,60 @@ impl Renderer {
     fn feed(&self, orders: &Orders, cons: &Mutex<HeapCons<f32>>, shared: &Shared, lost: impl Fn()) {
         let mut state = CallbackState::new();
         let mut piece = [0f32; PIECE * CHANNELS];
-        let (mut at, mut running) = (0i64, false);
-        while !orders.stop.load(Ordering::Acquire) {
+        let (mut at, mut running, mut ok) = (0i64, false, true);
+        // The clock's last step forward: a player that stands still while it should play has given up, whatever it says.
+        let mut moved = (0.0, Instant::now());
+        let rate = f64::from(self.rate);
+        while ok && !orders.stop.load(Ordering::Acquire) {
             let play = orders.playing.load(Ordering::Acquire);
-            if play != running {
-                running = play;
-                // SAFETY: a documented setter.
-                let _: () = unsafe { msg_send![&self.clock, setRate: if play { 1f32 } else { 0.0 }] };
-            }
-            if !play {
-                std::thread::park();
-                continue;
-            }
-            // SAFETY: a documented getter.
-            let status: isize = unsafe { msg_send![&self.sound, status] };
-            if status == FAILED {
-                eprintln!("Spatial Audio stopped");
-                return lost();
-            }
-            let rate = f64::from(self.rate);
-            let now = self.now();
-            at = at.max((now * rate) as i64); // fell behind (the Mac slept): go on from here, never catch up
-            while at as f64 / rate < now + LEAD {
-                match cons.lock() {
-                    Ok(mut cons) => state.render(&mut piece, CHANNELS, &mut cons, shared),
-                    Err(_) => piece.fill(0.0),
+            // A pool for each round: this thread has no run loop to empty one.
+            ok = autoreleasepool(|_| {
+                if play != running {
+                    running = play;
+                    moved.1 = Instant::now();
+                    // SAFETY: a documented setter.
+                    let _: () = unsafe { msg_send![&self.clock, setRate: if play { 1f32 } else { 0.0 }] };
                 }
-                if !self.hand_over(&piece, at) {
-                    return lost();
+                if !play {
+                    return true;
                 }
-                at += PIECE as i64;
+                // SAFETY: a documented getter.
+                let status: isize = unsafe { msg_send![&self.sound, status] };
+                let now = self.now();
+                if now > moved.0 {
+                    moved = (now, Instant::now());
+                }
+                if status == FAILED || moved.1.elapsed() > STUCK {
+                    return false;
+                }
+                at = at.max((now * rate) as i64); // fell behind (the Mac slept): go on from here, never catch up
+                while at as f64 / rate < now + LEAD {
+                    match cons.lock() {
+                        Ok(mut cons) => state.render(&mut piece, CHANNELS, &mut cons, shared),
+                        Err(_) => piece.fill(0.0),
+                    }
+                    if !self.hand_over(&piece, at) {
+                        return false;
+                    }
+                    at += PIECE as i64;
+                }
+                shared.ahead.store((at - (now * rate) as i64).max(0) as u64, Ordering::Relaxed);
+                true
+            });
+            match play {
+                true => std::thread::park_timeout(Duration::from_millis(10)),
+                false => std::thread::park(),
             }
-            shared.ahead.store((at - (now * rate) as i64).max(0) as u64, Ordering::Relaxed);
-            std::thread::park_timeout(Duration::from_millis(10));
         }
-        shared.ahead.store(0, Ordering::Relaxed);
         // SAFETY: documented calls; nothing is handed over after this.
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let _: () = msg_send![&self.clock, setRate: 0f32];
             let _: () = msg_send![&self.sound, flush];
+        });
+        shared.ahead.store(0, Ordering::Relaxed);
+        if !ok {
+            eprintln!("Spatial Audio stopped");
+            lost();
         }
     }
 
@@ -229,7 +245,7 @@ impl Renderer {
         let bytes = size_of_val(piece);
         // SAFETY: the block is made with `bytes` of its own memory and filled from `piece`; each "Create" reference is
         // released by `Owned`, and the renderer keeps what it needs.
-        autoreleasepool(|_| unsafe {
+        unsafe {
             let mut block = null_mut();
             if CMBlockBufferCreateWithMemoryBlock(null(), null_mut(), bytes, null(), null(), 0, bytes, 0, &mut block) != 0 {
                 return false;
@@ -245,7 +261,7 @@ impl Renderer {
             let _sample = Owned(sample.cast());
             let _: () = msg_send![&self.sound, enqueueSampleBuffer: sample];
             true
-        })
+        }
     }
 }
 
@@ -254,7 +270,6 @@ mod tests {
     use super::*;
     use crate::HeapRb;
     use ringbuf::traits::{Observer, Producer, Split};
-    use std::time::Instant;
 
     /// Silent (volume 0), on this Mac's own output through macOS's player. A Mac without one has nothing to test.
     #[test]

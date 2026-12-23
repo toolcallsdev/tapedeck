@@ -231,6 +231,8 @@ struct Speakers {
     lost: Mutex<Option<String>>,
     /// Play through macOS's Spatial Audio on headphones that have it.
     spatial: AtomicBool,
+    /// The output (its key) that gave up on Spatial Audio at once: plain stereo until it is connected again.
+    no_spatial: Mutex<Option<String>>,
 }
 
 impl Speakers {
@@ -243,6 +245,7 @@ impl Speakers {
             stream: AtomicU64::new(0),
             lost: Mutex::new(None),
             spatial: AtomicBool::new(false),
+            no_spatial: Mutex::new(None),
         }
     }
 }
@@ -403,7 +406,9 @@ impl NativePlayer {
                         &mut stream,
                         |target| {
                             let (device, config) = watch.device(&host, target, want.is_none())?;
-                            let spatial = watch.opened().filter(|_| sp.spatial.load(Ordering::Relaxed)).and_then(spatial_uid);
+                            let on = sp.spatial.load(Ordering::Relaxed);
+                            let may = |o: &&outputs::Output| on && sp.no_spatial.lock().unwrap().as_ref() != Some(&o.key);
+                            let spatial = watch.opened().filter(may).and_then(|o| Some((o.key.clone(), spatial_uid(o)?)));
                             Some((device, config, spatial))
                         },
                         |(device, config, spatial)| switch_to(&device, config, spatial, &consumer, &out_shared, &sp, &me),
@@ -498,7 +503,7 @@ fn speaker_check<D, S>(
 fn switch_to(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
-    spatial: Option<String>,
+    spatial: Option<(String, String)>,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
@@ -511,7 +516,7 @@ fn switch_to(
     let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
     let (stream, rate) = match spatial {
         // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
-        Some(uid) => open_spatial(uid, &config, cons, shared, sp, out).or_else(|e| {
+        Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
             eprintln!("{e}: playing plain stereo");
             open()
         }),
@@ -729,6 +734,7 @@ fn spatial_uid(_: &outputs::Output) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn open_spatial(
+    key: String,
     uid: String,
     config: &cpal::SupportedStreamConfig,
     cons: &Arc<Mutex<HeapCons<f32>>>,
@@ -740,9 +746,9 @@ fn open_spatial(
     let (sp, out, rate, since) = (speakers.clone(), out.clone(), config.sample_rate().0, Instant::now());
     let lost = move || {
         if sp.stream.load(Ordering::Acquire) == me {
-            // It gives up at once: plain stereo until the switch or the app starts it again, not one silent try after another.
+            // It gave up at once: plain stereo on this connection, not one silent try after another.
             if since.elapsed() < Duration::from_secs(10) {
-                sp.spatial.store(false, Ordering::Relaxed);
+                *sp.no_spatial.lock().unwrap() = Some(key.clone());
             }
             sp.reopen.store(true, Ordering::Relaxed);
             out.unpark();
@@ -753,6 +759,7 @@ fn open_spatial(
 }
 #[cfg(not(target_os = "macos"))]
 fn open_spatial(
+    _: String,
     _: String,
     _: &cpal::SupportedStreamConfig,
     _: &Arc<Mutex<HeapCons<f32>>>,
@@ -1185,6 +1192,7 @@ impl AudioBackend for NativePlayer {
     }
     fn set_spatial(&mut self, on: bool) {
         if self.speakers.spatial.swap(on, Ordering::Relaxed) != on {
+            *self.speakers.no_spatial.lock().unwrap() = None;
             self.speakers.reopen.store(true, Ordering::Relaxed);
             self.shared.wake_output();
         }

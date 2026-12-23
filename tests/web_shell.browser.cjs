@@ -358,6 +358,11 @@ const same = (got, want, msg) => ok(JSON.stringify(got) === JSON.stringify(want)
       same(await player(), was, `Space after a click on ${id} does not press it again`);
       await keys.waitForFunction(() => audio.paused);
     }
+    // The queue is open now, so the page is narrow: Quick picks still show cover, title and length side by side.
+    same(await keys.locator("#view .quick .song").nth(1).evaluate((row) => {
+      const [cover, words, time] = [".art", ".two", ".time"].map((q) => row.querySelector(q).getBoundingClientRect());
+      return [cover.right <= words.left, words.width > row.offsetWidth / 3, words.right <= time.left];
+    }), [true, true, true], "beside the queue a quick pick's title has room between its cover and its length");
     await keys.locator("#shuffle").focus();
     for (let k = 0; k < 3; k++) await keys.keyboard.press(engine === "webkit" ? "Alt+Tab" : "Tab");  // Safari's own Tab skips buttons
     ok(await keys.evaluate(() => document.activeElement.id) === "next", "Tab goes on to Next");

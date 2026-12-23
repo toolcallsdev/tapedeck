@@ -443,6 +443,7 @@ kbd { display: grid; place-items: center; min-width: 20px; height: 20px; padding
 @container (max-width: 700px) {
   .song, .song-h { grid-template-columns: 24px 40px minmax(0, 1fr) 122px 44px; }
   .picks > .song, .picks > .song-h { grid-template-columns: 24px 40px minmax(0, 1fr) 152px 44px; }
+  .quick .song { grid-template-columns: 40px minmax(0, 1fr) auto; }
   .no-cover > * { grid-template-columns: 24px minmax(0, 1fr) 122px 44px; }
   .no-time > * { grid-template-columns: 24px 40px minmax(0, 1fr) 122px; }
   .listed .song, .day .song { grid-template-columns: 24px 40px minmax(0, 1fr) 122px minmax(56px, max-content); }

@@ -285,7 +285,11 @@ def load_env_file(path: Path | None = None) -> None:
     path = path or env_path()
     if not path.exists():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:  # written by hand on Windows, in its own code page
+        raise SystemExit(f"{path} is not saved as UTF-8. Open it in a text editor and save it as UTF-8") from None
+    for line in text.splitlines():
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):
             continue

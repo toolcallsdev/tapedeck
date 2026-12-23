@@ -1,3 +1,5 @@
+import pytest
+
 from tapedeck import config
 
 
@@ -20,6 +22,14 @@ def test_an_empty_data_folder_or_port_does_not_hide_the_one_in_the_settings_file
     monkeypatch.setenv("TAPEDECK_PORT", "")
     config.load_env_file(f)
     assert (config.data_dir(), config.port()) == (tmp_path / "mine", 5000)
+
+
+def test_a_settings_file_in_another_encoding_is_named(tmp_path):
+    f = tmp_path / "env"
+    f.write_bytes("TAPEDECK_LIBRARY=/srv/Música\n".encode("cp1252"))
+    with pytest.raises(SystemExit, match="UTF-8") as e:
+        config.load_env_file(f)
+    assert str(f) in str(e.value)
 
 
 def test_js_runtime_prefers_deno_then_node(tmp_path, monkeypatch):

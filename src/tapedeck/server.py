@@ -669,7 +669,7 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account, end=request.query_params.get("end") == "1")
+            return backrooms.forget(account, end=request.query_params.get("end") == "1", linked=request.query_params.get("linked"))
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:

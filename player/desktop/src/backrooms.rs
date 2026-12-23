@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -135,6 +135,8 @@ struct Writer {
     local: Client,
     tx: mpsc::Sender<(u64, Option<Snapshot>)>,
     revision: Arc<AtomicU64>,
+    /// The Backrooms answered that this link has ended.
+    over: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     observed: Publisher,
     active: bool,
@@ -149,6 +151,8 @@ impl Writer {
         let (tx, rx) = mpsc::channel::<(u64, Option<Snapshot>)>();
         let revision = Arc::new(AtomicU64::new(0));
         let latest = revision.clone();
+        let over = Arc::new(AtomicBool::new(false));
+        let ended = over.clone();
         let start = Instant::now();
         #[cfg(target_os = "macos")]
         let done = quit::register(tx.clone());
@@ -166,17 +170,21 @@ impl Writer {
                 if !current() {
                     continue;
                 }
-                if let Some(snap) = snap {
-                    if publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current).is_err() {
-                        state = Publisher::default();
-                    }
+                let sent = if let Some(snap) = snap {
+                    publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current)
                 } else {
                     state = Publisher::default();
-                    let _ = delete(&http, &cred, "activity");
+                    delete(&http, &cred, "activity")
+                };
+                if let Err(e) = sent {
+                    state = Publisher::default();
+                    if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED) {
+                        ended.store(true, Ordering::Release);
+                    }
                 }
             }
         });
-        Self { connection, local, tx, revision, handle: Some(handle), observed: Publisher::default(), active: false, checked: None, start }
+        Self { connection, local, tx, revision, over, handle: Some(handle), observed: Publisher::default(), active: false, checked: None, start }
     }
 
     fn send(&self, snapshot: Option<Snapshot>) {
@@ -444,7 +452,17 @@ fn same_account(a: &Client, b: &Client) -> bool {
 
 fn share(local: &Client, connection: Option<Connection>) -> Task<Msg> {
     let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
-    Task::future(share_request(local.url("api/backrooms", &[]), token, connection)).discard()
+    let url = local.url("api/backrooms", &[]);
+    let link = connection.as_ref().map(link_id);
+    // 409: the Backrooms told the server that this link has ended.
+    Task::future(async move { share_request(url, token, connection).await.filter(|s| *s == 409).and(link) })
+        .and_then(|link| Task::done(Msg::Backrooms(Event::Ended(link))))
+}
+
+/// Take this link off the server. By now it may hold that of another computer, which stays.
+fn unshare(local: &Client, link: &Connection) -> Task<Msg> {
+    let Some(token) = local.token().map(str::to_owned) else { return Task::none() };
+    Task::future(share_request(local.url("api/backrooms", &[("linked", &link_id(link))]), token, None)).discard()
 }
 
 #[derive(Clone, Debug)]
@@ -453,6 +471,8 @@ pub enum Event {
     /// Yes or No on the card (`Question`).
     Answer(bool),
     Revoked(bool),
+    /// The server refused the link `.0` (`link_id`), because it has ended.
+    Ended(String),
     Follow(u64, FollowEvent, Instant),
     Loaded(u64, String, Option<Track>),
     /// Where the queued link `.0` may go.
@@ -653,10 +673,24 @@ impl Bridge {
                 session::save_connection(app.client(), None);
             }
             // The server the link was shared with: after a sign-in change app.client() is someone else's.
-            let unshare = share(&writer.local, None);
+            let unshare = unshare(&writer.local, &writer.connection);
             return Task::batch([unanswered, part(writer), unshare]);
         }
         unanswered
+    }
+
+    /// The link was ended in the Backrooms or in the web page, or another computer connected since.
+    fn ended(&mut self, app: &mut App) -> Task<Msg> {
+        let Some(writer) = self.writer.take() else { return Task::none() };
+        (self.share, self.checking, self.asking) = (None, None, None);
+        if self.persist {
+            session::save_connection(&writer.local, None);
+        }
+        if let Some(p) = &mut app.backrooms {
+            (p.username, p.paused, p.asking) = (None, false, None); // a new link that is pairing goes on
+        }
+        let stopped = crate::setup::blocking(move || drop(writer)).discard();
+        Task::batch([stopped, notice(app, "Backrooms disconnected this computer. Connect again in Settings.")])
     }
 
     pub fn sync(&mut self, app: &mut App, ready: bool, rules_changed: bool) -> Task<Msg> {
@@ -675,6 +709,9 @@ impl Bridge {
         }
         if app.client().token().is_none() && app.backrooms.as_ref().is_some_and(|p| p.pairing) {
             return self.disconnect(app);
+        }
+        if self.writer.as_ref().is_some_and(|w| w.over.load(Ordering::Acquire)) {
+            return self.ended(app);
         }
         self.restore_after_login(app);
         self.settle_account(app);
@@ -821,6 +858,7 @@ impl Bridge {
             }
             Event::Answer(yes) => self.answer(app, yes),
             Event::Scoped(seq, scope) => self.scoped(app, seq, scope),
+            Event::Ended(link) if self.writer.as_ref().is_some_and(|w| link_id(&w.connection) == link) => self.ended(app),
             Event::Revoked(false) => notice(app, "Sharing stopped. Check Connected Apps in Backrooms to finish disconnecting."),
             Event::Follow(seq, event, received) if seq == self.generation && self.stream.is_some() => {
                 let FollowEvent::Activity(frame) = event else {
@@ -1362,6 +1400,46 @@ mod tests {
             let _ = bridge.sync(&mut app, true, false);
             assert_eq!(app.backrooms.as_ref().unwrap().username.as_deref(), (next == "owner").then_some("alice"));
         }
+    }
+
+    /// Disconnect in the web page ends the link, and so does connecting another computer: the Backrooms keeps one per person. The app
+    /// says so instead of "Connected" for good, and never takes the other computer's link off the server.
+    #[test]
+    fn a_link_that_has_ended_is_dropped_here_and_the_servers_stays() {
+        use std::sync::atomic::AtomicU16;
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let (origin, seen) = both(|line| match line {
+            l if l.starts_with("GET /api/private/check") => ("200 OK", r#"{"private":false}"#),
+            l if l.contains(" /api/integrations/") => ("401 Unauthorized", "{}"),
+            "PUT /api/backrooms" => ("409 Conflict", "{}"),
+            _ => ("200 OK", "{}"),
+        });
+        PORT.store(origin.rsplit(':').next().unwrap().parse().unwrap(), Ordering::SeqCst);
+        let mut app = signed_in(&origin);
+        let mut bridge = Bridge::new(&mut app, false);
+        bridge.gate = Gate { own_port: || PORT.load(Ordering::SeqCst), owner_ok: |_| true };
+        let connected = |app: &App| app.backrooms.as_ref().unwrap().username.is_some();
+        // The Backrooms refuses the song that plays.
+        bridge.attach(&mut app, link_at(&origin));
+        bridge.share = None;
+        let track = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "public".into(), ..Default::default() };
+        bridge.publish(&Now { track: Some(&track), position: 1., duration: Some(120.), playing: true }, false);
+        let started = Instant::now();
+        while connected(&app) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = bridge.sync(&mut app, false, false);
+        }
+        assert!(!connected(&app), "refused by the Backrooms: {:?}", seen.lock().unwrap());
+        // Or the server refuses the link, at the next start of the app.
+        bridge.attach(&mut app, link_at(&origin));
+        settle(&mut bridge, &mut app);
+        assert!(!connected(&app), "refused by the server: {:?}", seen.lock().unwrap());
+        assert!(!seen.lock().unwrap().iter().any(|l| l.starts_with("DELETE /api/backrooms")));
+        // Disconnect before the app noticed: it says whose link it is about.
+        bridge.attach(&mut app, link_at(&origin));
+        let _ = run(bridge.controls(&mut app, Message::DisconnectBackrooms));
+        let forget: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("DELETE /api/backrooms")).cloned().collect();
+        assert_eq!(forget, [format!("DELETE /api/backrooms?linked={}", link_id(&link_at(&origin)))]);
     }
 
     /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.

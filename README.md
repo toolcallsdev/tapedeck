@@ -49,7 +49,7 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
       Start a jam and everyone hears the same second. Share a playlist to play or to edit together. Everyone on your server has their own login, likes and history.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/images/wrapped.webp" alt="Four Wrapped cards: top artist, top artists, top songs and the week in one picture">
+      <img src="docs/images/wrapped.webp" alt="Four Wrapped cards: top artist, top artists, top songs and the month in one picture">
       <h3>Wrapped, any time</h3>
       Your week, month or year as story cards, whenever you want to look back. Save any card as a picture.
     </td>
@@ -130,9 +130,9 @@ docker logs tapedeck
 
 Open `http://<your-server>:4540` from a browser on your LAN or tailnet to create the owner login with that code. Setup closes once an owner login exists. Keep the server on your LAN or a VPN such as Tailscale; do not open the port to the internet.
 
-Navidrome finds new songs on its next scan. To start one after each download, enter a Navidrome admin login under **Manage server › Settings**. To update, run `docker rm -f tapedeck` and the command above with the newest version: your data stays in the `tapedeck-data` volume.
+Navidrome finds new songs on its next scan. To start one after each download, enter a Navidrome admin login under **Manage server › Settings**. To update, run `docker stop tapedeck && docker rm tapedeck` and the command above with the newest version: your data stays in the `tapedeck-data` volume.
 
- To print the agent token for MCP:
+To print the agent token for MCP:
 
 ```sh
 docker exec tapedeck tapedeck token --show agent

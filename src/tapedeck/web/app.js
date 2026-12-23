@@ -175,8 +175,11 @@ function signOut() {
   $("#busy").hidden = $("#tab-badge").hidden = true;
   S.q = "";
   $("#login-error").hidden = true;
-  localStorage.removeItem("tapedeck.token");
-  for (const k of Object.keys(localStorage)) if (/^tapedeck\.(swr\.|recent$)/.test(k)) localStorage.removeItem(k);  // what they heard and searched for
+  const saved = localStorage.getItem("tapedeck.token");
+  if (!saved || saved === tok) {  // another tab may have signed in since: what is saved is that session's now
+    localStorage.removeItem("tapedeck.token");
+    for (const k of Object.keys(localStorage)) if (/^tapedeck\.(swr\.|recent$)/.test(k)) localStorage.removeItem(k);  // what they heard and searched for
+  }
   SWR.clear();
   fresh();  // nothing still loading may draw once signed out
   if (window.caches) caches.delete("tapedeck-covers-v2").catch(() => {});  // what this person listened to

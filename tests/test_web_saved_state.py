@@ -308,3 +308,24 @@ def test_the_next_person_to_sign_in_sees_all_of_your_library():
     console.log(JSON.stringify([maya, sidebar]));
     """)
     assert got == [[], ["Liked Songs", "Downloads", "Gym"]]
+
+
+# Signing out as it is, in a browser that keeps what is saved for every tab.
+SIGN_OUT = """
+globalThis.localStorage = Object.create({ getItem(k) { return this[k] ?? null; }, setItem(k, v) { this[k] = v; }, removeItem(k) { delete this[k]; } });
+globalThis.window = {};
+const nothing = () => {}, handoff = { detach: nothing }, audio = { pause: nothing, removeAttribute: nothing, load: nothing }, P = {}, S = {};
+const updateTimer = null, busyTimer = null, sendDeletes = async () => {};
+const [stopSocial, closeFs, closeRight, endSleep, renderNow] = Array(5).fill(nothing);
+""" + fn("signOut") + "globalThis.signOut = signOut;\n"
+
+
+@pytest.mark.parametrize(("token", "left"), [("newer", ["tapedeck.token", "tapedeck.recent"]), ("maya", [])], ids=["another tab signed in again", "the only session"])
+def test_a_session_that_ended_clears_only_what_it_saved(token, left):
+    got = page(SIGN_OUT + f"Object.assign(localStorage, {{ 'tapedeck.token': '{token}', 'tapedeck.recent': '[]' }});" + """
+    location.hash = "#/shared/AbC";
+    fetch = async () => ({ status: 401, ok: false, json: async () => ({}) });  // this page still asks with its old token
+    await api("/api/jams").catch(nothing);
+    console.log(JSON.stringify({ here: TOKEN, saved: Object.keys(localStorage), page: location.hash }));
+    """)
+    assert got == {"here": "", "saved": left, "page": "#/shared/AbC"}, "and the link that was open waits for the next sign-in"

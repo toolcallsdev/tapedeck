@@ -116,7 +116,7 @@ def test_sign_out_stops_the_music():
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {};
     const renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const audio = { paused: false, src: "/api/stream/aaaaaaaaaaa", pause() { this.paused = true; },
@@ -260,7 +260,7 @@ def test_sign_out_clears_backrooms_before_logout_and_skips_unauthed_report_now()
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     let TOKEN = "tok";
     const calls = [];
@@ -321,7 +321,7 @@ def test_sign_out_closes_menu_ends_sleep_and_drops_radio_and_mix():
     const SWR = { clear() {} };
     const playList = () => { played++; };
     const toast = () => { toasts++; };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok";
@@ -353,7 +353,7 @@ def test_sign_out_resets_fetching_so_next_account_autoplay_is_not_blocked():
     const closeFs = () => {}, closeRight = () => {}, closeMenu = () => {}, endSleep = () => {};
     const PHONE = () => false, fresh = () => {}, checkSetup = () => {}, renderNow = () => {}, renderQueue = () => {};
     const SWR = { clear() {} };
-    globalThis.localStorage = { removeItem() {} };
+    globalThis.localStorage = { getItem: () => null, removeItem() {} };
     globalThis.window = {};
     const fetch = () => Promise.resolve();
     let TOKEN = "tok-a";

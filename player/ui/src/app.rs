@@ -1116,8 +1116,9 @@ pub struct App {
     /// When the app started (skeleton pulse phase).
     pub(crate) started: Instant,
     pub(crate) position: f64,
-    /// Where the seek rail is held while dragging; the audio seeks there on release.
-    seek_drag: Option<f64>,
+    /// Where the seek rail is held while dragging, and the song (video id) that played when the drag began. The audio seeks
+    /// there on release, if that song still plays.
+    seek_drag: Option<(Option<String>, f64)>,
     pub(crate) volume: f32,
     volume_seq: u64,
     muted_from: Option<f32>,
@@ -1844,7 +1845,12 @@ impl App {
 
     /// The position the seek rail and time show: where it is dragged, else where audio is.
     pub(crate) fn shown_position(&self) -> f64 {
-        self.seek_drag.unwrap_or(self.position)
+        self.dragged_to().unwrap_or(self.position)
+    }
+
+    fn dragged_to(&self) -> Option<f64> {
+        let playing = self.queue.current().and_then(|t| t.video_id.as_ref());
+        self.seek_drag.as_ref().filter(|(song, _)| song.as_ref() == playing).map(|(_, s)| *s)
     }
 
     pub fn feed(&self) -> Option<&Feed> {
@@ -1880,7 +1886,6 @@ impl App {
 
     pub(crate) fn seek_here(&mut self, s: f64) {
         self.held_at_end = false;
-        self.seek_drag = None;
         self.audio.seek(s);
         self.position = s;
     }
@@ -3700,13 +3705,17 @@ impl App {
                 Task::none()
             }
             Message::SeekDrag(s) => {
-                self.seek_drag = Some(s);
+                match &mut self.seek_drag {
+                    Some((_, at)) => *at = s,
+                    None => self.seek_drag = Some((self.queue.current().and_then(|t| t.video_id.clone()), s)),
+                }
                 Task::none()
             }
-            Message::SeekRelease => match self.seek_drag.take() {
-                Some(s) => self.update(Message::Seek(s)),
-                None => Task::none(),
-            },
+            Message::SeekRelease => {
+                let to = self.dragged_to();
+                self.seek_drag = None;
+                to.map_or_else(Task::none, |s| self.update(Message::Seek(s)))
+            }
             Message::SpeakerMenu(open) => {
                 self.sleep_menu = false;
                 self.speakers = open.then(|| self.audio.output_devices());

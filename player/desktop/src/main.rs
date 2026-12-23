@@ -241,6 +241,10 @@ fn remove_server(delete_data: bool, quiet: bool) -> ! {
         say(true, menu::NOTHING_HERE);
         std::process::exit(0);
     }
+    if local::read_mode(&p) == Some(local::Mode::Local) {
+        // The sign-in kept for this server would make the next start look for it.
+        Keychain.clear();
+    }
     match local::uninstall(&p, delete_data) {
         Ok(()) => {
             say(true, menu::REMOVED);
@@ -299,6 +303,7 @@ mod dialog;
 mod local;
 mod menu;
 mod nowplaying;
+mod parting;
 /// Where this copy runs from: Move to Applications from a disk image or App Translocation (macOS).
 mod placement;
 mod session;
@@ -728,6 +733,7 @@ fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
     if ui_only {
         return t;
     }
+    parting::keep(&d.app);
     let handoff = d.backrooms.sync(&mut d.app, !d.setup.busy(), rules_changed);
     Task::batch([t, handoff, sync_window(d), now_playing(d)])
 }
@@ -1338,7 +1344,9 @@ fn main() -> iced::Result {
     for f in theme::FONTS {
         a = a.font(f);
     }
-    a.run()
+    let ended = a.run();
+    parting::send();
+    ended
 }
 
 #[cfg(test)]

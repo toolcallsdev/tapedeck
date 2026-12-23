@@ -168,6 +168,27 @@ fn a_long_list_scrolls_all_the_way() {
     assert!(d.app.queue.current().is_none());
 }
 
+/// "Save picture" cuts the card out of a picture of the window, so the cut has to be where the card is drawn.
+#[test]
+fn the_story_is_cut_out_where_it_is_drawn() {
+    for (w, h, following) in [(1440.0, 900.0, false), (390.0, 900.0, false), (500.0, 900.0, false), (1440.0, 900.0, true)] {
+        let what = format!("{w} x {h}, following: {following}");
+        let mut d = Drive::new(Size::new(w, h));
+        d.app.route = Route::Profile;
+        d.app.recap = Load::Ready(tapedeck_core::Recap { plays: 3, minutes: 9, label: "This week".into(), ..Default::default() });
+        d.app.following = following.then(|| "maya".to_owned());
+        let _ = d.app.update(Message::Story(Some(1)));
+        // The button stands in the middle of the card, 20 px above its lower edge.
+        let save = d.at_text("Save picture");
+        let (middle, bottom) = (save.x, save.y + th::BAR_FIELD_H / 2.0 + th::S20);
+        let shot = window::Screenshot::new(vec![0u8; (w * h) as usize * 4], Size::new(w as u32, h as u32), 1.0);
+        let cut = card_in(&shot, d.app.window, crate::view::story_size(d.app.window));
+        assert!(shot.crop(cut).is_ok(), "{what}: {cut:?} is not inside the picture");
+        assert!((cut.x as f32 + cut.width as f32 / 2.0 - middle).abs() <= 1.5, "{what}: {cut:?}, the card's middle is {middle}");
+        assert!(((cut.y + cut.height) as f32 - bottom).abs() <= 1.5, "{what}: {cut:?}, the card ends at {bottom}");
+    }
+}
+
 #[test]
 fn cards_rows_and_the_player_work_under_the_mouse_and_a_finger() {
     let mut d = home(Size::new(1440.0, 900.0));
@@ -359,6 +380,25 @@ fn settings_are_in_one_place() {
     assert!(d.app.account.is_none());
 }
 
+/// A new name shows on Settings at once, not after the next start.
+#[test]
+fn a_new_name_shows_on_settings_too() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(serde_json::json!({
+        "scope": "owner", "account": "owner", "username": "maya", "role": "owner", "display_name": "Maya"
+    })).unwrap())));
+    let _ = d.app.update(Message::ProfileLoaded(0, Ok(tapedeck_core::Profile { display_name: "Maya".into(), ..profile() })));
+    let _ = d.app.update(Message::NameSaved(0, Ok("Maya Rivers".into())));
+    d.app.route = Route::Settings;
+    d.settle();
+    assert_eq!((d.find("Maya Rivers").len(), d.find("Maya").len()), (1, 0));
+    // The same for a name changed under Manage server.
+    let me = tapedeck_core::AdminUser { account: "owner".into(), display_name: "Maya R".into(), you: true, ..Default::default() };
+    let _ = d.app.update(Message::Admin(Box::new(crate::admin::Msg::Users(Ok(vec![me])))));
+    d.settle();
+    assert_eq!((d.find("Maya R").len(), d.find("Maya Rivers").len()), (1, 0));
+}
+
 /// Locking the history asks for the password first, says what follows, and does nothing on its own.
 #[test]
 fn encrypting_the_history_asks_first() {
@@ -513,7 +553,7 @@ fn turning_a_liked_song_down_can_be_taken_back_whole() {
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(other), Ok(()))), 0);
     assert_eq!(sent(&mut d, Message::TurnedDown(0, Box::new(t.clone()), Ok(()))), 1);
     // The server has it and Undo fails: the page asks the server what is true.
-    assert!(sent(&mut d, Message::TakenBack(0, Err("no answer".into()))) > 2);
+    assert!(sent(&mut d, Message::TakenBack(0, Box::new(t.clone()), true, Err("no answer".into()))) > 2);
     // "Clear my taste" clears that list too.
     d.app.turned_down = Load::Ready(vec![Default::default()]);
     let _ = d.app.update(Message::TasteReset(0, Ok(Default::default())));
@@ -581,6 +621,37 @@ fn the_menu_on_a_card_closes() {
     assert!(d.app.card_menu.is_none());
 }
 
+/// In the phone layout too a press shows what it opens: the menu of a cover, and the speakers from Settings.
+#[test]
+fn a_narrow_window_shows_the_menus_it_opens() {
+    let mut d = Drive::new(Size::new(720.0, 1500.0));
+    assert!(d.app.narrow());
+    let album = Track { kind: Kind::Album, video_id: None, album_id: Some("a1".into()), ..song("First album", "c") };
+    d.app.search_q = "first".into();
+    d.app.palette.filter = Filter::Albums;
+    d.app.search = Load::Ready(SearchAll { albums: vec![album], ..Default::default() });
+    d.app.route = Route::Search;
+    d.settle();
+    let card = d.find("card")[0].center();
+    d.move_to(card);
+    d.send(&[Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))]);
+    assert!(d.app.card_menu.is_some());
+    assert_eq!(d.find("Open album").len(), 1, "its menu is on the screen");
+    let _ = d.app.update(Message::CardMenu(None));
+
+    d.app.speaker_picker = true;
+    d.calls.borrow_mut().speaker = Some("Kitchen (AirPlay)".into());
+    d.app.route = Route::Settings;
+    d.settle();
+    let change = d.at_text("Change");
+    d.click(change);
+    d.shot("speakers-720");
+    // The list opens under the button; its first line goes back to the computer's own speaker.
+    let first = th::BUTTON_SM_H / 2.0 + 2.0 * th::S4 + th::MENU_ROW / 2.0;
+    d.click(Point::new(change.x, change.y + first));
+    assert_eq!((d.calls.borrow().speaker.clone(), d.app.speakers.is_none()), (None, true), "a press in the list picks it");
+}
+
 /// What the server's owner does not allow is not offered.
 #[test]
 fn what_a_person_may_not_do_is_not_shown() {
@@ -607,6 +678,37 @@ fn what_a_person_may_not_do_is_not_shown() {
         d.app.album = Load::Ready(serde_json::from_value(serde_json::json!({"album_id": "a", "title": "A", "tracks": []})).unwrap());
         assert_eq!(d.app.page_download().is_some(), may);
     }
+}
+
+/// What AI agents may see is the server's owner's to say. The server refuses everyone else, an admin too, so nobody else
+/// is offered it, and nothing is called hidden before the server has agreed.
+#[test]
+fn only_the_servers_owner_is_offered_what_agents_may_see() {
+    let mut d = Drive::new(Size::new(1440.0, 1500.0));
+    d.app.permissions = Load::Ready(Permissions::default());
+    d.app.rules = Load::Ready(Vec::new());
+    d.app.route = Route::Privacy;
+    // A server without the admin pages sends no role.
+    for (account, role, owns) in [("sara", Some("person"), false), ("omar", Some("admin"), false), ("sara", None, false), ("owner", None, true), ("owner", Some("owner"), true)] {
+        let who = serde_json::json!({"scope": "owner", "account": account, "role": role});
+        let _ = d.app.update(Message::WhoAmILoaded(0, Ok(serde_json::from_value(who).unwrap())));
+        for item in [PItem::Song(0), PItem::Album(0), PItem::Artist(0)] {
+            assert_eq!(palette::actions(&d.app, item).iter().any(|a| a.action == Action::Hide), owns, "{account}, {role:?}: {item:?}");
+        }
+        assert_eq!(d.app.update(Message::Hide(song("x", "c"))).units() > 0, owns, "{account}, {role:?}");
+        assert!(d.app.toast.is_none(), "{account}, {role:?}: the server hasn't answered");
+        d.settle();
+        assert_eq!(d.find("Add a song, artist or album").len(), usize::from(owns), "{account}, {role:?}");
+        let likes = |d: &Drive| d.app.permissions.ready().unwrap().likes;
+        let (before, row) = (likes(&d), d.at_text("Read likes"));
+        let toggle = d.find("switch").into_iter().find(|s| (s.center_y() - row.y).abs() < 30.0).expect("its switch");
+        d.click(toggle.center());
+        assert_eq!(likes(&d) != before, owns, "{account}, {role:?}");
+    }
+    let _ = d.app.update(Message::Hidden(Ok("x by Artist X".into())));
+    assert!(toast_is(&d.app, "Hidden from agents: x by Artist X"));
+    let _ = d.app.update(Message::Hidden(Err("server said 403".into())));
+    assert!(toast_is(&d.app, "Not hidden: server said 403"));
 }
 
 /// Nor in the command pane, where a pasted link is read too.

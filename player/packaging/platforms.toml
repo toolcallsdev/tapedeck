@@ -208,6 +208,7 @@ why = "The installer and its logs, Windows only; the packages are uploaded for e
 "desktop/src/local.rs" = 14
 "desktop/src/main.rs" = 11
 "desktop/src/menu.rs" = 2
+"desktop/src/parting.rs" = 1
 "desktop/src/placement.rs" = 1
 "desktop/src/session.rs" = 3
 "desktop/src/setup.rs" = 10

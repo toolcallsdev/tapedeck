@@ -357,7 +357,11 @@ pub fn actions(app: &App, item: PItem) -> Vec<ActionRow> {
         },
     };
     let may = app.may();
-    rows.retain(|r| may.download || !matches!(r.action, Action::Download | Action::DownloadAll));
+    rows.retain(|r| match r.action {
+        Action::Download | Action::DownloadAll => may.download,
+        Action::Hide => app.owns_server(),
+        _ => true,
+    });
     rows
 }
 

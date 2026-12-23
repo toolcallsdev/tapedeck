@@ -153,7 +153,7 @@ impl App {
             return Some(Route::Admin);
         }
         let w = self.whoami.as_ref()?;
-        (w.role.is_none() && w.account == "owner" && self.is_owner()).then_some(Route::System)
+        (w.role.is_none() && self.owns_server()).then_some(Route::System)
     }
 
     pub(crate) fn settings_view(&self) -> El<'_> {
@@ -172,7 +172,9 @@ impl App {
         ];
         if self.speaker_picker {
             let on = self.audio.output_device().unwrap_or_else(|| "Follows this computer".to_owned());
-            playback.push(opt("Speaker", Some(on), act("Change", Some(Message::SpeakerMenu(true)))));
+            let change = act("Change", Some(Message::SpeakerMenu(true)));
+            // The phone layout has no speaker button for the list to open on.
+            playback.push(opt("Speaker", Some(on), if self.narrow() { self.speaker_popup(change) } else { change }));
         }
         if self.audio.has_spatial() {
             playback.push(opt(
@@ -245,8 +247,7 @@ impl App {
                 privacy.push(lock_form(l));
             }
         }
-        // These are the server owner's alone; "owner" above means a person, not an agent.
-        if owner && who.and_then(|w| w.role.as_deref()).is_none_or(|r| r == "owner") {
+        if self.owns_server() {
             privacy.push(opt("Hidden songs, and what AI agents may do", hidden, act("Open", Some(Message::Go(Route::Privacy)))));
         }
         privacy.push(opt("Listening history", Some("See it, or take single songs out".to_owned()), act("Open", Some(Message::Go(Route::History)))));
@@ -314,8 +315,8 @@ impl App {
     }
 
     pub(crate) fn privacy_view(&self) -> El<'_> {
-        let owner = self.is_owner();
-        let sub = if owner {
+        let (owner, owns_server) = (self.is_owner(), self.owns_server());
+        let sub = if owns_server {
             "Control your data, YouTube personalization, and what AI agents can see and do."
         } else {
             "Control your data, and see what AI agents can access."
@@ -410,11 +411,11 @@ impl App {
                     .iter()
                     .map(|&(g, title, line, which)| {
                         let on = p.get(which);
-                        set_row(g, title, Some(line.to_owned()), w::toggle(on, owner.then_some(Message::SetPermission(which, !on))))
+                        set_row(g, title, Some(line.to_owned()), w::toggle(on, owns_server.then_some(Message::SetPermission(which, !on))))
                     })
                     .collect();
                 let chosen = UNDO.iter().position(|(_, v)| *v == p.undo).unwrap_or(0);
-                let seg = w::seg(UNDO.iter().map(|&(label, v)| (label, owner.then_some(Message::SetUndo(v)))).collect(), chosen);
+                let seg = w::seg(UNDO.iter().map(|&(label, v)| (label, owns_server.then_some(Message::SetUndo(v)))).collect(), chosen);
                 rows.push(set_row(icon::UNDO, "Undo downloads", Some("Which jobs an agent may undo".to_owned()), seg));
                 boxed(rows)
             }
@@ -439,10 +440,10 @@ impl App {
         .padding(0)
         .width(Length::Fill)
         .style(|_, _| button::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE_2, th::R_FIELD), ..Default::default() })
-        .on_press_maybe(owner.then_some(Message::CommandPalette(true)));
+        .on_press_maybe(owns_server.then_some(Message::CommandPalette(true)));
         let rules: El<'_> = match &self.rules {
             Load::Ready(r) if r.is_empty() => boxed(vec![set_row(icon::SHIELD_CHECK, "Nothing hidden", Some("Agents see your whole library.".to_owned()), Space::new().into())]),
-            Load::Ready(r) => boxed(r.iter().map(|x| self.rule_row(x, owner)).collect()),
+            Load::Ready(r) => boxed(r.iter().map(|x| self.rule_row(x, owns_server)).collect()),
             Load::Failed(e) if e.contains("403") => {
                 boxed(vec![set_row(icon::EYE_SLASH, "Only the owner can see these", Some("Agents can't read the rules, by design.".to_owned()), Space::new().into())])
             }
@@ -450,7 +451,7 @@ impl App {
             _ => self.skeleton_rows(3),
         };
         let mut right_body = column![];
-        if owner {
+        if owns_server {
             right_body = right_body.push(add).push(Space::new().height(th::S12));
         }
         let right = vec![sect("Hidden from agents", Some("Agents never see these in your library, feed, likes, taste or jobs."), right_body.push(rules).into())];

@@ -86,7 +86,7 @@ let menu = [], played = [];
 const showMenu = (anchor, items) => { menu = items; }, closeMenu = () => { menu = []; }, only = (what, ...items) => items;
 const playAll = (tracks) => { played = tracks.map((t) => t.title); };
 const band = () => [], loadingBand = band, RENAME = { id: null };
-const calm = { matches: true }, NAV = {}, PROFILE = {}, NO = new Set(), IMPORT_GUIDE = [], SOCIAL = { withMe: [], link: null };
+const P = { queue: [], i: -1 }, calm = { matches: true }, NAV = {}, PROFILE = {}, NO = new Set(), IMPORT_GUIDE = [], SOCIAL = { withMe: [], link: null };
 const likedMenu = null, ownedMenu = null;
 const n = String, plural = (x, what) => `${x} ${what}`, PHONE = () => false, allowed = () => true;
 """
@@ -198,6 +198,19 @@ def test_a_heart_that_was_not_saved_after_an_unlike_leaves_the_other_copies_unli
     said.push(isLiked(row));
     """)
     assert got["said"] == ["Removed from Liked Songs", "Added to Liked Songs", "error", False]
+
+
+@pytest.mark.parametrize("where", ["view.querySelectorAll = () => [{ track: t }]", "P.queue.push(t)"], ids=["on the page", "in the queue"])
+def test_a_heart_that_went_empty_on_another_device_likes_the_song_again(where):
+    got = pressed(True, where + """;
+    await loadLibrary();
+    server.likes.delete(t.video_id);  // on the phone; then this page hears of it
+    await loadLibrary();
+    said.push(hearts[0].on);
+    toggleLike(t);
+    """)
+    assert got["said"] == [False, "Added to Liked Songs"]
+    assert (got["heart"], got["shown"], got["server"]) == (True, True, True)
 
 
 # Liked Songs as the page draws it: its rows and buttons can be found, pressed and taken away.

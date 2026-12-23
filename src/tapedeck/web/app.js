@@ -1631,6 +1631,8 @@ async function loadLibrary() {
     likes.forEach((t) => t.video_id && LIKED.add(t.video_id));
     PRESSED.forEach((on, id) => LIKED[on ? "add" : "delete"](id));
     LIB.likes = LIKED.size;
+    // The songs on the page and in the queue came with an older answer: a press must do what their heart shows.
+    for (const t of [...[...view.querySelectorAll(".song, .card[data-vid]")].map((el) => el.track), ...P.queue]) if (t && t.video_id) t.liked = LIKED.has(t.video_id);
   }
   if (Array.isArray(owned)) {
     LIB.owned = owned.length;

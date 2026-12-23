@@ -35,6 +35,13 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(h[0].track.artists, ["Artist"])
     }
 
+    func testAHistoryEntryPlaysAsTheSongByEachOfItsArtists() throws {
+        let json = #"[{"id": 1, "ts": 0.5, "title": "Duet", "artist": "Ann, Bo", "artists": ["Ann", "Bo"], "event": "play"}]"#
+        let h = try Client.decoder.decode([HistoryEntry].self, from: Data(json.utf8))
+        XCTAssertEqual(h[0].track.artists, ["Ann", "Bo"])
+        XCTAssertEqual(h[0].artist, "Ann, Bo")
+    }
+
     func testPrivateRulesFixture() throws {
         let rules = try fixture("private_public.json", as: [PrivateRule].self)
         XCTAssertEqual(rules, [PrivateRule(id: 1, kind: "artist", key: "artist name", ref: "UCxxxx", label: "Artist")])

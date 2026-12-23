@@ -82,6 +82,11 @@ pub trait SessionStore {
         false
     }
     fn save_include_videos(&self, _: bool) {}
+    /// Whether headphones with Spatial Audio may use it.
+    fn spatial(&self) -> bool {
+        false
+    }
+    fn save_spatial(&self, _: bool) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -340,6 +345,7 @@ pub enum Message {
     SearchInput(String),
     SearchSource(palette::SearchSource),
     SetIncludeVideos(bool),
+    SetSpatial(bool),
     SearchFire(u64, String, Option<&'static str>, &'static str, bool),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(u64, Result<Album, String>),
@@ -1005,6 +1011,7 @@ pub struct App {
     pub(crate) search_q: String,
     pub(crate) search_source: palette::SearchSource,
     pub(crate) include_videos: bool,
+    pub(crate) spatial: bool,
     pub(crate) search: Load<SearchAll>,
     search_seq: u64,
     /// The search the results on screen belong to.
@@ -1381,6 +1388,8 @@ impl App {
         let now = Instant::now();
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let include_videos = store.include_videos();
+        let spatial = store.spatial();
+        audio.set_spatial(spatial);
         let mut app = Self {
             backrooms: None,
             following: None,
@@ -1416,6 +1425,7 @@ impl App {
             search_q: String::new(),
             search_source: palette::SearchSource::YouTube,
             include_videos,
+            spatial,
             search: Load::Idle,
             search_seq: 0,
             search_shown: 0,
@@ -1960,7 +1970,7 @@ impl App {
         let session = self.session_gen;
         let (a, b, c) = (self.client.clone(), self.client.clone(), self.client.clone());
         Task::batch([
-            Task::perform(async move { a.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
+            Task::perform(async move { a.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r)),
             Task::perform(async move { b.likes().await.map_err(err) }, move |r| Message::LikesLoaded(session, r)),
             Task::perform(async move { c.profile().await.map_err(err) }, move |r| Message::ProfileLoaded(session, r)),
         ])
@@ -2107,7 +2117,7 @@ impl App {
             Route::MyPlaylist(id) => Task::batch([self.load_my_playlist(id), self.load_my_playlists()]),
             Route::Library => {
                 let c = self.client.clone();
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let c = self.client.clone();
@@ -2628,7 +2638,7 @@ impl App {
                 if !matches!(self.library, Load::Ready(_)) {
                     self.library = Load::Loading;
                 }
-                Task::perform(async move { c.library(500).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
+                Task::perform(async move { c.library(5000).await.map_err(err) }, move |r| Message::LibraryLoaded(session, r))
             }
             Route::Likes => {
                 let session = self.session_gen;
@@ -3205,6 +3215,12 @@ impl App {
                 self.search_source = src;
                 self.search = Load::Idle;
                 self.search()
+            }
+            Message::SetSpatial(on) => {
+                self.spatial = on;
+                self.audio.set_spatial(on);
+                self.store.save_spatial(on);
+                Task::none()
             }
             Message::SetIncludeVideos(on) => {
                 if self.include_videos == on {
@@ -6129,7 +6145,7 @@ pub(crate) fn set_permission(p: &mut Permissions, which: Permission, on: bool) {
 pub(crate) fn history_track(e: &HistoryEntry) -> Track {
     Track {
         title: e.title.clone(),
-        artists: e.artist.clone().into_iter().collect(),
+        artists: if e.artists.is_empty() { e.artist.clone().into_iter().collect() } else { e.artists.clone() },
         album: e.album.clone(),
         video_id: e.video_id.clone(),
         cover: e.cover.clone(),
@@ -6238,6 +6254,7 @@ mod tests {
         pub preloads: Vec<String>,
         pub pauses: usize,
         pub speaker: Option<String>,
+        pub spatial: bool,
         pub draining: bool,
         pub finished: bool,
         pub paused: bool,
@@ -6279,6 +6296,12 @@ mod tests {
         }
         fn set_output_device(&mut self, name: Option<String>) {
             self.0.borrow_mut().speaker = name;
+        }
+        fn has_spatial(&self) -> bool {
+            true
+        }
+        fn set_spatial(&mut self, on: bool) {
+            self.0.borrow_mut().spatial = on;
         }
         fn set_volume(&mut self, v: f32) {
             self.0.borrow_mut().volumes.push(v);
@@ -7760,10 +7783,21 @@ mod tests {
             video_id: Some(format!("h{id}")),
             title: format!("song {id}"),
             artist: Some("A".into()),
+            artists: vec!["A".into()],
             album: None,
             cover: Some(format!("c{id}")),
             event: "finish".into(),
         }
+    }
+
+    #[test]
+    fn a_history_entry_plays_as_the_song_by_each_of_its_artists() {
+        let played = |artists: &str| {
+            let e = format!(r#"{{"id": 1, "ts": 0.5, "title": "Duet", "artist": "Ann, Bo"{artists}, "event": "play"}}"#);
+            history_track(&serde_json::from_str(&e).unwrap()).artists
+        };
+        assert_eq!(played(r#", "artists": ["Ann", "Bo"]"#), ["Ann", "Bo"]);
+        assert_eq!(played(""), ["Ann, Bo"], "all an older server says");
     }
 
     #[test]
@@ -7814,6 +7848,7 @@ mod tests {
             actor: Some(actor.into()),
             total: 20,
             done,
+            added: None,
             failed,
             created: Some("2026-12-02T21:10:00.000000+00:00".into()),
             finished: (status != "running" && status != "queued").then(|| "2026-12-02T21:14:00+00:00".into()),

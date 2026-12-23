@@ -12,10 +12,10 @@ Base URL: `http://<your-server>:4540` (the default port; change it with `tapedec
 - **Agent token** (`TAPEDECK_AGENT_TOKEN`): the agent view.
   - Anything private is left out of personal lists (library, feed, likes, taste, jobs). There are no file paths and no history.
   - Privacy rules and events return 403.
-  - Songs an agent asked for itself are never hidden from it, because hiding them would reveal a rule.
+  - A song an agent asked for itself is never hidden from it in the library and the jobs, because that would reveal a rule. What you play and like still is.
   - Agents always get proxied audio, never the owned file.
-  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`.
-- **Person tokens** (`tapedeck account add NAME`, printed once; only a hash is stored): owner scope, but their own account. Each person has their own listening events, history, likes, taste and Genius feed. The downloaded library is shared; a person sees and undoes only the download jobs they started. Privacy rules and agent permissions belong to the `owner` account (agents only ever see it), so they are 403 for anyone else. `agent` and `owner` are reserved names. `tapedeck account list|remove NAME`; a removed person's token gets 401 at once.
+  - Everything else agents may do (library, feed, likes, downloads, activity, undo) follows the owner's permissions at `/api/permissions`. With `library` or `likes` off, no song is marked `owned` or `liked` for them either.
+- **Person tokens** (`tapedeck account add NAME`, printed once; only a hash is stored): owner scope, but their own account. Each person has their own listening events, history, likes, taste and Genius feed. The downloaded library is shared, except songs the owner (or an agent for them) downloaded and hides: others get those only when they asked for the same song. A person sees and undoes only the download jobs they started. Privacy rules and agent permissions belong to the `owner` account (agents only ever see it), so they are 403 for anyone else. `agent` and `owner` are reserved names. `tapedeck account list|remove NAME`; a removed person's token gets 401 at once.
 - The owner token is the `owner` account; agents always see the `owner` account, filtered.
 - The env tokens live in `~/.config/tapedeck/env` on the server. Print one with `tapedeck token --show owner|agent`.
 - `/mcp` is MCP Streamable HTTP for agents. It always runs in agent scope.
@@ -36,13 +36,13 @@ Errors are `{"error": "..."}` with:
 |---|---|---|
 | GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
 | POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
-| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere and keeps their data |
-| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays |
+| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere, stops their downloads at the next song and keeps their data |
+| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays; downloads still running or in line stop at the next song |
 | POST | `/api/admin/users/{account}/password` | body `{password, forget_history?}` → `{ok, signed_out}`; ends every session, pairing code and old account token. For someone with an encrypted history: 409 `{error, needs: "forget_history"}` until the body has `forget_history: true`, which erases that history, their likes and dislikes, and starts a new one, still encrypted |
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |
 | GET | `/api/admin/overview` | `{server, storage, counts, navidrome, youtube, jobs, now_playing, activity}` for a dashboard; answers in about 2 s even when Navidrome or the music drive doesn't |
-| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device |
+| GET | `/api/admin/now-playing` | `{now_playing:[{user, device, started, private, track}]}`, one per device. `user.history_encrypted` tells why a song is private: true when it is their own encryption, not a song the owner hides |
 | GET | `/api/admin/activity?kind=all\|plays\|downloads\|people&limit=&before=` | `{activity:[{at, kind, what, text, user, private, track}], next}`; pass `next` back as `before` for older entries |
 | GET | `/api/admin/jobs?limit=` | `{jobs}`: everyone's downloads and library imports, unfinished first |
 | POST | `/api/admin/library/scan` | asks Navidrome to rescan and measures the music folder again → 202 `{navidrome, measuring}`. Deletes nothing |
@@ -128,29 +128,29 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/radio/{video_id}` | `[Track]`, up to 50 similar songs |
 | GET | `/api/track/{video_id}` | Track |
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
-| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk. |
+| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk, but a player (its token) that got a part of the song from YouTube in the last 6 hours keeps getting it from there: the two files differ, so parts of them can't be mixed. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
-| GET | `/api/library?limit=` | tapedeck's downloads, newest first (owner also gets `path`) |
+| GET | `/api/library?limit=200` | tapedeck's downloads, newest first, 5000 at most (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song, a person only on what they downloaded (else `null`), an agent never |
 | GET | `/api/likes` | `[Track]` |
 | GET | `/api/dislikes?limit=200` | the songs you don't want recommended, the last one first: `[{at, track}]` (`at` in seconds, 1000 at most). Your own account only; the agent token gets 403 |
 | DELETE | `/api/dislikes/{video_id}` | take it back: the song may be recommended again, and it does not become liked → `{removed: 1}`, or 404 when it isn't on the list |
 | GET | `/api/taste` | top artists `[{name, artist_id, score?}]` |
-| GET | `/api/history?limit=` | your own events, newest first: `[{id, ts, video_id, title, artist, album, cover, event}]` (person tokens only) |
+| GET | `/api/history?limit=` | your own events, newest first: `[{id, ts, video_id, title, artist, artists: [name], album, album_id, artist_id, cover, event}]` (`artist` is the names in one text; to play or like the song again send `artists`; person tokens only) |
 | DELETE | `/api/history` | clear your listening history (plays, finishes, skips). Likes and dislikes stay. Genius rebuilds from what's left. → `{removed}` |
 | DELETE | `/api/history/{id}` | remove one history entry → `{removed: 1}` or 404 |
 | GET | `/api/recap?period=2026-12&tz=` | your week (`week`: the last 7 days), month (`YYYY-MM`) or year (`YYYY`): `{label, plays, songs, artists, minutes, untimed, top_songs: [{video_id, title, artist, cover, plays}], top_artists: [{name, plays, artist_id, cover}], busiest_day, years}`. `tz` is JavaScript's `getTimezoneOffset()`. Minutes add the length of songs played to the end, plus the time each imported Spotify play ran; `untimed` counts finished songs whose length isn't known. Imported Spotify listening history counts with Tapedeck's own plays; a song is one song across both when its title and lead artist match (a song only Spotify knows has no `video_id` or `cover`). `years`: every year from the first play to this one, newest first. Owner scope only (agents get 403). |
 | GET | `/api/my/outside` | `{spotify: {plays, first, last}}`: how many plays an imported Spotify history holds and the times (seconds, UTC) of the first and last; `plays` is 0 and the times `null` when there is none. Owner scope only. |
 | GET | `/api/autoplay/{video_id}?exclude=id,id&limit=10` | what to play after this song when the queue ends: YouTube Music's Up Next re-ranked by your taste, with recent plays, skips, dislikes and `exclude` (your queue) removed, max 2 per artist, about 1 in 4 from a favourite's radio. Top 2 are prefetched. |
-| POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike"}`. |
-| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. |
-| GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, created, finished}]` |
-| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote. |
-| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. |
-| GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums and uncertain catalog results. Publish only on an explicit `false` from a successful response. |
+| POST | `/api/events` | owner only. Body `{"track": Track, "event": "play\|finish\|skip\|like\|unlike\|dislike", "at"?}`. `at` (Unix seconds) is for an event that waited in the app for a connection: when it happened. Without it, and when it is in the future or more than 90 days ago, the event counts as now. |
+| POST | `/api/downloads` | Body `{"items":[{"video_id"}\|{"album_id"}\|{"playlist_id"}\|{"spotify": link}], "label"?}`. Returns 202 with the job. Without a `label` the job is named after what is found for the first item; until then its label has the id. |
+| GET | `/api/jobs?limit=` | `[{id, status: queued\|running\|done\|failed\|undone, label, actor, total, done, failed, added, created, finished}]`. `done` counts songs that were in the library already too; `added` is the files this job made, which undo deletes (not sent to agents) |
+| POST | `/api/jobs/{id}/undo` | owner only. Deletes exactly the files that job wrote; 404 when it wrote none. Files in a folder that is missing or empty (its drive is not connected) can be undone later: 400, and nothing changes, when that is all of them. |
+| GET, POST | `/api/private` | owner only. Lists rules, or adds one with body `{kind: song\|artist\|album, key, ref?, label?}`. For an album the server also looks up its songs, because one saved from Search doesn't name its album; when YouTube Music doesn't answer it asks again later. |
+| GET | `/api/private/check?video_id=…` | Owner scope only. Returns `{"private":true}` for hidden songs, artists or albums, uncertain catalog results, and any song while the account's Backrooms link is paused. Publish only on an explicit `false` from a successful response. |
 | DELETE | `/api/private/{id}` | owner only |
-| PATCH | `/api/backrooms` | the owner account only. `{"paused": bool}` pauses or resumes sharing for an app that doesn't have the link's token; it does what a PUT with `paused` does → the same answer as GET. 409 when nothing is linked |
-| GET, PUT, DELETE | `/api/backrooms` | owner only. The account's Backrooms link. The Mac app PUTs `{base, token, username, paused}` after it pairs or pauses sharing, so every device on the account shows in Backrooms. Only the server's owner account may PUT (anyone who runs the server can read what it stores); a person's account gets 403. The Mac app sends it without asking only to this computer's own server. It asks first, once per server and account, for an HTTPS server or a home-network IP address over plain HTTP (private IPv4, Tailscale's 100.64/10, IPv6 fc00::/7); it never sends it over plain HTTP to a hostname or a public address. Pausing sharing on a server that is not this computer's own sends DELETE instead. At every start the server removes the links stored for accounts other than the owner's (links from before only the owner could PUT), and logs how many. GET returns `{connected, username, paused, can_pause: true}`, never the token. |
-| POST | `/api/backrooms/now` | owner only. Body `{"now": {video_id, title, artist?, album?, position_ms, duration_ms?, paused} \| null}`. What this device plays (`null`: nothing). The server checks privacy rules, passes on only changes, and keeps a playing song alive in Backrooms until its end. Returns `{"shared": bool}`. |
+| PATCH | `/api/backrooms` | the owner account only. `{"paused": bool}` pauses or resumes sharing for an app that doesn't have the link's token → the same answer as GET. A pause made here holds: a PUT of the same link with `"paused": false`, which the Mac app sends at every start, does not end it. PATCH `false` does, and so does Pause and then Resume in the Mac app. 409 when nothing is linked |
+| GET, PUT, DELETE | `/api/backrooms` | owner only. The account's Backrooms link. The Mac app PUTs `{base, token, username, paused}` after it pairs or pauses sharing, so every device on the account shows in Backrooms. Only the server's owner account may PUT (anyone who runs the server can read what it stores); a person's account gets 403. The server asks the Backrooms about a link it doesn't hold yet: 409, and the link it holds stays, when that one has ended (disconnected, or another device connected since); sent with `"paused": true` it still pauses that link, like PATCH. The Mac app sends it without asking only to this computer's own server. It asks first, once per server and account, for an HTTPS server or a home-network IP address over plain HTTP (private IPv4, Tailscale's 100.64/10, IPv6 fc00::/7); it never sends it over plain HTTP to a hostname or a public address. Pausing sharing on a server that is not this computer's own sends DELETE instead. DELETE removes the server's copy; `DELETE /api/backrooms?end=1` also ends the link in the Backrooms, so the copy in the Mac app stops working too, and adds `"ended": bool` to the answer (false: the Backrooms didn't answer, so the person has to finish under Connected Apps there). At every start the server removes the links stored for accounts other than the owner's (links from before only the owner could PUT), and logs how many. GET returns `{connected, username, paused, can_pause: true}`, never the token. |
+| POST | `/api/backrooms/now` | owner only. Body `{"now": {video_id, title, artist?, album?, position_ms, duration_ms?, paused} \| null}`. What this device plays (`null`: nothing). The server checks privacy rules, passes on only changes, and keeps a playing song alive in Backrooms until its end. A paused song is not passed on while another device on the account plays a different one. Returns `{"shared": bool}`. |
 | POST | `/api/my/import` | people only. Start a library import from an account export (Spotify, Apple Music, Google Takeout): the zip as the raw body with `Content-Type: application/zip` (4 GB cap), or JSON `{"files": {"path/in/export": "text"}, "raw"?: {"path": "base64"}, "zips"?: {"path/in/export.zip": "base64"}}` picked out of a folder (`raw` carries files whose exact bytes matter, such as the Music app's UTF-16 text export; `zips` carries zips inside an unpacked export, such as Apple's `Tracks.json.zip`). 201 with the import below; 400 when no library is found; 409 while one runs. Formats: `docs/import-formats.md`. |
 | GET | `/api/my/import` | people only. The latest import or `null`: `{id, service, state: matching\|done\|failed, error, total, done, playlists, songs, likes, artists: {total, done, matched, added}, history: {plays, added}, missed: [label], missed_count}` (`history`: listening-history plays read from a Spotify export and how many were new). An import survives a server restart; importing the same export again adds only what is new. |
 
@@ -171,7 +171,7 @@ Search results, feed items and album tracks all have this shape:
 - Send `like`, `unlike` and `dislike` from the UI. A `dislike` is "Don't recommend this": from the next answer on, the song and other uploads of it are left out of the feed, radio and Autoplay, and a liked song is no longer liked. It stays in playlists, search and history. The last word on a song counts for all its uploads.
 - Include the whole Track, so the feed can show titles and covers without another lookup.
 
-Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, or on `?refresh=1`.
+Genius tunes itself: after 3 new listening events (plays included), the owner's feed rebuilds in the background, so the next open is re-ranked and still instant. Otherwise it rebuilds every 30 min, on the next open while it has nothing from YouTube Music in it, or on `?refresh=1`.
 
 ### Faster first play
 A song's first play needs a YouTube lookup (~3 s). After that it's cached and starts in ~0.2 s.
@@ -228,7 +228,7 @@ Empty state (`friends: []`), in this order: `people == 0` and `backrooms == "not
 `POST /api/social/now {"now": Now|null}` → `{"shared": bool}`. Says what this device plays, for people on this server. `Now` is the body of `/api/backrooms/now`: `{video_id, title, artist, album, cover?, position_ms, duration_ms, paused}`. Send it on start, pause, resume, seek and stop, **not** on a timer: the server counts the position on by itself until the song ends.
 - **The web player keeps sending `/api/backrooms/now`**, which now feeds both. The desktop app publishes to Backrooms by itself, so it must send **`/api/social/now`**, or the song would be published twice.
 
-Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, the song is treated as private. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
+Privacy: a song, artist or album hidden from agents is never shown to anyone. Rules are checked again on every read, so a rule added mid-song takes the song down. When a rule cannot be checked, or not in time because YouTube Music is slow, the song is treated as private in that answer. What played while the Backrooms link was paused stays private after it resumes. The row then falls back to that person's last song that may be shown, or is left out.
 
 `GET /api/social/people` → `[{"id": "sara", ...Person}]`: the other accounts on this server, to share with or invite.
 
@@ -249,7 +249,7 @@ Only Tapedeck's own playlists (`td-…`), only by their owner.
 | Call | Does |
 |---|---|
 | `POST …/share {"role": "viewer"}` | Makes (or returns) the link: open, play, save a copy. Lives until you stop sharing |
-| `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule) |
+| `POST …/share {"role": "editor"}` | Makes (or returns) the invite to edit together. Expires after **7 days** (Spotify's rule), counted from the last time it was asked for |
 | `POST …/share {"to": "backrooms", "friends": ["alice"]\|null}` | Sends a copy of the list to Backrooms. `null`: anyone in your Backrooms with the link. The server sends the new version when the list changes. 409 not linked, 502 not supported yet or no answer |
 | `PUT …/people/{id} {"role": …}` / `DELETE …/people/{id}` | Share with, change or remove one person on this server |
 | `DELETE …/share` | **Stop sharing**: every link dies, everyone loses it, the Backrooms copy is deleted. Copies people saved stay theirs |
@@ -287,7 +287,7 @@ Up to **32** people. **The source of truth is the Tapedeck server the host is si
 | `GET /api/jams` | `{"jam": State\|null, "invites": [{"code", "name", "host": Person, "people": 3}]}`. Ask at start and every 30 s: a jam survives a reload and a server restart. If this device plays something else, ask before switching to a jam begun on another device |
 | `POST /api/jams {"queue": [Track], "index", "position_ms", "paused"}` | 201 State. Your current queue becomes the jam's. Songs you hide from agents stay out: `left_out` in this one answer says how many, and a hidden song that is playing makes way for the next. 409 if you are already in one. The song you are playing is the one that plays: don't reload it |
 | `POST /api/jams/join {"code"}` | State. 404 over or wrong code, 409 full or you are in another jam |
-| `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row |
+| `POST /api/jams/{id}/invite {"people": ["sara"]}` | People on this server see it in `invites` and on your friends row. Someone the host removed can only come back when the host invites them: 403 for anyone else who tries |
 | `POST /api/jams/{id}/invite {"to": "backrooms"}` | Opens the jam to Backrooms friends; the State then has `invite.url`. 409 not linked, 502 not supported yet |
 | `GET /api/jams/{id}?rev=12&wait=25` | Long poll: answers at once when `rev` differs, else after `wait` s (max 25). **This is also your heartbeat.** 404 you are not in it |
 | `POST /api/jams/{id}/act {"type": …}` | State after the change |
@@ -298,7 +298,7 @@ Actions: `add {"tracks": [Track], "next": false}`, `remove {"item"}`, `move {"it
 - Adding only songs you hide from agents: 400 with a sentence. In a longer list they are skipped.
 - `item` is the queue item's `id`, never a position, so two people pressing Next at once skip one song: send `next {"item": <the one playing>}`; an item that is no longer playing is ignored.
 - Send `ended {"item"}` when your audio element ends. The first one moves everybody on. Without it the server moves on 1.5 s after the song's length.
-- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host.
+- Added songs play before the rest of the host's own list. `play_now` keeps what people queued and replaces that list. Queue at most 500 songs, 32 people. When one song or none is left, the server adds what Autoplay would play for the host. For a host with an encrypted history it waits until their own app asks for the jam, because only that can open what they turned down.
 
 **Staying in sync.** `position_ms` is right at `server_now_ms`. Keep the smallest `local clock - server_now_ms` you have seen; target = `position_ms + (now - offset - server_now_ms)` while not paused. Compare each second:
 - off by more than 2.5 s (the existing Listen Along limit), or just loaded, or resumed: seek to the target;

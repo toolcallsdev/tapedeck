@@ -183,7 +183,8 @@ class Sharing:
         now = self._now()
         with store._write_tx() as db:
             db.execute("DELETE FROM social_links WHERE playlist_id=? AND expires<=?", (pid, now))
-            db.execute("INSERT OR IGNORE INTO social_links VALUES (?,?,?,?)",
+            # Copied again: the same code, which works for the whole 7 days from now that the apps promise.
+            db.execute("INSERT INTO social_links VALUES (?,?,?,?) ON CONFLICT(playlist_id, role) DO UPDATE SET expires=excluded.expires",
                        (secrets.token_hex(11), pid, role, now + INVITE_DAYS * 86400 if role == "editor" else None))
         return self.state(account, pid)
 

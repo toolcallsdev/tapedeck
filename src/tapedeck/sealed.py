@@ -92,13 +92,14 @@ _TABLES = (
     " DELETE FROM session_keys WHERE token_sha256=OLD.token_sha256; END"),
     ("CREATE TRIGGER IF NOT EXISTS pair_key_gone AFTER DELETE ON pair_codes BEGIN"
     " DELETE FROM pair_code_keys WHERE code_sha256=OLD.code_sha256; END"),
-    # The last word: no code path, no request that began earlier and no older version writes a plain play here.
+    # The last word: no code path, no request that began earlier and no older version writes a plain play here. ROLLBACK,
+    # because 0.5.2 does not end a transaction whose write is refused: with ABORT it would keep everyone else from writing.
     ("CREATE TRIGGER IF NOT EXISTS events_stay_sealed BEFORE INSERT ON events WHEN NEW.enc_payload IS NULL"
     " AND EXISTS (SELECT 1 FROM account_keys WHERE account=NEW.account) BEGIN"
-    " SELECT RAISE(ABORT, 'this listening history is encrypted'); END"),
+    " SELECT RAISE(ROLLBACK, 'this listening history is encrypted'); END"),
     ("CREATE TRIGGER IF NOT EXISTS plays_stay_sealed BEFORE INSERT ON outside_plays"
     " WHEN EXISTS (SELECT 1 FROM account_keys WHERE account=NEW.account) BEGIN"
-    " SELECT RAISE(ABORT, 'this listening history is encrypted'); END"),
+    " SELECT RAISE(ROLLBACK, 'this listening history is encrypted'); END"),
 )
 
 
@@ -112,6 +113,9 @@ def prepare(db: sqlite3.Connection) -> None:
         return
     if "enc_payload" not in _columns(db, "events"):
         db.execute("ALTER TABLE events ADD COLUMN enc_payload BLOB")
+    for r in db.execute("SELECT name FROM sqlite_master WHERE name IN ('events_stay_sealed', 'plays_stay_sealed')"
+                        " AND sql LIKE '%RAISE(ABORT%'").fetchall():
+        db.execute(f"DROP TRIGGER {r[0]}")  # as 0.6.0 made it
     for sql in _TABLES:
         db.execute(sql)
     if "key_id" not in _columns(db, "account_keys"):
@@ -229,6 +233,17 @@ def _event(row) -> dict:
     out = {k: row[k] for k in _EVENT}
     out["imported"] = int(bool(out["imported"]))
     return out
+
+
+def fits(value) -> bool:
+    """Whether a column can hold it. SQLite says so itself for a plain row; a sealed one is JSON, which holds anything."""
+    return value is None or isinstance(value, (str, float)) or (isinstance(value, int) and -2**63 <= value < 2**63)
+
+
+def _values(opened) -> list:
+    """The values of an opened event or play for their columns. An earlier version sealed them as they were sent: what no
+    column can hold (an album as an object) is left out, or the whole history could not be opened."""
+    return [v if fits(v) else None for v in opened]
 
 
 def put_event(db: sqlite3.Connection, key: Key, event: dict) -> None:
@@ -368,9 +383,9 @@ def turn_off(store, password: str, stamp: str | None) -> None:
         db.execute("DELETE FROM sealed_plays WHERE account=?", (account,))
         db.execute("DELETE FROM account_keys WHERE account=?", (account,))  # before the plays: the triggers refuse them until then
         db.executemany(f"UPDATE events SET {', '.join(f'{k}=?' for k in _EVENT)}, enc_payload=NULL WHERE rowid=?",
-                       [(*(e.get(k) for k in _EVENT), i) for e, i in events])
+                       [(*_values(map(e.get, _EVENT)), i) for e, i in events])
         db.executemany(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",
-                       [(account, *p) for p in plays])
+                       [(account, *_values(p)) for p in plays])
         db.executemany("UPDATE import_items SET want=? WHERE rowid=?", wants)
     discreet.follow(store.db)
     close(store)
@@ -612,11 +627,11 @@ class _Opened:
 
     def _add_events(self, key: Key, rows: list[sqlite3.Row]) -> None:
         self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   [(r["id"], key.account, *(e.get(k) for k in _EVENT)) for r in rows if (e := self._read(key, r))])
+                   [(r["id"], key.account, *_values(map(e.get, _EVENT))) for r in rows if (e := self._read(key, r))])
 
     def _add_plays(self, key: Key, rows: list[sqlite3.Row]) -> None:
         self.db.add(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",
-                   [(key.account, *p) for r in rows for p in (self._read(key, r) or {}).get("outside", ())])
+                   [(key.account, *_values(p)) for r in rows for p in (self._read(key, r) or {}).get("outside", ())])
 
     def _read(self, key: Key, r: sqlite3.Row) -> dict | None:
         if r["enc_payload"] is None:

@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from starlette.testclient import TestClient
@@ -37,6 +38,39 @@ def test_agent_cannot_touch_privacy_history_events_or_undo(client):
     assert client.post("/api/events", headers=h(AGENT), json=ev).status_code == 403
     assert client.post("/api/jobs/1/undo", headers=h(AGENT)).status_code == 403
     assert client.post("/api/events", headers=h(OWNER), json=ev).status_code == 200
+
+
+def _report(client, song, event, **when):
+    track = {"video_id": song, "title": song, "artists": ["Band"], "duration": 240}
+    assert client.post("/api/events", headers=h(OWNER), json={"track": track, "event": event, **when}).status_code == 200
+
+
+def test_listens_that_waited_in_an_app_keep_the_time_they_happened(client):
+    """The iPhone app plays downloaded songs without a connection and hands everything in within a second once it has one."""
+    songs, start = [f"flightsong{n}" for n in range(5)], time.time() - 2 * 86400
+    for n, song in enumerate(songs):
+        _report(client, song, "play", at=start + n * 240)
+        _report(client, song, "finish", at=start + n * 240 + 216)
+    past = client.get("/api/history", headers=h(OWNER)).json()
+    assert [(e["video_id"], e["event"]) for e in past] == [(s, e) for s in reversed(songs) for e in ("finish", "play")]
+    assert past[-1]["ts"] == start and past[0]["ts"] == start + 4 * 240 + 216
+    assert client.get("/api/profile", headers=h(OWNER)).json()["stats"]["minutes_week"] == 18
+    assert client.get("/api/recap?period=week", headers=h(OWNER)).json()["minutes"] == 18
+
+    def playing():
+        return client.get("/api/admin/now-playing", headers=h(OWNER)).json()["now_playing"]
+    assert playing() == [], "that flight is over"
+    began = time.time() - 100
+    _report(client, "stillplayin", "play", at=began)
+    assert [(p["track"]["video_id"], p["started"]) for p in playing()] == [("stillplayin", began)]
+
+
+def test_a_time_that_cannot_be_right_counts_as_now(client):
+    before = time.time()
+    for at in (before + 3600, 0, -5, before * 1000, 10**400, True, "yesterday", [before], None):
+        _report(client, "aaaaaaaaaaa", "play", at=at)
+    times = [e["ts"] for e in client.get("/api/history", headers=h(OWNER)).json()]
+    assert len(times) == 9 and all(before <= t <= time.time() for t in times)
 
 
 def test_private_artist_vanishes_from_agent_library_but_not_owner(client, tmp_path):
@@ -92,6 +126,25 @@ def test_mcp_lists_tools_and_runs_them_in_agent_scope(client, tmp_path):
     payload = res.get("structuredContent") or json.loads(res["content"][0]["text"])
     rows = payload.get("result", payload) if isinstance(payload, dict) else payload
     assert rows == []
+
+
+def test_an_agent_is_told_why_a_tool_was_refused(client, tmp_path, monkeypatch):
+    def told(tool, **arguments):
+        res = _mcp(client, "tools/call", {"name": tool, "arguments": arguments})["result"]
+        assert res["isError"] is True
+        return res["content"][0]["text"]
+
+    assert "empty search" in told("search_music", query=" ")
+    log = Log()
+    job = log.new_job(label="x", actor="agent")
+    assert f"job {job} is still running; undo it when it has finished" in told("undo_download", job_id=job)
+    # what the system says can name a file, and an agent sees no paths
+    log.add(job, "aaaaaaaaaaa", None, tmp_path / "a.m4a", {"title": "s", "artist": "Someone"})
+    log.update_job(job, status="done")
+    monkeypatch.setattr("pathlib.Path.unlink", lambda self, **kw: (_ for _ in ()).throw(PermissionError(1, "Not permitted", str(self))))
+    assert told("undo_download", job_id=job) == "Error executing tool undo_download"
+    client.put("/api/permissions", headers=h(OWNER), json={"feed": False})
+    assert "the owner has turned off agent access to your feed" in told("genius_feed")
 
 
 # ---- first-run setup (only the Docker image turns it on, with TAPEDECK_SETUP=open) ----------------------

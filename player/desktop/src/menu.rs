@@ -232,6 +232,8 @@ fn parse_remove_choice(r: MessageDialogResult) -> Option<bool> {
     match r {
         MessageDialogResult::Custom(s) if s == KEEP_DATA => Some(false),
         MessageDialogResult::Custom(s) if s == DELETE_DATA => Some(true),
+        MessageDialogResult::Yes => Some(false),
+        MessageDialogResult::No => Some(true),
         _ => None,
     }
 }

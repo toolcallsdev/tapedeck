@@ -94,7 +94,7 @@ impl App {
         .align_y(iced::Center)
         .wrap();
         let mut card = card.push(Space::new().height(th::LOGIN_BUTTON_GAP)).push(sign_in).push(Space::new().height(th::LOGIN_HINT_GAP)).push(hint);
-        if self.can_set_up_here {
+        if self.can_set_up_here && self.login.0.is_empty() {
             let link = crate::onboard::quiet("Set up Tapedeck on this computer instead", false, Message::SetUpHere);
             card = card.push(Space::new().height(th::LOGIN_HINT_GAP)).push(link);
         }

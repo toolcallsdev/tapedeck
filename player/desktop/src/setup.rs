@@ -895,7 +895,7 @@ impl Setup {
     /// "Create your account" is filled in while the server starts, and only then it turns out that no account can be made
     /// now. Say so when something was typed.
     fn account_not_saved(&mut self, why: String) {
-        if std::mem::take(&mut self.form).touched() {
+        if self.form.touched() && why.is_empty() {
             self.fault = Some(Fault::AccountNotSaved(why));
         }
     }
@@ -983,9 +983,6 @@ impl Setup {
                 self.update(Msg::Continue, app)
             }
             Msg::SetUpHere => {
-                if self.can_set_up_here() {
-                    self.choose();
-                }
                 Task::none()
             }
             Msg::ChangeFolder => {

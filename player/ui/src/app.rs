@@ -5054,7 +5054,7 @@ impl App {
                     }
                 }
             }
-            Message::RowAction(_, RowAct::Undo(job)) if self.undo_confirm != Some(job) => {
+            Message::RowAction(_, RowAct::Undo(job)) if self.undo_confirm != Some(job) && job < 0 => {
                 self.undo_confirm = Some(job); // the menu stays open and asks
                 Task::none()
             }

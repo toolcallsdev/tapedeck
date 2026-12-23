@@ -356,9 +356,12 @@ def test_a_song_goes_on_in_a_jam_when_the_server_is_back(engine):
     assert got == {"sounds": True, "held": False, "off": 0}, "and in the second everyone is in"
 
 
+pauses = pytest.mark.parametrize("pause", ['if (button === "Pause") togglePlay(); else did.pause();', "did.pause();", "did.stop();", "sleepNow();"],
+                                 ids=["button", "lock screen", "stop on the headphones", "sleep timer"])
+
+
 @engines
-@pytest.mark.parametrize("pause", ['if (button === "Pause") togglePlay(); else did.pause();', "did.pause();", "did.stop();", "sleepNow();"],
-                         ids=["button", "lock screen", "stop on the headphones", "sleep timer"])
+@pauses
 def test_a_pause_in_a_jam_holds_when_the_server_is_back(engine, pause):
     got = page(engine, AWAY + pause + """await settle();
     await comesBack(); await news({});
@@ -370,3 +373,24 @@ def test_a_pause_in_a_jam_holds_when_the_server_is_back(engine, pause):
     """, jam=JAM)
     quiet = {"sounds": False, "held": True}
     assert got == {"back": quiet, "following": quiet, "acts": [], "sounds": True, "held": False, "off": 0}
+
+
+OVER = {  # a server that was away for minutes ends the jam, or no longer knows it
+    "ended": 'polls.pop()(answer({ ...say(), state: "ended", reason: "host_lost" }));',
+    "forgotten": 'polls.pop()({ ok: false, status: 404, json: async () => ({ error: "No such jam" }) });',
+    "left": "jam.leave();",
+}
+
+
+@engines
+@pauses
+@pytest.mark.parametrize("over", OVER)
+def test_a_pause_in_a_jam_holds_when_the_jam_is_over(engine, pause, over):
+    got = page(engine, AWAY + pause + f"""await settle(); await comesBack();
+    {OVER[over]} await settle();
+    await api("/api/jams"); await settle();  // an open page asks this every 10 seconds
+    const after = {{ jam: jam.on, sounds: audio.sounds }};
+    togglePlay(); await settle();
+    return {{ after, sounds: audio.sounds }};
+    """, jam=JAM)
+    assert got == {"after": {"jam": False, "sounds": False}, "sounds": True}, "silent until Play"

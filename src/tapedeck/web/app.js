@@ -794,7 +794,7 @@ for (const id of ["#seek", "#fs-seek"]) {
 }
 // Someone pressed Play (button, key, lock screen): never "the player moving on" for the sleep timer.
 // Pause also cancels a song Autoplay was about to start (Next at the end of the queue, picks still on the way).
-const togglePlay = () => { if (jam.on) return jamDo(jam.toggle()); handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; P.quiet = true; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
+const togglePlay = () => { if (jam.on) { if (!audio.paused) P.quiet = true; return jamDo(jam.toggle()); } handoff.detach(); if (!audio.paused) { P.playWhenFetched = false; P.quiet = true; return audio.pause(); } if (P.i < 0) return; P.endedAt = 0; if (audio.error) return playAgain(audio.currentTime); return audio.play().catch((err) => { if (err.name !== "AbortError") toast(plainError(err), true); }); };
 document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", togglePlay));
 for (const id of ["#next", "#fs-next"]) $(id).addEventListener("click", next);
 for (const id of ["#prev", "#fs-prev"]) $(id).addEventListener("click", prev);

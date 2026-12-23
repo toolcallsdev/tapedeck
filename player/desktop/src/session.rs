@@ -1,5 +1,6 @@
 //! The remote-mode session (server address + token) on a Mac, as a file the owner alone can read:
-//! `~/Library/Application Support/tapedeck/session`, mode 0600. Other systems keep it in their credential store.
+//! `~/Library/Application Support/tapedeck/session`, mode 0600. Other systems keep it in their credential store,
+//! and in such a file in the app's support folder only when that store can't keep it.
 //!
 //! It used to live only in the Keychain. The app is signed ad hoc, so every new build looked like a different
 //! app to the Keychain and macOS asked for the login password again. The file never prompts, and it outlives the

@@ -76,7 +76,8 @@ use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 /// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
 /// Keychain password prompt and a re-downloaded app signs straight back in; the Keychain item older builds wrote is
 /// read once to carry the login over and never changed. Elsewhere: one credential-store item (service "tapedeck",
-/// account "session") in Windows Credential Manager or the Secret Service.
+/// account "session") in Windows Credential Manager or the Secret Service. A Linux desktop need not have a keyring
+/// service, and its unlock prompt can be dismissed: what it can't keep goes to the same owner-only file.
 struct Keychain;
 
 impl Keychain {
@@ -90,28 +91,23 @@ impl Keychain {
 
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
+        let file = support_file("session")?;
         if cfg!(target_os = "macos") {
-            return session::load(&support_file("session")?, Self::stored);
+            return session::load(&file, Self::stored);
         }
-        Self::stored()
+        // There only when the credential store refused the last change, so it is the newer one.
+        std::fs::read_to_string(file).map_or_else(|_| Self::stored(), |raw| session::parse(&raw))
     }
     fn save(&self, s: &Session) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::save(&f, s);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.set_password(&session::to_json(s));
-        }
+        let Some(file) = support_file("session") else { return };
+        let stored = !cfg!(target_os = "macos") && Self::entry().is_some_and(|e| e.set_password(&session::to_json(s)).is_ok());
+        let _ = if stored { std::fs::remove_file(file) } else { session::save(&file, s) };
     }
     fn clear(&self) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::clear(&f);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.delete_credential();
-        }
+        let Some(file) = support_file("session") else { return };
+        let gone = !cfg!(target_os = "macos")
+            && Self::entry().is_some_and(|e| matches!(e.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry)));
+        let _ = if gone { std::fs::remove_file(file) } else { session::clear(&file) };
     }
     fn volume(&self) -> Option<f32> {
         std::fs::read_to_string(volume_file()?).ok()?.trim().parse().ok()
@@ -1359,6 +1355,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_is_kept_without_a_keyring_service() {
+        const CHILD: &str = "TAPEDECK_TEST_NO_KEYRING";
+        if std::env::var_os(CHILD).is_none() {
+            // In a process of its own: an empty home folder and a session bus nobody answers on.
+            let home = std::env::temp_dir().join(format!("tapedeck-no-keyring-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::the_login_is_kept_without_a_keyring_service"])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let login = Session { base: "http://192.168.1.20:4540".into(), token: "fixture".into() };
+        Keychain.save(&login);
+        assert_eq!(Keychain.load(), Some(login), "the next start finds the login");
+        Keychain.clear();
+        assert_eq!(Keychain.load(), None, "signed out");
+    }
 
     #[test]
     fn a_second_click_while_the_open_panel_is_up_does_nothing() {

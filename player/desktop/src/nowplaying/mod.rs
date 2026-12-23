@@ -350,29 +350,35 @@ mod tests {
         assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
     }
 
-    /// Next, straight back, and Next again: the second song's cover came (or its request failed) while the first one
-    /// showed and was dropped, so it is asked for again.
+    /// Next, straight back, and Next again: the second song's cover came while the first one showed and was dropped, or
+    /// its request failed (then nothing comes here), so it is asked for again. The first song keeps its own cover.
     #[test]
     fn a_cover_that_was_dropped_is_asked_for_again() {
-        for came in [png(), Vec::new()] {
+        for (first_has_cover, came) in [(true, true), (true, false), (false, true), (false, false)] {
             let (mut np, told) = panel();
             let with_cover = |id: &str| Track { cover: Some("https://lh3.googleusercontent.com/x".into()), ..song(id) };
-            let (a, b) = (with_cover("aaaaaaaaaaa"), with_cover("bbbbbbbbbbb"));
+            let (a, b) = (if first_has_cover { with_cover("aaaaaaaaaaa") } else { song("aaaaaaaaaaa") }, with_cover("bbbbbbbbbbb"));
             let now = |t| Now { track: Some(t), playing: true, position: 0.0, duration: None };
             np.sync(&now(&a));
-            assert!(np.want_art(Some(&a)).is_some());
-            np.set_art("aaaaaaaaaaa".into(), &png());
+            if let Some(id) = np.want_art(Some(&a)) {
+                np.set_art(id, &png());
+            }
             np.sync(&now(&b));
             assert!(np.want_art(Some(&b)).is_some());
             np.sync(&now(&a));
             assert_eq!(np.want_art(Some(&a)), None);
-            np.set_art("bbbbbbbbbbb".into(), &came);
-            assert_eq!(told.borrow().covers, 1, "the first song keeps its own cover");
+            assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, first_has_cover))));
+            if came {
+                np.set_art("bbbbbbbbbbb".into(), &png());
+            }
+            let covers = usize::from(first_has_cover);
+            assert_eq!(told.borrow().covers, covers, "the second song's cover is not shown for the first");
             np.sync(&now(&b));
-            assert_eq!(np.want_art(Some(&b)).as_deref(), Some("bbbbbbbbbbb"), "the second song stays without a cover");
+            assert_eq!(np.want_art(Some(&b)).as_deref(), Some("bbbbbbbbbbb"), "the second song stays without a cover ({first_has_cover}, {came})");
+            // Both requests answered: the system gets the cover once.
             np.set_art("bbbbbbbbbbb".into(), &png());
-            // A second request for the same cover that failed takes nothing away.
-            np.set_art("bbbbbbbbbbb".into(), &[]);
+            np.set_art("bbbbbbbbbbb".into(), &png());
+            assert_eq!(told.borrow().covers, covers + 1);
             np.sync(&now(&b));
             assert_eq!(told.borrow().shown.last(), Some(&Some((true, 0.0, true))));
         }

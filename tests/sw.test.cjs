@@ -4,6 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
+const web = (file) => readFileSync(path.join(__dirname, "../src/tapedeck/web", file), "utf8");
 
 // A worker whose network answers with `net(path)` and whose cache holds an older copy of everything ("cache"). As in a browser, a
 // cache opens in a later task, and the page takes an answer's body as soon as it gets it: nobody can clone it after that.
@@ -12,7 +13,7 @@ function worker(net) {
   const self = { addEventListener: (name, fn) => { on[name] = fn; }, location: { origin: "http://x" } };
   const put = async (req, resp) => { kept.set(at(req), await resp.text()); };
   const caches = { match: async (req) => new Response(kept.get(at(req)) || "cache"), open: () => new Promise((done) => setTimeout(done, 0, { put })) };
-  vm.runInNewContext(readFileSync(path.join(__dirname, "../src/tapedeck/web/sw.js"), "utf8"), { self, caches, fetch: (req) => net(at(req)), URL, Response, setTimeout: wait, Promise });
+  vm.runInNewContext(web("sw.js"), { self, caches, fetch: (req) => net(at(req)), URL, Response, setTimeout: wait, Promise });
   return async (to, mode = "no-cors") => {
     const waits = [];
     let body;
@@ -48,4 +49,19 @@ test("every visit renews the kept app", async () => {
   await get("/app.js");
   up = false;
   assert.deepEqual([await get("/", "navigate"), await get("/app.js"), await get("/ui.js")], ["net", "net", "cache"]);
+});
+
+// The first visit after an update from 0.5.2 is still answered by 0.5.2's worker. It takes each file from the network or from its
+// own cache, whichever comes first, so the page of one version can get the scripts of the other.
+test("today's page takes no file from the cache of 0.5.2", () => {
+  const files = [...web("index.html").matchAll(/(?:<script src|<link rel="stylesheet" href)="([^"]+)"/g)].map((m) => `/${m[1]}`);
+  assert.ok(files.length > 5);
+  assert.deepEqual(files.filter((f) => ["/style.css", "/icons.css", "/handoff.js", "/app.js"].includes(f)), []);
+});
+test("today's app.js in the page of 0.5.2 loads the page of today", async () => {
+  const did = [], location = { hash: "#/play/x", reload: () => did.push("reload") };
+  const page = { document: { querySelector: () => null }, location, history: { replaceState: (a, b, hash) => { location.hash = hash; } }, caches: { delete: async (name) => { did.push(name); } } };
+  try { vm.runInNewContext(web("app.js"), page); } catch { /* it stops there: this page has none of its elements */ }
+  await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual([did, location.hash], [["tapedeck-shell-v2", "reload"], "#/play/x"]);
 });

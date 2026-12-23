@@ -1,6 +1,13 @@
 // tapedeck web console. Vanilla JS, no build step. Every catalog string is inserted with textContent (no innerHTML).
 "use strict";
 
+// This script in the page of 0.5.2: that version's service worker still answers the first visit after its update, and takes
+// the page from its cache when the server is slow. Without that cache the reload brings the page that belongs to this script.
+if (!document.querySelector('script[src^="ui.js"]')) {
+  caches.delete("tapedeck-shell-v2").finally(() => location.reload());
+  throw new Error("The page of an older version: loading today's");
+}
+
 // Consume once, before the phone navigation stack sees the fragment. If signed out,
 // keep the link only in memory until login. Neither a resize nor Back replays it.
 function takeLink() {

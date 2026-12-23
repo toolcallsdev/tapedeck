@@ -6635,6 +6635,26 @@ mod tests {
         assert!(app.audio.is_playing(), "a song chosen here is heard here");
     }
 
+    /// The host keeps what plays to themselves. Pause is still this listener's own: it stops the music here, and Play
+    /// joins the others again.
+    #[test]
+    fn a_guest_without_control_can_pause_their_own_speaker() {
+        use crate::social::Msg as So;
+        let (mut app, _) = test_app();
+        let state = |rev, index, paused| tapedeck_core::JamState { can_control: false, guest_control: false, ..jam_state(rev, index, paused, 1_000.0) };
+        let _ = app.update(so(So::Entered(false, Ok(state(1, 0, false)))));
+        assert!(app.audio.is_playing());
+        assert_eq!(app.update(Message::TogglePlay).units(), 0, "the server would only refuse it");
+        assert!(!app.audio.is_playing(), "Pause stops the music here");
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(2, 1, false)))));
+        assert!(!app.audio.is_playing(), "the next song stays quiet too");
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing(), "Play joins the others again");
+        // Paused for everyone: only the server can say why Play does nothing.
+        let _ = app.update(so(So::Polled("jam-1".into(), Ok(state(3, 1, true)))));
+        assert!(app.update(Message::TogglePlay).units() > 0);
+    }
+
     #[test]
     fn a_picture_too_large_is_never_read() {
         let p = std::env::temp_dir().join(format!("tapedeck-large-{}", std::process::id()));
@@ -7162,6 +7182,33 @@ mod tests {
         let _ = app.update(Message::SignOut);
         let _ = app.update(so(So::For(old, Box::new(So::Entered(false, Ok(jam_state(4, 0, false, 0.0)))))));
         assert!(app.social.jam.is_none() && app.route == Route::Login);
+    }
+
+    /// End or Leave while the server can't be reached: the jam goes on, so the app must not say that it is over.
+    #[test]
+    fn a_jam_the_server_did_not_end_is_not_called_ended() {
+        use crate::social::Msg as So;
+        use iced::futures::StreamExt;
+        // Send the request for real and hand the app its answer.
+        let leave = |app: &mut App| {
+            let mut asks = iced_runtime::task::into_stream(app.update(so(So::Leave))).expect("leaving asks the server");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let answer = rt.block_on(async {
+                loop {
+                    if let iced_runtime::Action::Output(m) = asks.next().await.expect("an answer") {
+                        return m;
+                    }
+                }
+            });
+            let _ = app.update(answer);
+        };
+        for (role, said) in [("host", "You ended the jam for everyone."), ("guest", "You left the jam.")] {
+            let (mut app, _) = test_app(); // nothing listens at its address
+            let state = || tapedeck_core::JamState { role: role.into(), ..jam_state(1, 0, true, 0.0) };
+            let _ = app.update(so(So::Entered(false, Ok(state()))));
+            leave(&mut app);
+            assert!(!toast_is(&app, said), "{role}: the server knows nothing of it");
+        }
     }
 
     /// A link copied beside this computer's own server started with 127.0.0.1: it opened nothing for whoever got it.

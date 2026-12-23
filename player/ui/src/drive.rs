@@ -580,3 +580,16 @@ fn every_page_comes_to_rest() {
         }
     }
 }
+
+/// The app was open and idle when this account began a jam on another device: that jam does not start playing here by
+/// itself. Only the first answer after a start of the app goes on with one.
+#[test]
+fn a_jam_begun_on_another_device_does_not_start_playing_here() {
+    use crate::social::Msg as So;
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let polled = |jam| so(So::Jams(Ok(tapedeck_core::Jams { jam, invites: vec![] })));
+    let _ = d.app.update(polled(None));
+    let _ = d.app.update(polled(Some(jam_state(1, 0, false, 0.0))));
+    assert_eq!(d.calls.borrow().loads, 0, "a song was put on by itself");
+    assert!(d.app.social.jam.is_none());
+}

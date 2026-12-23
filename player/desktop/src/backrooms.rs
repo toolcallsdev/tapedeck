@@ -937,10 +937,11 @@ mod tests {
             .collect()
     }
 
-    /// The next sync's check, run, then acted on.
+    /// The next sync's check, run, then acted on until nothing more comes of it.
     fn settle(bridge: &mut Bridge, app: &mut App) {
-        for event in run(bridge.sync(app, false, false)) {
-            let _ = run(bridge.update(app, event));
+        let mut events = run(bridge.sync(app, false, false));
+        while let Some(event) = events.pop() {
+            events.extend(run(bridge.update(app, event)));
         }
     }
 
@@ -999,6 +1000,7 @@ mod tests {
         };
         static PORT: AtomicU16 = AtomicU16::new(0);
         static OWN: AtomicBool = AtomicBool::new(false);
+        static OLD: AtomicBool = AtomicBool::new(false);
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         PORT.store(server.local_addr().unwrap().port(), Ordering::SeqCst);
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1016,8 +1018,9 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let line = head.lines().next().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" ");
+                let status = if OLD.load(Ordering::SeqCst) && line.starts_with("PATCH ") { "405 Method Not Allowed" } else { "200 OK" };
                 log.lock().unwrap().push(format!("{line} {}", String::from_utf8_lossy(&body)));
-                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
             }
         });
         let requests = || std::mem::take(&mut *seen.lock().unwrap());
@@ -1043,21 +1046,34 @@ mod tests {
         assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains("br_app_fixture"), "{sent:?}");
         assert_eq!(bridge.writer.as_ref().unwrap().connection.server_share, None);
 
-        // Pausing takes the copy down without the token, and without a question.
+        // Pausing and resuming leave the server its copy: only with it can the server hide what plays from the people on it
+        // and keep a jam open to the Backrooms. No token goes along, and there is no question.
+        for paused in [true, false] {
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            settle(&mut bridge, &mut app);
+            assert_eq!(requests(), [format!(r#"PATCH /api/backrooms {{"paused":{paused}}}"#)]);
+            assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+        }
+        // A server from before 0.6.0 can't be told: its copy is taken down, and resuming asks again.
+        OLD.store(true, Ordering::SeqCst);
         let _ = bridge.controls(&mut app, Message::PauseSharing);
         settle(&mut bridge, &mut app);
-        let sent = requests();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with("DELETE /api/backrooms ") && !sent[0].contains("br_app_"), "{sent:?}");
+        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":true}"#, "DELETE /api/backrooms "]);
         assert!(app.backrooms.as_ref().unwrap().asking.is_none());
+        let _ = bridge.controls(&mut app, Message::PauseSharing);
+        settle(&mut bridge, &mut app);
+        assert_eq!(requests(), [r#"PATCH /api/backrooms {"paused":false}"#]);
+        assert!(app.backrooms.as_ref().unwrap().asking.is_some());
 
         // The own server gets it straight away, paused state and all.
         OWN.store(true, Ordering::SeqCst);
-        let _ = bridge.controls(&mut app, Message::PauseSharing);
-        settle(&mut bridge, &mut app);
-        let sent = requests();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains(r#""paused":false"#), "{sent:?}");
+        for paused in [true, false] {
+            let _ = bridge.controls(&mut app, Message::PauseSharing);
+            settle(&mut bridge, &mut app);
+            let sent = requests();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].starts_with("PUT /api/backrooms ") && sent[0].contains(&format!(r#""paused":{paused}"#)), "{sent:?}");
+        }
     }
 
     #[test]
@@ -1159,6 +1175,32 @@ mod tests {
         let _ = bridge.update(&mut app, Event::Loaded(seq, id, Some(t)));
         assert!(app.current_track().is_none());
         assert!(app.following.is_none());
+    }
+
+    /// In a jam its server says what plays. A song or Listen Along link opened meanwhile must not play over it.
+    #[test]
+    fn a_song_link_does_not_play_over_a_jam() {
+        use tapedeck_core::{JamItem, JamState};
+        use tapedeck_ui::social::Msg as So;
+        let song = |id: &str| Track { title: id.into(), video_id: Some(id.into()), ..Default::default() };
+        let mut app = signed_in("http://127.0.0.1:9");
+        let mut bridge = Bridge::new(&mut app, false);
+        let state =
+            JamState { id: "jam-1".into(), state: "live".into(), queue: vec![JamItem { id: 10, track: song("aaaaaaaaaaa"), added_by: None }], ..Default::default() };
+        let _ = app.update(Message::Social(Box::new(So::Entered(false, Ok(state)))));
+        let playing = |app: &App| app.current_track().and_then(|t| t.video_id.clone());
+        assert_eq!(playing(&app).as_deref(), Some("aaaaaaaaaaa"));
+
+        let id = "dQw4w9WgXcQ".to_owned();
+        bridge.enqueue(DeepLink::Play { id: id.clone(), seconds: 0 });
+        let _ = bridge.sync(&mut app, true, false);
+        let seq = bridge.generation;
+        let _ = bridge.update(&mut app, Event::Loaded(seq, id.clone(), Some(song(&id))));
+        assert_eq!(playing(&app).as_deref(), Some("aaaaaaaaaaa"), "the link's song plays over the jam");
+
+        bridge.enqueue(DeepLink::Follow { origin: "http://127.0.0.1:9".into(), host: "alice".into(), token: "fixture".into() });
+        let _ = bridge.sync(&mut app, true, false);
+        assert!(app.following.is_none() && bridge.stream.is_none(), "nor does the app listen along to someone meanwhile");
     }
 
     #[test]

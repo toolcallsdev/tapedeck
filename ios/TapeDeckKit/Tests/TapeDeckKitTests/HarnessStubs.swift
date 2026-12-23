@@ -28,6 +28,7 @@ final class MPMediaItemArtwork {}
     func remove(_ id: String) { files[id] = nil }
 }
 extension Player {
+    var editableQueue: QueueController? { queue as? QueueController }
     func loadArtwork() {}
     func updateNowPlaying() {}
     func clearNowPlaying() {}

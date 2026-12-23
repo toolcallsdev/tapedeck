@@ -404,11 +404,14 @@ pub enum Message {
     SaveVolume(u64),
     ToggleMute,
     Like(Track),
+    /// What the server said to a like (`true`) or an unlike, tagged with the session.
+    LikeSaved(u64, Box<Track>, bool, Result<(), String>),
     Download(DownloadItem, String),
     /// Download several items as one job ("Download all" on Likes).
     DownloadMany(Vec<DownloadItem>, String),
     Downloaded(Result<tapedeck_core::Job, String>),
     Radio(String),
+    /// Tagged with the `play_seq` it was asked at.
     RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
     AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
@@ -463,10 +466,12 @@ pub enum Message {
     PaletteSelect(usize),
     PaletteAction(usize),
     PaletteRun,
+    /// ↵ in the pane: runs the selected row once it belongs to what is typed.
+    PaletteSubmit,
     PastePrompt,
     Pasted(Option<String>),
     SpotifyLoaded(String, Result<SpotifyImport, String>),
-    /// The song behind a pasted YouTube Music link.
+    /// The song behind a pasted YouTube Music link, tagged with the `play_seq` it was asked at.
     LinkTrack(u64, Result<Track, String>),
     Key(keyboard::Event, bool),
     ToastExpired(u64),
@@ -832,9 +837,21 @@ fn save_story(shot: &window::Screenshot, win: Size, card: Size, label: &str, k: 
     let dir = std::path::PathBuf::from(home).join("Pictures").join("Tapedeck");
     std::fs::create_dir_all(&dir).map_err(err)?;
     let clean: String = label.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '-' }).collect();
-    let path = dir.join(format!("Wrapped {clean} {k}.png"));
+    // "This week" is the name every week, and an earlier one can't be made again.
+    let path = free_path(dir.join(format!("Wrapped {clean} {k}.png")));
     img.save_with_format(&path, image::ImageFormat::Png).map_err(err)?;
     Ok(path)
+}
+
+/// `path`, or with "-1", "-2"… after its name when something is saved there already.
+fn free_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let part = |p: Option<&std::ffi::OsStr>| p.and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+    let free = (1..1000).map(|n| path.with_file_name(format!("{stem}-{n}.{ext}"))).find(|p| !p.exists());
+    free.unwrap_or(path)
 }
 
 /// This computer's time zone as the server takes it (the web's getTimezoneOffset()): minutes *behind* UTC.
@@ -946,6 +963,8 @@ struct TurnDown {
     feed: Option<Feed>,
     likes: Option<Vec<Track>>,
     liked: bool,
+    /// Its place in the queue, and which list that was.
+    queued: Option<(usize, u64)>,
 }
 
 #[derive(Default)]
@@ -969,6 +988,9 @@ pub struct App {
     pub following: Option<String>,
     /// A user command invalidates any pending link lookup, even through a keyboard shortcut.
     pub playback_intent: u64,
+    /// Counts what is chosen to play, and every pause. A radio or a link's song that was asked for before the last of them
+    /// comes too late: it must not start over a newer choice.
+    pub(crate) play_seq: u64,
     /// The backend can pick a speaker (the desktop app; a browser can't): show the speaker button.
     pub speaker_picker: bool,
     /// The speaker menu is open with these speakers.
@@ -1146,6 +1168,8 @@ pub struct App {
     pub(crate) drag: Option<Drag>,
     /// Like state changed in this session (video id → liked), over what the server sent.
     pub(crate) liked: HashMap<String, bool>,
+    /// Songs whose like or unlike is on its way.
+    liking: HashSet<String>,
     pub(crate) track_start: Instant,
     pub(crate) now: Instant,
     mods: Modifiers,
@@ -1396,6 +1420,7 @@ impl App {
             backrooms: None,
             following: None,
             playback_intent: 0,
+            play_seq: 0,
             speaker_picker: false,
             speakers: None,
             sleep_menu: false,
@@ -1528,6 +1553,7 @@ impl App {
             queue_focus: None,
             drag: None,
             liked: HashMap::new(),
+            liking: HashSet::new(),
             track_start: now,
             now,
             mods: Modifiers::default(),
@@ -1707,7 +1733,7 @@ impl App {
         })
     }
 
-    /// An import is matching on the server: the Import page polls it.
+    /// An import is matching on the server: polled on every page, since Your Library shows what it brings.
     pub(crate) fn import_running(&self) -> bool {
         self.import.ready().and_then(|j| j.as_ref()).is_some_and(ImportJob::running)
     }
@@ -1798,6 +1824,7 @@ impl App {
     /// Host commands use the normal queue and audio backend without being mistaken for manual input.
     pub fn handoff(&mut self, track: Option<Track>, seconds: Option<f64>, paused: bool) -> Task<Message> {
         let load = if let Some(track) = track {
+            self.play_seq += 1;
             let effects = self.queue.play_list(&[track], 0, self.position);
             self.run(effects)
         } else { Task::none() };
@@ -2787,7 +2814,7 @@ impl App {
         let q = self.search_q.trim().to_owned();
         self.palette.sel = 0;
         self.palette.act = 0;
-        self.palette.import = palette::import_link(&q);
+        self.palette.import = palette::import_link(&q).filter(|_| self.may().import);
         if matches!(self.palette.import, Some((palette::Source::Apple, _))) {
             // An Apple Music link: nothing to search for; the pane offers the import.
             self.palette.spotify = None;
@@ -2795,7 +2822,11 @@ impl App {
             self.search = Load::Idle;
             return Task::none();
         }
-        if let Some(link) = palette::spotify_link(&q) {
+        // A link they may do nothing with is searched for, like any other text.
+        if let Some(link) = palette::spotify_link(&q).filter(|_| self.palette.import.is_some() || self.may().download) {
+            if matches!(self.search, Load::Loading) {
+                self.search = Load::Idle; // the answer to what was typed before is dropped
+            }
             if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
                 self.palette.spotify = Some((link.clone(), Load::Loading));
                 let c = self.client.clone();
@@ -2835,9 +2866,9 @@ impl App {
             Action::PlayLink => match self.palette.link.clone() {
                 Some(YtLink::Song(id)) => {
                     self.close_palette();
-                    let session = self.session_gen;
-                    let c = self.client.clone();
-                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(session, r))
+                    self.play_seq += 1;
+                    let (c, seq) = (self.client.clone(), self.play_seq);
+                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(seq, r))
                 }
                 _ => Task::none(),
             },
@@ -2940,6 +2971,7 @@ impl App {
 
     /// Quiet on this device only: others in a jam play on, and Play joins them again.
     fn pause_here(&mut self) {
+        self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
         self.jam_hold();
@@ -2955,6 +2987,10 @@ impl App {
         }
         if self.offline.is_some() && needs_server(&message) {
             return Task::none();
+        }
+        // Here, because in a jam these two go to the server. Lists count in `start_list`, other pauses in `pause_here`.
+        if matches!(message, Message::QueueJump(_)) || (matches!(message, Message::TogglePlay) && self.audio.is_playing()) {
+            self.play_seq += 1;
         }
         if let Some(t) = self.jam_takes(&message) {
             return t;
@@ -3054,6 +3090,7 @@ impl App {
                 self.import_session += 1;
                 self.session_gen += 1;
                 self.search_seq += 1;
+                self.play_seq += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();
@@ -3117,6 +3154,7 @@ impl App {
                 self.lyrics = None;
                 self.lyrics_retried.clear();
                 self.liked.clear();
+                self.liking.clear();
                 self.whoami = None;
                 self.turned_down = Load::Idle;
                 self.lock = None;
@@ -3278,7 +3316,7 @@ impl App {
                     }
                 }
             }
-            Message::LinkTrack(session, _) if session != self.session_gen => Task::none(),
+            Message::LinkTrack(seq, _) if seq != self.play_seq => Task::none(),
             Message::LinkTrack(_, r) => match r {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
@@ -3623,6 +3661,10 @@ impl App {
                 if let Some(sent) = self.jam_add(std::slice::from_ref(&t), next) {
                     return sent;
                 }
+                // Nothing to wait for: it starts at once, so it is a choice of what to play.
+                if self.queue.current().is_none() {
+                    return self.update(Message::PlayList(vec![t], 0));
+                }
                 let fx = self.queue.enqueue(&t, next, self.position);
                 let c = self.want_covers(std::iter::once(&t), PX_SMALL, false);
                 Task::batch([self.run(fx), c])
@@ -3769,22 +3811,11 @@ impl App {
                 Task::none()
             }
             Message::Like(t) => {
+                let Some(v) = t.video_id.clone() else { return Task::none() };
                 let was = self.is_liked(&t);
-                if let Some(v) = &t.video_id {
-                    self.liked.insert(v.clone(), !was);
-                }
-                // Unliked on the Likes page: the row fades out, then leaves the list.
-                let prune = match &t.video_id {
-                    Some(v) if was && self.route == Route::Likes => {
-                        self.unliked.insert(v.clone(), Instant::now());
-                        Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
-                    }
-                    _ => Task::none(),
-                };
-                let c = self.client.clone();
-                let ev = if was { tapedeck_core::Event::Unlike } else { tapedeck_core::Event::Like };
+                self.liked.insert(v, !was);
                 let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
-                Task::batch([Task::perform(async move { c.event(&t, ev).await.ok() }, |_| Message::Ignore), self.toast(msg), prune])
+                Task::batch([self.save_like(t), self.toast(msg)])
             }
             Message::CardMenu(m) => {
                 self.menu = None;
@@ -3803,17 +3834,23 @@ impl App {
             }
             Message::NotForMe(t) => {
                 let Some(v) = t.video_id.clone() else { return Task::none() };
-                let before = TurnDown { song: (*t).clone(), feed: self.feed.ready().cloned(), likes: self.likes.ready().cloned(), liked: self.is_liked(&t) };
+                let queued = self.picked_to_come(&v).map(|k| (k, self.queue.generation()));
+                let before = TurnDown { song: (*t).clone(), feed: self.feed.ready().cloned(), likes: self.likes.ready().cloned(), liked: self.is_liked(&t), queued };
+                if let Some((k, _)) = queued {
+                    self.queue.remove(k, false, self.position);
+                }
                 if let Load::Ready(f) = &mut self.feed {
                     for s in &mut f.shelves {
                         s.items.retain(|x| x.video_id.as_ref() != Some(&v));
                     }
                     f.shelves.retain(|s| !s.items.is_empty());
                     save_cached_feed(&self.login.0, f);
+                    self.layout_shelves();
                 }
                 if let Load::Ready(l) = &mut self.likes {
                     l.retain(|x| x.video_id.as_ref() != Some(&v));
                 }
+                self.liking.remove(&v);
                 self.liked.insert(v, false);
                 self.menu = None;
                 self.hover = None;
@@ -3833,9 +3870,30 @@ impl App {
                 ])
             }
             Message::TurnedDown(s, _, Err(e)) | Message::TakenBack(s, Err(e)) | Message::TurnedDownLoaded(s, Err(e)) | Message::LockDone(s, _, Err(e))
+            | Message::LikeSaved(s, _, _, Err(e))
                 if s == self.session_gen && signed_out(&e) =>
             {
                 self.update(Message::SignOut)
+            }
+            Message::LikeSaved(session, _, _, _) if session != self.session_gen => Task::none(),
+            Message::LikeSaved(_, t, on, r) => {
+                // Not on its way any more: "Don't recommend this" came after it, and that is what counts.
+                let Some(v) = t.video_id.clone().filter(|v| self.liking.remove(v)) else { return Task::none() };
+                let pressed_again = self.is_liked(&t) != on;
+                match r {
+                    Ok(()) if pressed_again => self.save_like(*t),
+                    // Unliked: its row on the Likes page fades out, then leaves the list, which the sidebar counts.
+                    Ok(()) if !on => {
+                        self.unliked.insert(v, Instant::now());
+                        Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
+                    }
+                    // It was not saved: the heart is as it was before, and the toast says so.
+                    Err(e) if !pressed_again => {
+                        self.liked.insert(v, !on);
+                        self.error_toast(format!("Not saved: {e}"), Message::Like(*t))
+                    }
+                    _ => Task::none(),
+                }
             }
             Message::TurnedDown(session, _, _) if session != self.session_gen => Task::none(),
             // Undone while it was on its way: the opinion that takes it back goes after it, never before.
@@ -3936,7 +3994,9 @@ impl App {
                     l.retain(|t| t.video_id.as_ref().is_none_or(|v| !done.contains(v)));
                 }
                 self.unliked.retain(|v, _| !done.contains(v));
-                self.hover = None;
+                if self.route == Route::Likes {
+                    self.hover = None; // the rows below moved up
+                }
                 Task::none()
             }
             Message::JobsLoaded(session, _) if session != self.session_gen => Task::none(),
@@ -4055,15 +4115,14 @@ impl App {
                     self.privacy_settings = Load::Ready(p);
                     self.feed = Load::Idle;
                     clear_cached_feed(&self.login.0);
-                    self.toast(msg)
+                    // Now, and not when Home opens: Home may be open already, and Back may lead to one of its mixes.
+                    Task::batch([self.toast(msg), self.load_feed(false)])
                 }
                 Err(e) => {
                     if let (Some(old), Load::Ready(p)) = (prev, &mut self.privacy_settings) {
                         p.visitor_reporting = old;
                     }
-                    self.failed_or_signed_out(e, |a, e| {
-                        let _ = a.toast(format!("Not changed: {e}"));
-                    })
+                    self.failed_or_signed_out(e, |a, e| a.toast(format!("Not changed: {e}")))
                 }
             },
             Message::ExportData => {
@@ -4090,18 +4149,7 @@ impl App {
                             .filter(|d| d.is_dir())
                             .or(home)
                             .unwrap_or_else(std::env::temp_dir);
-                        let mut dest = base_dir.join(&filename);
-                        if dest.exists() {
-                            let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("tapedeck-export").to_owned();
-                            let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("json").to_owned();
-                            for n in 1..1000 {
-                                let cand = base_dir.join(format!("{stem}-{n}.{ext}"));
-                                if !cand.exists() {
-                                    dest = cand;
-                                    break;
-                                }
-                            }
-                        }
+                        let dest = free_path(base_dir.join(&filename));
                         write_private_file(&dest, &bytes).map_err(|e| e.to_string())?;
                         Ok(dest.to_string_lossy().into_owned())
                     },
@@ -4113,9 +4161,7 @@ impl App {
                 self.exporting_data = false;
                 match r {
                     Ok(path) => self.toast(format!("Exported to {path}")),
-                    Err(e) => self.failed_or_signed_out(e, |a, e| {
-                        let _ = a.toast(format!("Export failed: {e}"));
-                    }),
+                    Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Export failed: {e}"))),
                 }
             }
             Message::ResetTaste => {
@@ -4143,11 +4189,10 @@ impl App {
                     {
                         p.has_visitor_id = false;
                     }
-                    self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed))
+                    let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
+                    Task::batch([said, self.load_feed(false)])
                 }
-                Err(e) => self.failed_or_signed_out(e, |a, e| {
-                    let _ = a.toast(format!("Reset failed: {e}"));
-                }),
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Reset failed: {e}"))),
             },
             Message::ImportChoose | Message::OpenLink(_) => Task::none(), // the desktop shell opens these
             Message::ImportPath(p) => self.send_export(vec![p]),
@@ -4175,7 +4220,8 @@ impl App {
                     self.import_note = None;
                     self.import_skipped = skipped;
                     self.import = Load::Ready(Some(*job));
-                    Task::none()
+                    // Its playlists are on the server already, still importing; `PlaylistPoll` follows them from there.
+                    self.load_my_playlists()
                 }
                 Err((true, e)) => self.failed_or_signed_out(e, |a, e| a.import_note = Some((true, e))),
                 Err((false, e)) => {
@@ -4186,6 +4232,7 @@ impl App {
             Message::ImportLoaded(session, _) if session != self.import_session => Task::none(), // signed out since
             Message::ImportLoaded(_, r) => {
                 self.import_polling = false;
+                let ran = self.import_running();
                 match r {
                     Ok(j) => self.import = Load::Ready(j.map(|b| *b)),
                     // A failed poll keeps what is on screen and the next tick tries again; signed out still signs out.
@@ -4195,7 +4242,8 @@ impl App {
                     }
                     Err(e) => return self.failed_or_signed_out(e, |a, e| a.import = Load::Failed(e)),
                 }
-                Task::none()
+                // Over: Your Library shows what it brought, the likes too.
+                if ran && !self.import_running() { Task::batch([self.load_my_playlists(), self.load_sidebar()]) } else { Task::none() }
             }
             Message::ImportPoll(_) if self.import_polling => Task::none(), // the last answer hasn't come back yet
             Message::ImportPoll(_) => self.load_import(),
@@ -4274,7 +4322,7 @@ impl App {
                     }
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
                         a.proxy_note = Some((false, e.clone()));
-                        let _ = a.toast(format!("Proxy test failed: {e}"));
+                        a.toast(format!("Proxy test failed: {e}"))
                     }),
                 }
             }
@@ -4325,11 +4373,11 @@ impl App {
                         };
                         self.proxy = Load::Ready(p);
                         self.proxy_note = Some((true, msg.clone()));
-                        self.toast(msg)
+                        Task::batch([self.toast(msg), self.load_feed(false)])
                     }
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
                         a.proxy_note = Some((false, e.clone()));
-                        let _ = a.toast(format!("Proxy not saved: {e}"));
+                        a.toast(format!("Proxy not saved: {e}"))
                     }),
                 }
             }
@@ -4448,11 +4496,11 @@ impl App {
                 Err(e) => self.toast(format!("Download failed: {e}")),
             },
             Message::Radio(v) => {
-                let session = self.session_gen;
-                let c = self.client.clone();
-                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(session, r))
+                self.play_seq += 1;
+                let (c, seq) = (self.client.clone(), self.play_seq);
+                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(seq, r))
             }
-            Message::RadioLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RadioLoaded(seq, _) if seq != self.play_seq => Task::none(),
             Message::RadioLoaded(_, r) => match r {
                 Ok(list) if !list.is_empty() => {
                     self.playing_from = Some("Radio".to_owned());
@@ -4754,6 +4802,7 @@ impl App {
                     None => Task::none(),
                 }
             }
+            Message::PaletteSubmit => if self.pane_item().is_some() { self.update(Message::PaletteRun) } else { Task::none() },
             Message::PastePrompt => iced::clipboard::read().map(Message::Pasted),
             Message::Pasted(text) => match text {
                 Some(t) if !t.trim().is_empty() => {
@@ -4796,13 +4845,14 @@ impl App {
             Message::HealthChecked(r) => match r {
                 Ok(_) => {
                     self.offline = None;
+                    self.covers.retry();
                     let t = self.toast("Connected to the server again".into());
                     let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
                     let page = self.enter(self.route.clone());
                     // The playlists may have failed to load while the server was away (or changed meanwhile).
                     let lists = if self.playlists_forbidden() { Task::none() } else { self.load_my_playlists() };
                     // Everything asked for once at the start, in case the server was away then.
-                    Task::batch([t, feed, page, lists, self.load_whoami(), self.load_sidebar(), self.social_load()])
+                    Task::batch([t, feed, page, lists, self.pump_covers(), self.load_whoami(), self.load_sidebar(), self.social_load()])
                 }
                 Err(_) => {
                     self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
@@ -5317,12 +5367,25 @@ impl App {
         ])
     }
 
+    /// Where song `v` is still to come in the queue as part of a mix, a radio or Autoplay's picks. In a list they chose
+    /// themselves, or a jam's, it isn't Tapedeck's to take out.
+    fn picked_to_come(&self, v: &str) -> Option<usize> {
+        let from = self.playing_from.as_deref();
+        let mix = from == Some("Radio") || self.feed.ready().is_some_and(|f| f.shelves.iter().any(|s| from == Some(s.title.as_str())));
+        if self.social.jam.is_some() || !(mix || self.queue.is_auto(v)) {
+            return None;
+        }
+        let next = self.queue.current_index()? + 1;
+        self.upcoming().position(|t| t.video_id.as_deref() == Some(v)).map(|k| next + k)
+    }
+
     /// Everything as it was before the last "Don't recommend this": the song, and whether it was liked.
     fn turn_back_up(&mut self) -> Option<(Track, bool)> {
         let was = self.not_for_me.take()?;
         if let Some(f) = was.feed {
             save_cached_feed(&self.login.0, &f);
             self.feed = Load::Ready(f);
+            self.layout_shelves();
         }
         if let Some(l) = was.likes {
             self.likes = Load::Ready(l);
@@ -5330,7 +5393,21 @@ impl App {
         if let Some(v) = &was.song.video_id {
             self.liked.insert(v.clone(), was.liked);
         }
+        if let Some((k, _)) = was.queued.filter(|(_, list)| *list == self.queue.generation()) {
+            self.queue.put_back(was.song.clone(), k);
+        }
         Some((was.song, was.liked))
+    }
+
+    /// Send the heart as it shows now. One request a song at a time: pressed again before the answer, `LikeSaved` sends that.
+    fn save_like(&mut self, t: Track) -> Task<Message> {
+        if t.video_id.clone().is_none_or(|v| !self.liking.insert(v)) {
+            return Task::none();
+        }
+        let (c, session, on) = (self.client.clone(), self.session_gen, self.is_liked(&t));
+        let event = if on { tapedeck_core::Event::Like } else { tapedeck_core::Event::Unlike };
+        let song = t.clone();
+        Task::perform(async move { c.event(&song, event).await.map(|_| ()).map_err(err) }, move |r| Message::LikeSaved(session, Box::new(t), on, r))
     }
 
     fn take_back(&self, t: Track, event: tapedeck_core::Event) -> Task<Message> {
@@ -5451,8 +5528,9 @@ impl App {
         }
     }
 
-    /// A 401 anywhere means the token was revoked: go back to sign in.
-    fn failed_or_signed_out(&mut self, e: String, set: impl FnOnce(&mut Self, String)) -> Task<Message> {
+    /// A 401 anywhere means the token was revoked: go back to sign in. A toast that `set` shows is what it returns: its timer
+    /// has to run.
+    fn failed_or_signed_out<R: Into<Task<Message>>>(&mut self, e: String, set: impl FnOnce(&mut Self, String) -> R) -> Task<Message> {
         if signed_out(&e) {
             return self.update(Message::SignOut);
         }
@@ -5460,8 +5538,7 @@ impl App {
         if e.starts_with("network") {
             self.go_offline();
         }
-        set(self, e);
-        Task::none()
+        set(self, e).into()
     }
 
     /// Poll the audio backend: position, first audio, 90 % finish, end of track.
@@ -5856,7 +5933,7 @@ impl App {
                 self.update(Message::PaletteFilter(f))
             }
             // ↵ in the field arrives as the input's submit; with the field blurred it arrives here.
-            K::Named(Named::Enter) if !_captured => self.update(Message::PaletteRun),
+            K::Named(Named::Enter) if !_captured => self.update(Message::PaletteSubmit),
             K::Character(c) if m.command() => {
                 let want = match (c, m.shift()) {
                     ("e", false) => Action::Radio,
@@ -5867,12 +5944,23 @@ impl App {
                     ("p", true) => Action::Hide,
                     _ => return Task::none(),
                 };
-                let items = palette::items(self);
-                let Some(&item) = items.get(self.palette.sel) else { return Task::none() };
+                let Some(item) = self.pane_item() else { return Task::none() };
                 if palette::actions(self, item).iter().any(|a| a.action == want) { self.act(item, want) } else { Task::none() }
             }
             _ => Task::none(),
         }
+    }
+
+    /// The selected row, for a key to act on. Until the results of what is typed are in, that is none of the rows the search
+    /// before it left, nor "Paste a playlist link" where it is only first because nothing is found yet.
+    pub(crate) fn pane_item(&self) -> Option<PItem> {
+        let item = *palette::items(self).get(self.palette.sel)?;
+        let needs_results = match item {
+            PItem::Song(_) | PItem::Album(_) | PItem::Artist(_) | PItem::Playlist(_) => true,
+            PItem::Import => self.palette.sel == 0,
+            _ => false,
+        };
+        (!needs_results || self.search_shown == self.search_seq).then_some(item)
     }
 
     fn selected_actions_len(&self) -> usize {
@@ -6064,7 +6152,7 @@ impl App {
             _ => None,
         });
         let mut subs = vec![keys];
-        if self.route == Route::Import && self.import_running() {
+        if self.import_running() && self.offline.is_none() {
             subs.push(iced::time::every(Duration::from_millis(th::IMPORT_POLL_MS)).map(Message::ImportPoll));
         }
         if let Some(ms) = self.tick_interval_ms() {
@@ -6742,13 +6830,13 @@ mod tests {
         let _ = app.update(Message::SearchInput("tame".into()));
         let search_seq = app.search_seq;
         let _ = app.update(Message::PlayList(vec![song("a1", "c")], 0));
-        let old_gen = app.queue.generation();
+        let (old_gen, asked) = (app.queue.generation(), app.play_seq);
         let _ = app.update(Message::SignOut);
         let _ = app.update(Message::SearchDone(search_seq, Ok(SearchAll { songs: vec![song("s1", "c")], ..Default::default() })));
         assert!(matches!(app.search, Load::Idle), "search from before SignOut must be dropped");
-        let _ = app.update(Message::RadioLoaded(0, Ok(vec![song("r1", "c")])));
+        let _ = app.update(Message::RadioLoaded(asked, Ok(vec![song("r1", "c")])));
         assert!(app.queue.current().is_none(), "radio from before SignOut must not start playing");
-        let _ = app.update(Message::LinkTrack(0, Ok(song("l1", "c"))));
+        let _ = app.update(Message::LinkTrack(asked, Ok(song("l1", "c"))));
         assert!(app.queue.current().is_none(), "link track from before SignOut must not start playing");
         let _ = app.update(Message::OpenNewPlaylist(0, "td-9".into(), None));
         assert_eq!(app.route, Route::Login, "new playlist from before SignOut must not leave Login");
@@ -6762,6 +6850,79 @@ mod tests {
         assert_eq!(app.queue.generation(), old_gen, "queue generation collided across sessions");
         let _ = app.update(Message::AutoplayLoaded(0, old_gen, Ok(vec![song("a_pick", "c")])));
         assert_eq!(app.queue.tracks().len(), 1, "previous session's Autoplay pick must not enter the new queue");
+    }
+
+    /// A radio takes seconds to come and nothing says it is on its way. What is played or paused meanwhile is the newer
+    /// choice, and of two radios the last one. Searching and seeking choose nothing: the radio still comes.
+    #[test]
+    fn a_late_radio_does_not_replace_what_was_chosen_since() {
+        use crate::social::Msg as So;
+        let now = |app: &App| app.queue.current().and_then(|t| t.video_id.clone()).unwrap_or_default();
+        let ask = |app: &mut App| {
+            let _ = app.update(Message::Radio("a".into()));
+            app.play_seq
+        };
+        let radio = |app: &mut App, asked| app.update(Message::RadioLoaded(asked, Ok(vec![song("r1", "c"), song("r2", "c")]))).units();
+        for (choice, plays, paused) in [
+            (Message::PlayList(vec![song("x", "c")], 0), "x", false),
+            (Message::QueueJump(1), "b", false),
+            (Message::TogglePlay, "a", true),
+            (Message::Pause, "a", true),
+        ] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c")], 0));
+            let asked = ask(&mut app);
+            let _ = app.update(choice);
+            radio(&mut app, asked);
+            assert_eq!((now(&app).as_str(), calls.borrow().paused), (plays, paused));
+        }
+        // With nothing playing, "Play next" and "Add to queue" start the song. So does a link from the Backrooms.
+        let starts: [fn(&mut App) -> Task<Message>; 3] = [
+            |app| app.update(Message::Enqueue(song("x", "c"), true)),
+            |app| app.update(Message::Enqueue(song("x", "c"), false)),
+            |app| app.handoff(Some(song("x", "c")), None, false),
+        ];
+        let heard = starts.map(|start| {
+            let (mut app, _) = test_app();
+            let asked = ask(&mut app);
+            let _ = start(&mut app);
+            radio(&mut app, asked);
+            now(&app)
+        });
+        assert_eq!(heard, ["x", "x", "x"]);
+        let (mut app, _) = test_app();
+        let (first, last) = (ask(&mut app), ask(&mut app));
+        radio(&mut app, first);
+        assert_eq!(now(&app), "", "not the one asked for before");
+        let _ = app.update(Message::SearchInput("tame".into()));
+        let _ = app.update(Message::Seek(9.0));
+        radio(&mut app, last);
+        assert_eq!(now(&app), "r1");
+        // A jam joined meanwhile: everyone in it would hear the radio. One asked for in the jam is for them, until a pause.
+        let asked = ask(&mut app);
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        assert_eq!(radio(&mut app, asked), 0);
+        let asked = ask(&mut app);
+        assert_eq!(radio(&mut app, asked), 1);
+        let asked = ask(&mut app);
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(radio(&mut app, asked), 0);
+    }
+
+    /// The song behind a pasted link is looked up first, so it can come late too.
+    #[test]
+    fn a_late_link_does_not_replace_what_was_chosen_since() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("https://music.youtube.com/watch?v=dQw4w9WgXcQ".into()));
+        for (meanwhile, plays) in [(None, "dQw4w9WgXcQ"), (Some(song("x", "c")), "x")] {
+            assert_eq!(app.act(PItem::Link, Action::PlayLink).units(), 1);
+            let asked = app.play_seq;
+            if let Some(t) = meanwhile {
+                let _ = app.update(Message::PlayList(vec![t], 0));
+            }
+            let _ = app.update(Message::LinkTrack(asked, Ok(song("dQw4w9WgXcQ", "c"))));
+            assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some(plays));
+        }
     }
 
     /// Held at the end by the sleep timer, then dragged back into the song: Play resumes there.
@@ -7026,6 +7187,30 @@ mod tests {
         assert_eq!(app.right_shown(), Some(RightPanel::NowPlaying), "another button switches it");
         let _ = app.update(Message::ShowRight(RightPanel::NowPlaying));
         assert_eq!(app.right_shown(), None, "the same button closes it");
+    }
+
+    /// What changes the recommendations empties Home. A page made from it asks for it again: a mix gone back to, and Home
+    /// itself when it was opened before the answer came.
+    #[test]
+    fn home_and_its_mixes_load_again_when_the_recommendations_changed() {
+        for changed in [
+            Message::PrivacySettingsSaved(0, false, Some(true), Ok(PrivacySettings::default())),
+            Message::TasteReset(0, Ok(Default::default())),
+            Message::ProxySaved(0, Ok(Default::default())),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+            for m in [Message::Go(Route::Shelf("moment".into())), Message::Go(Route::Settings), changed.clone(), Message::Back] {
+                let _ = app.update(m);
+            }
+            assert!(matches!(app.feed, Load::Loading), "the mix waits for songs nobody asked for: {changed:?}");
+            let _ = app.update(Message::FeedLoaded(0, 2, Ok(feed())));
+            assert_eq!(app.list_rows().len(), 8);
+            for m in [Message::Go(Route::Settings), Message::Go(Route::Discover), changed.clone()] {
+                let _ = app.update(m);
+            }
+            assert!(matches!(app.feed, Load::Loading), "Home waits for songs nobody asked for: {changed:?}");
+        }
     }
 
     #[test]
@@ -7457,6 +7642,56 @@ mod tests {
         assert_eq!(app.story.map(|(i, _)| i), Some(1));
     }
 
+    /// "This week" is the label every week: the picture of the second one must not replace the first one's.
+    #[test]
+    fn a_second_weeks_story_keeps_the_first_picture() {
+        const INNER: &str = "TAPEDECK_TEST_STORY";
+        if std::env::var_os(INNER).is_none() {
+            // The Pictures folder is found through HOME, which every test here shares: this one runs again in a process with its own.
+            let home = std::env::temp_dir().join(format!("tapedeck-story-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let me = format!("{}::a_second_weeks_story_keeps_the_first_picture", module_path!().split_once("::").unwrap().1);
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = test.args(["--exact", &me, "--nocapture"]).env("HOME", &home).env(INNER, "1").output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let save = |shade: u8| {
+            let shot = window::Screenshot::new(vec![shade; 64 * 64 * 4], Size::new(64, 64), 1.0);
+            save_story(&shot, Size::new(64.0, 64.0), Size::new(32.0, 32.0), "This week", 5).unwrap()
+        };
+        let first = save(10);
+        let before = std::fs::read(&first).unwrap();
+        let second = save(200);
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), before, "last week's picture is still last week's");
+    }
+
+    /// What the server refused is said and then goes away, like every other message.
+    #[test]
+    fn a_refused_setting_shows_a_message_that_leaves() {
+        let no = || "server said 500".to_owned();
+        let mut stay = Vec::new();
+        for answer in [
+            Message::PrivacySettingsSaved(0, false, None, Err(no())),
+            Message::DataExported(0, Err(no())),
+            Message::TasteReset(0, Err(no())),
+            Message::ProxyTested(0, Err(no())),
+            Message::ProxySaved(0, Err(no())),
+        ] {
+            let (mut app, _) = test_app();
+            let timer = app.update(answer).units();
+            let (_, said, _) = app.toast.take().expect("a message");
+            assert!(said.ends_with(": server said 500"), "{said}");
+            if timer == 0 {
+                stay.push(said);
+            }
+        }
+        assert!(stay.is_empty(), "nothing takes these away: {stay:?}");
+    }
+
     #[test]
     fn copy_link_needs_a_link() {
         let (mut app, _) = test_app();
@@ -7767,6 +8002,7 @@ mod tests {
         let _ = app.update(Message::Go(Route::Likes));
         let _ = app.update(Message::LikesLoaded(0, Ok(vec![liked("l1"), liked("l2")])));
         let _ = app.update(Message::Like(liked("l1")));
+        let _ = app.update(Message::LikeSaved(0, Box::new(liked("l1")), false, Ok(())));
         assert!(app.unliked.contains_key("l1"));
         let _ = app.view();
         // Still there while it fades.
@@ -7776,6 +8012,76 @@ mod tests {
         app.unliked.insert("l1".into(), Instant::now() - motion::ROW_OUT);
         let _ = app.update(Message::LikesPrune);
         assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
+        // Gone to another page before the server had it: the sidebar's count goes down all the same, and what is pointed
+        // at on that page keeps its buttons.
+        let _ = app.update(Message::Like(liked("l2")));
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::LikeSaved(0, Box::new(liked("l2")), false, Ok(())));
+        app.unliked.values_mut().for_each(|since| *since -= motion::ROW_OUT);
+        app.hover = Some(Hover::Quick(0));
+        let _ = app.update(Message::LikesPrune);
+        assert_eq!((app.likes.ready().map(Vec::len), app.hover), (Some(0), Some(Hover::Quick(0))));
+    }
+
+    /// Runs a task until the server has answered (nothing listens at the tests' address, so it refuses), and passes that on.
+    fn refused(app: &mut App, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        let mut out = iced_runtime::task::into_stream(task).expect("something to run");
+        let runtime = iced::executor::Default::new().unwrap();
+        loop {
+            match runtime.block_on(out.next()).expect("an answer") {
+                // Windows takes about as long to refuse as a toast stays.
+                iced_runtime::Action::Output(Message::ToastExpired(_)) => {}
+                iced_runtime::Action::Output(m) => {
+                    let _ = app.update(m);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A like the server never got is not shown as saved, as with "Don't recommend this": the heart goes back, the toast says
+    /// so, and on Liked Songs the row stays.
+    #[test]
+    fn a_like_that_was_not_saved_is_taken_back() {
+        for was in [false, true] {
+            let (mut app, _) = test_app();
+            let t = Track { liked: was, ..song("a", "c") };
+            let _ = app.update(Message::Go(Route::Likes));
+            let _ = app.update(Message::LikesLoaded(0, Ok(vec![t.clone(), song("b", "c")])));
+            let task = app.update(Message::Like(t.clone()));
+            assert_eq!(app.is_liked(&t), !was, "the heart answers at once");
+            refused(&mut app, task);
+            assert_eq!(app.is_liked(&t), was, "a heart for something that was lost");
+            assert!(app.toast.as_ref().is_some_and(|(_, said, _)| said.starts_with("Not saved: ")), "{:?}", app.toast);
+            assert!(app.unliked.is_empty(), "the row does not leave");
+        }
+    }
+
+    /// One request a song at a time: a heart pressed again waits for the answer to the first, so the server ends with what
+    /// the heart shows.
+    #[test]
+    fn a_heart_pressed_again_is_saved_as_it_shows() {
+        let (mut app, _) = test_app();
+        let t = song("a", "c");
+        let press = |app: &mut App| app.update(Message::Like(t.clone())).units();
+        let answer = |app: &mut App, on, r| app.update(Message::LikeSaved(0, Box::new(t.clone()), on, r)).units();
+        assert_eq!((press(&mut app), press(&mut app)), (2, 1), "the request and the toast, then only the toast");
+        assert_eq!(answer(&mut app, true, Ok(())), 1, "now the unlike goes");
+        assert_eq!(answer(&mut app, false, Ok(())), 1, "nothing more goes: only the row leaves Liked Songs");
+        // The first one refused: the server has what the heart shows, so there is nothing to send or to say.
+        let _ = (press(&mut app), press(&mut app));
+        assert_eq!(answer(&mut app, true, Err("server said 500".into())), 0);
+        assert!(!app.is_liked(&t));
+        // Turned down before the answer: nothing goes after that.
+        let _ = press(&mut app);
+        let _ = app.update(Message::NotForMe(Box::new(t.clone())));
+        assert_eq!(answer(&mut app, true, Ok(())), 0);
+        // The sign-in was ended elsewhere.
+        let _ = press(&mut app);
+        let _ = answer(&mut app, true, Err("signed out (401)".into()));
+        assert_eq!(app.route, Route::Login);
     }
 
     fn entry(id: i64, ts: f64) -> HistoryEntry {
@@ -8244,6 +8550,25 @@ mod tests {
             let _ = app.update(open);
             assert_eq!(asked(&app), th::RIGHT_ROWS, "the panel and the queue page too");
         }
+    }
+
+    /// Covers that were on their way when the server went away load when it is back, whatever shows them: Home and the player
+    /// ask for nothing else then.
+    #[test]
+    fn covers_lost_with_the_server_load_when_it_is_back() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "playing")], 0));
+        let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+        let lost = [("playing", PX_LARGE), ("c", PX_SMALL), ("c", PX_SHELF)].map(|(c, px)| -> Key { (c.to_owned(), px) });
+        let wanted = |app: &App| lost.iter().filter(|k| app.covers.is_wanted(k)).count();
+        assert_eq!(wanted(&app), 3);
+        for k in lost.clone() {
+            let _ = app.update(Message::CoverLoaded(k, Err("error sending request".into())));
+        }
+        assert_eq!(wanted(&app), 0, "not again at once");
+        let _ = app.update(Message::FeedLoaded(0, 2, Err("network: connection refused".into())));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert_eq!(wanted(&app), 3, "they stay blank until the app is started again");
     }
 
     #[test]
@@ -9133,6 +9458,31 @@ mod tests {
         assert!(matches!(app.onboarding.as_ref().unwrap().import, Some(Load::Failed(_))));
     }
 
+    /// A playlist brought over in the welcome is in Your Library when Tapedeck opens, also when the welcome was closed before
+    /// the server had read the link.
+    #[test]
+    fn a_playlist_from_the_welcome_is_in_your_library() {
+        for closed_first in [false, true] {
+            let (mut app, _) = test_app();
+            let _ = app.update(lists(&app, Ok(vec![]))); // read at sign-in, before the welcome opens
+            let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+            let _ = app.update(Message::Onboard(Ob::Link(LINK.into())));
+            let _ = app.update(Message::Onboard(Ob::Import));
+            let imported = answer(&app, Ob::Imported(Ok(started("td-1", 2, false))));
+            if closed_first {
+                let _ = app.update(Message::Onboard(Ob::Finish));
+            }
+            let asked = app.pl_sync.list.0;
+            let _ = app.update(imported.clone());
+            assert_eq!(app.pl_sync.list.0, asked + 1, "closed first: {closed_first}");
+            // Signed out since: there is nothing to ask for.
+            let _ = app.update(Message::SignOut);
+            let asked = app.pl_sync.list.0;
+            let _ = app.update(imported);
+            assert_eq!(app.pl_sync.list.0, asked);
+        }
+    }
+
     /// The Profile page's "Replay welcome tour" opens the welcome, which goes on to taste and back.
     #[test]
     fn replay_opens_the_welcome_and_back_returns_to_it() {
@@ -9313,6 +9663,42 @@ mod tests {
         let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
         assert!(matches!(app.import, Load::Idle), "so is progress asked for before it");
         assert!(!app.import_polling, "and polling can start again after signing back in");
+    }
+
+    /// The server makes an export's playlists at once, still importing: Your Library shows them from the start and follows
+    /// them, and when the import ends it reads them and the likes again.
+    #[test]
+    fn an_imported_library_shows_in_your_library() {
+        let (mut app, _) = test_app();
+        let _ = app.update(lists(&app, Ok(vec![])));
+        let _ = app.update(Message::Go(Route::Import));
+        let before = app.pl_sync.list.0;
+        let _ = app.update(Message::ImportSent(0, Ok((job(), vec![]))));
+        let started = app.pl_sync.list.0 - before;
+        let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "importing", 0)])));
+        assert!(app.side_routes().contains(&Route::MyPlaylist("td-1".into())) && app.playlist_import_running());
+        let going = app.update(Message::ImportLoaded(0, Ok(Some(job())))).units();
+        let ended = app.update(Message::ImportLoaded(0, Ok(Some(finished_job())))).units();
+        assert_eq!((started, going, ended > 1), (1, 0, true), "asked for at the start, while it runs, at the end");
+    }
+
+    /// Nobody waits on the Import page for thousands of songs: the import is followed wherever they are, to its end.
+    #[test]
+    fn an_import_is_followed_on_every_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Import));
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(job()))));
+        let _ = app.update(Message::Go(Route::Library));
+        let polls = app.subscription().units();
+        let _ = app.update(Message::ImportLoaded(0, Ok(Some(finished_job()))));
+        assert_eq!(app.subscription().units(), polls - 1, "one poll less once it is done");
+    }
+
+    fn finished_job() -> Box<ImportJob> {
+        let mut j = job();
+        j.state = "done".into();
+        j.done = 1;
+        j
     }
 
     #[test]

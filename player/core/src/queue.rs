@@ -477,6 +477,13 @@ impl Queue {
         out
     }
 
+    /// Put a song that was removed back at its place `k`, or right after the current song when that is past it.
+    pub fn put_back(&mut self, t: Track, k: usize) {
+        if let Some(i) = self.current {
+            self.tracks.insert(k.clamp(i + 1, self.tracks.len()), t);
+        }
+    }
+
     pub fn next(&mut self, position: f64) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(i) = self.current else { return out };

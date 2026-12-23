@@ -4076,7 +4076,8 @@ impl App {
                     self.privacy_settings = Load::Ready(p);
                     self.feed = Load::Idle;
                     clear_cached_feed(&self.login.0);
-                    self.toast(msg)
+                    // Now, and not when Home opens: Home may be open already, and Back may lead to one of its mixes.
+                    Task::batch([self.toast(msg), self.load_feed(false)])
                 }
                 Err(e) => {
                     if let (Some(old), Load::Ready(p)) = (prev, &mut self.privacy_settings) {
@@ -4164,7 +4165,8 @@ impl App {
                     {
                         p.has_visitor_id = false;
                     }
-                    self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed))
+                    let said = self.toast(format!("Taste reset ({} items removed; library & playlists kept)", res.removed));
+                    Task::batch([said, self.load_feed(false)])
                 }
                 Err(e) => self.failed_or_signed_out(e, |a, e| {
                     let _ = a.toast(format!("Reset failed: {e}"));
@@ -4349,7 +4351,7 @@ impl App {
                         };
                         self.proxy = Load::Ready(p);
                         self.proxy_note = Some((true, msg.clone()));
-                        self.toast(msg)
+                        Task::batch([self.toast(msg), self.load_feed(false)])
                     }
                     Err(e) => self.failed_or_signed_out(e, |a, e| {
                         a.proxy_note = Some((false, e.clone()));

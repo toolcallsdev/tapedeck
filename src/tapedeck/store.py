@@ -2167,12 +2167,19 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def audiobookshelf(self) -> dict | None:
-        """This account's sign-in there: {username, refresh}. refresh is None once it stopped working."""
+        """This account's sign-in there: {url, username, refresh}. refresh is None once it stopped working."""
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (f"audiobookshelf:{self.account}",)).fetchone()
         return json.loads(row[0]) if row else None
 
     def set_audiobookshelf(self, link: dict | None) -> None:
-        self.put_setting(f"audiobookshelf:{self.account}", link)
+        key = f"audiobookshelf:{self.account}"
+        with self._write_tx() as db:
+            if link is None:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+                return
+            if not self._exists(db, self.account):  # deleted while Audiobookshelf checked the password
+                raise LookupError("this account is gone")
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(link)))
 
     def renew_audiobookshelf(self, link: dict) -> None:
         """Write the sign-in down again, unless it went meanwhile: an account deleted right now must leave none behind."""
@@ -2202,7 +2209,7 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def put_setting(self, key: str, value) -> None:
-        """Keep one setting; None forgets it."""
+        """Keep one server-wide setting; None forgets it."""
         with self._write_tx() as db:
             if value is None:
                 db.execute("DELETE FROM settings WHERE key=?", (key,))

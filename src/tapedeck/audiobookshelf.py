@@ -3,7 +3,8 @@
 The server's address is one setting for everyone, chosen by the owner or an admin. Each person signs in with their own
 Audiobookshelf name, so each keeps their own place in every book, and the place is Audiobookshelf's: a book started here
 goes on in any of its apps, and the other way round. The password is used once and never kept. What is kept is the refresh
-token Audiobookshelf gives for it, which changes at every use (_token), and no route returns it.
+token Audiobookshelf gives for it, which changes at every use (_token), and no route returns it. It is good for the server
+that gave it and is never sent to another: when the address changes, everyone signs in again.
 
 An episode of a podcast plays as a book does: here "book" is either, and the id of an episode is its show's and its own
 with a dot between them.
@@ -15,13 +16,15 @@ import logging
 import math
 import re
 import threading
+import time
 from html import unescape
 from urllib.parse import quote
 
 import requests
 
 from . import __version__
-from .http_pool import TTLCache
+from .covers import COVER_MAX_BYTES
+from .http_pool import TTLCache, fetch_limited
 from .models import Unreachable
 from .service import BadRequest, Conflict, NotFound
 from .settings import _address, _one_line
@@ -36,11 +39,14 @@ _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ID = re.compile(rf"\A({_UUID})(?:\.({_UUID}))?\Z")
 IMAGES = ("image/jpeg", "image/png", "image/webp")
 LISTENED_MAX = 600.0  # seconds of listening one report can add: the player reports every 15
+ANSWER_MAX = 64 * 1024 * 1024  # the list of a library with 10,000 books is about 15 MB
+SILENT_FOR = 5.0  # seconds: how long an address that did not answer is not asked again
 
 _lock = threading.Lock()  # guards the dicts below; never held during I/O
 _locks: dict[tuple[str, str], threading.Lock] = {}
 _access: dict[str, tuple[str, str]] = {}  # account -> (address, access token): good for an hour, so never stored
-_open: dict[str, tuple[str, str]] = {}  # account -> (book, Audiobookshelf's play session for it)
+_open: dict[str, tuple[tuple[str, str], str]] = {}  # account -> ((book, day), Audiobookshelf's play session for it)
+_silent: dict[str, float] = {}  # address -> until when it counts as off
 _files = TTLCache(200)  # (address, account, book) -> its audio files: every seek asks for one
 
 
@@ -49,14 +55,29 @@ def _lock_of(what: str, account: str) -> threading.Lock:
         return _locks.setdefault((what, account), threading.Lock())
 
 
-def _send(method: str, address: str, path: str, token: str | None = None, headers: dict | None = None, **more) -> requests.Response:
+def _send(method: str, address: str, path: str, token: str | None = None, headers: dict | None = None,
+          most: int | None = ANSWER_MAX, **more) -> requests.Response:
     """One request on a connection of its own: Audiobookshelf hangs up on an idle one after 5 seconds, so one kept for
-    later can die just as it is used. Redirects are not followed: the token is for this address only."""
+    later can die just as it is used. Redirects are not followed: the token is for this address only. The answer is read
+    whole, up to `most` bytes; with None the caller reads it and closes it."""
     sent = {"User-Agent": f"Tapedeck/{__version__}", **({"Authorization": f"Bearer {token}"} if token else {}), **(headers or {})}
+    more = {"headers": sent, "timeout": (5, 30), "allow_redirects": False, **more}
     try:
-        return requests.request(method, f"{address}{path}", headers=sent, timeout=(5, 30), allow_redirects=False, **more)
+        r = requests.request(method, f"{address}{path}", stream=True, **more) if most is None else \
+            fetch_limited(requests, f"{address}{path}", method=method, max_bytes=most, **more)
     except requests.RequestException:  # never its text, which holds the address
+        _silent[address] = time.monotonic() + SILENT_FOR
         raise Unreachable(SILENT) from None
+    except ValueError:
+        raise Unreachable("Audiobookshelf sent more than Tapedeck takes") from None
+    _silent.pop(address, None)
+    return r
+
+
+def _awake(address: str) -> None:
+    """A page asks for many things at once. When Audiobookshelf is off, only the first waits for it in vain."""
+    if time.monotonic() < _silent.get(address, 0):
+        raise Unreachable(SILENT)
 
 
 def _json(r: requests.Response) -> dict:
@@ -74,10 +95,17 @@ def _json(r: requests.Response) -> dict:
 def status(account: str) -> dict:
     """state: "off", "on" or "expired" (they must sign in again). ready: this server has an Audiobookshelf address."""
     store = Store(account=account)
-    link, address, admin = store.audiobookshelf(), store.audiobookshelf_url(), _may_choose(store)
+    link, address, admin = *_link(store), _may_choose(store)
     return {"state": "off" if not (link and address) else "on" if link["refresh"] else "expired",
             "username": link["username"] if link else None, "ready": bool(address),
             "can_choose": admin, "url": address if admin else None}
+
+
+def _link(store: Store) -> tuple[dict | None, str | None]:
+    """(this account's sign-in, the server's address). A sign-in for another address counts as ended. It is kept as it is, so
+    it works again when the old address comes back."""
+    link, address = store.audiobookshelf(), store.audiobookshelf_url()
+    return ({**link, "refresh": None} if link and link["url"] != address else link), address
 
 
 def _may_choose(store: Store) -> bool:
@@ -106,9 +134,10 @@ def connect(account: str, data: dict) -> dict:
     if not user.get("refreshToken") or not user.get("accessToken"):
         raise ValueError("That Audiobookshelf is too old. Tapedeck needs version 2.26 or newer")
     with _lock_of("token", account):
-        if "url" in data and address != store.audiobookshelf_url():
+        store.set_audiobookshelf({"url": address, "username": user["username"], "refresh": user["refreshToken"]})
+        if address != store.audiobookshelf_url():
             store.put_setting("audiobookshelf_url", address)
-        store.set_audiobookshelf({"username": user["username"], "refresh": user["refreshToken"]})
+            store.note("settings", actor=account, detail="changed the Audiobookshelf address")
         _access[account] = (address, user["accessToken"])
     _open.pop(account, None)
     return status(account)
@@ -133,13 +162,13 @@ def disconnect(account: str) -> dict:
     """Forget the sign-in here, and end it there when Audiobookshelf answers. The address stays, for the others."""
     store = Store(account=account)
     with _lock_of("token", account):
-        link, address = store.audiobookshelf(), store.audiobookshelf_url()
+        link = store.audiobookshelf()
         store.set_audiobookshelf(None)
         _access.pop(account, None)
     _open.pop(account, None)
-    if link and link["refresh"] and address:
+    if link and link["refresh"]:
         try:
-            _send("POST", address, "/logout", headers={"x-refresh-token": link["refresh"]})
+            _send("POST", link["url"], "/logout", headers={"x-refresh-token": link["refresh"]})
         except Unreachable:
             logger.info("Audiobookshelf did not answer the sign-out; it ends by itself after 30 days")
     return status(account)
@@ -150,11 +179,12 @@ def _token(account: str, dead: str | None = None) -> tuple[str, str]:
     one at a time, and the new one is written down before anyone uses what came with it."""
     with _lock_of("token", account):
         store = Store(account=account)
-        link, address = store.audiobookshelf(), store.audiobookshelf_url()
+        link, address = _link(store)
         if not link or not address:
             raise NotFound("Audiobookshelf is not connected")
         if not link["refresh"]:
             raise Conflict(SIGN_IN)
+        _awake(address)
         have = _access.get(account)
         if have and have[0] == address and have[1] != dead:
             return have
@@ -193,6 +223,21 @@ def _ids(book_id: str) -> tuple[str, str | None]:
     return m[1], m[2]
 
 
+def _own_id(thing: dict) -> str:
+    """The id Audiobookshelf gives a book, a show or an episode. The apps build addresses on this server from it, so nothing
+    but an id may come through."""
+    if not isinstance(thing.get("id"), str) or not re.fullmatch(_UUID, thing["id"]):
+        raise Unreachable("Audiobookshelf sent something Tapedeck does not know")
+    return thing["id"]
+
+
+def _known(thing: dict) -> bool:
+    try:
+        return bool(_own_id(thing))
+    except Unreachable:
+        return False
+
+
 def _ask_book(account: str, method: str, book_id: str, path: str = "", **more) -> requests.Response:
     r = _ask(account, method, f"/api/items/{_ids(book_id)[0]}{path}", **more)
     if r.status_code in (403, 404):  # 403: this person may not see it
@@ -209,20 +254,20 @@ def _place(p: dict | None) -> dict | None:
 
 
 def _cover(item: dict) -> str | None:
-    return f"/api/books/{item['id']}/cover?v={item.get('updatedAt') or 0}" if item["media"].get("coverPath") else None
+    return f"/api/books/{_own_id(item)}/cover?v={int(item.get('updatedAt') or 0)}" if item["media"].get("coverPath") else None
 
 
 def _book(item: dict, place: dict | None) -> dict:
     media, about = item["media"], item["media"]["metadata"]
-    return {"id": item["id"], "title": about.get("title") or "Untitled", "author": about.get("authorName") or None,
+    return {"id": _own_id(item), "title": about.get("title") or "Untitled", "author": about.get("authorName") or None,
             "narrator": about.get("narratorName") or None, "series": about.get("seriesName") or None, "show": None, "published": None,
             "duration": media.get("duration") or 0, "cover": _cover(item), "place": _place(place)}
 
 
 def _episode(item: dict, episode: dict, place: dict | None) -> dict:
     show = item["media"]["metadata"].get("title") or "Untitled"
-    return {"id": f"{item['id']}.{episode['id']}", "title": episode.get("title") or "Untitled", "author": show, "narrator": None, "series": None,
-            "show": {"id": item["id"], "title": show}, "published": (episode.get("publishedAt") or 0) / 1000 or None,
+    return {"id": f"{_own_id(item)}.{_own_id(episode)}", "title": episode.get("title") or "Untitled", "author": show, "narrator": None, "series": None,
+            "show": {"id": _own_id(item), "title": show}, "published": (episode.get("publishedAt") or 0) / 1000 or None,
             "duration": (episode.get("audioFile") or {}).get("duration") or 0, "cover": _cover(item), "place": _place(place)}
 
 
@@ -248,7 +293,7 @@ def _shelves(account: str) -> dict:
     places, books, podcasts, episodes = _places(account), [], [], []
     for library in _json(_ask(account, "GET", "/api/libraries")).get("libraries") or []:
         got = _json(_ask(account, "GET", f"/api/libraries/{quote(library['id'], safe='')}/items", params={"limit": 0, "minified": 1}))
-        items = [i for i in got.get("results") or [] if not i.get("isMissing")]
+        items = [i for i in got.get("results") or [] if _known(i) and not i.get("isMissing")]
         if library.get("mediaType") == "podcast":
             podcasts += [_show(i) for i in items if i["media"].get("numEpisodes")]
         else:
@@ -257,14 +302,14 @@ def _shelves(account: str) -> dict:
     books.sort(key=lambda b: -b["place"]["updated"] if b["place"] and not b["place"]["finished"] else 0)
     if podcasts:
         for i in _json(_ask(account, "GET", "/api/me/items-in-progress", params={"limit": 50})).get("libraryItems") or []:
-            if e := i.get("recentEpisode"):
+            if (e := i.get("recentEpisode")) and _known(i) and _known(e):
                 episodes.append(_episode(i, e, places.get((i["id"], e["id"]))))
     return {"books": books, "podcasts": sorted(podcasts, key=lambda s: s["title"].casefold()), "episodes": episodes}
 
 
 def _show(item: dict) -> dict:
     about = item["media"]["metadata"]
-    return {"id": item["id"], "title": about.get("title") or "Untitled", "author": about.get("author") or None, "cover": _cover(item)}
+    return {"id": _own_id(item), "title": about.get("title") or "Untitled", "author": about.get("author") or None, "cover": _cover(item)}
 
 
 def podcast(account: str, show_id: str) -> dict:
@@ -273,7 +318,7 @@ def podcast(account: str, show_id: str) -> dict:
     if item.get("mediaType") != "podcast":
         raise NotFound(GONE)
     places = _places(account)
-    episodes = [_episode(item, e, places.get((item["id"], e["id"]))) for e in item["media"].get("episodes") or [] if e.get("audioFile")]
+    episodes = [_episode(item, e, places.get((item["id"], e["id"]))) for e in item["media"].get("episodes") or [] if _known(e) and e.get("audioFile")]
     return {**_show(item), "description": _plain(item["media"]["metadata"].get("description")),
             "episodes": sorted(episodes, key=lambda e: -(e["published"] or 0))}
 
@@ -309,12 +354,12 @@ def book(account: str, book_id: str) -> dict:
         out, chapters = {**_episode(item, episode, place), "description": _plain(episode.get("description")), "year": None}, episode.get("chapters")
     else:
         out, chapters = {**_book(item, place), "description": about.get("descriptionPlain") or None, "year": about.get("publishedYear") or None}, item["media"].get("chapters")
-    return {**out, "chapters": [{"title": c.get("title") or "", "start": c["start"], "end": c["end"]} for c in chapters or []],
+    return {**out, "chapters": [{"title": (c.get("title") or "").strip() or f"Chapter {n}", "start": c["start"], "end": c["end"]} for n, c in enumerate(chapters or [], 1)],
             "files": [{"start": f["start"], "duration": f["duration"]} for f in _sound(item, episode_id)]}
 
 
 def cover(account: str, book_id: str, px: int) -> tuple[bytes, str]:
-    r = _ask_book(account, "GET", book_id, "/cover", params={"width": px, "format": "jpeg"})
+    r = _ask_book(account, "GET", book_id, "/cover", params={"width": px, "format": "jpeg"}, most=COVER_MAX_BYTES)
     kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
     if not r.ok or kind not in IMAGES:  # it is handed out from Tapedeck's own address, so never a page or a script
         raise Unreachable("Audiobookshelf did not send that cover")
@@ -328,7 +373,7 @@ def audio(account: str, book_id: str, n: int, wanted: str | None) -> requests.Re
     if not 0 <= n < len(files):
         raise NotFound("It has no such part")
     try:
-        r = _ask_book(account, "GET", book_id, f"/file/{quote(str(files[n]), safe='')}", stream=True,
+        r = _ask_book(account, "GET", book_id, f"/file/{quote(str(files[n]), safe='')}", most=None,
                       headers={"Accept-Encoding": "identity", **({"Range": wanted} if wanted else {})})
     except NotFound:
         _files.pop(key)  # its files were replaced: the next try asks which it has now
@@ -349,17 +394,19 @@ def _seconds(value, name: str) -> float:
 def keep_place(account: str, book_id: str, data: dict) -> dict:
     """The player is `at` this second, after `listened` seconds of listening since its last report. It goes through one of
     Audiobookshelf's own play sessions, so its listening statistics count too. Those live in its memory: after it
-    restarted, or after another device took over, there is none and a new one is opened."""
+    restarted, or after another device took over, there is none and a new one is opened. So is one every day: Audiobookshelf
+    counts all listening in a session on the day it began."""
     at, listened = _seconds(data.get("at"), "at"), min(_seconds(data.get("listened", 0), "listened"), LISTENED_MAX)
+    what = (book_id, time.strftime("%Y-%m-%d"))
     with _lock_of("place", account):
         for _ in range(2):
             have = _open.get(account)
-            if not have or have[0] != book_id:
+            if not have or have[0] != what:
                 episode_id = _ids(book_id)[1]
                 started = _json(_ask_book(account, "POST", book_id, f"/play/{episode_id}" if episode_id else "/play", json={
                     "deviceInfo": {"deviceId": f"tapedeck-{account}", "clientName": "Tapedeck", "clientVersion": __version__},
                     "mediaPlayer": "Tapedeck", "forceDirectPlay": True}))
-                have = _open[account] = (book_id, started["id"])
+                have = _open[account] = (what, started["id"])
             r = _ask(account, "POST", f"/api/session/{quote(have[1], safe='')}/sync", json={"currentTime": at, "timeListened": listened})
             if r.ok:
                 return {"ok": True}

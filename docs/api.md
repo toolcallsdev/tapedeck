@@ -62,7 +62,7 @@ Off by default, for each person apart. While it is on, only that person's passwo
 - The key is random. It is stored only wrapped: by the password (scrypt), by each signed-in device's token and by a waiting pairing code (HKDF-SHA256). The server keeps only hashes of tokens and codes. Rows are AES-256-GCM.
 - In memory, a key lives as long as the request that brought it or the work it started (building a feed, an import). The opened history is dropped 10 minutes after its last use, and at once when the last device signs out.
 - Encrypted: plays, skips, finishes, likes, dislikes, and plays and likes brought over from another service. Kept in memory only for that person: the feed, lookups at other services, pictures, and a jam they are in (a restart ends it). While anyone on the server has it on, the log names no song.
-- Not encrypted: playlists, downloads, followed artists, onboarding picks, privacy rules, how many events there are and in which order they came, and when each device was last seen. Backups made earlier are not changed.
+- Not encrypted: playlists, downloads, followed artists, onboarding picks, privacy rules, the Audiobookshelf sign-in (whoever has it can read there which books someone is in and where), how many events there are and in which order they came, and when each device was last seen. Backups made earlier are not changed.
 - A session token opens the history too, and `?t=<token>` puts it in an address: a proxy in front of the server must not log addresses.
 - With the fixed owner token, or as an agent, an encrypted owner's history, recap, likes, taste, profile, export and `POST /api/events` answer 403. The feed and Autoplay answer as for a new account.
 - `tapedeck account password NAME` asks for the password so far as well (with `--password-stdin`: the second line) and keeps the history; `--forget-history` does without it and erases the history. `tapedeck account add NAME --encrypt-history` starts out encrypted.
@@ -192,7 +192,7 @@ YouTube sometimes refuses audio to some networks (403). tapedeck tracks this (`/
 When the queue runs out, call `/api/autoplay/{last song}` with `exclude` = the ids already played or queued in this session, append the results, and call it again when those run low. Spotify's own recommendation endpoints are closed to new apps (2024-11-27), so the candidates are YouTube Music's Up Next; the ranking is yours (Genius).
 
 ## Audiobooks and podcasts
-A person's own books and shows from [Audiobookshelf](https://www.audiobookshelf.org/) 2.26 or newer, played through this server. The server's owner or an admin sets its address, once for everyone; each person signs in with their own Audiobookshelf name and keeps their own place, which is the one Audiobookshelf's apps have. Every route is for a signed-in person; agents get 403. Books never reach the listening history, recommendations, friends, the Backrooms or the export.
+A person's own books and shows from [Audiobookshelf](https://www.audiobookshelf.org/) 2.26 or newer, played through this server. The server's owner or an admin sets its address, once for everyone; each person signs in with their own Audiobookshelf name and keeps their own place, which is the one Audiobookshelf's apps have. A sign-in is only ever sent to the address it was made at: after the address changes, everyone else is `expired`. Every route is for a signed-in person; agents get 403. Books never reach the listening history, recommendations, friends, the Backrooms or the export.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -208,7 +208,7 @@ A person's own books and shows from [Audiobookshelf](https://www.audiobookshelf.
 
 `Book`: `{id, title, author, narrator, series, show, published, duration, cover, place: {at, finished, updated} | null}`. An episode of a podcast is a `Book` too: `show` is `{id, title}` and `author` the show's title, and its `id` (`<show>.<episode>`) works in every `/api/books/{id}` route. `cover` is a path on this server; add `&s=<pixels>&t=<token>`.
 
-502 means Audiobookshelf did not answer. 409 means its sign-in ended; it is never a 401, which would mean Tapedeck's own.
+502 means Audiobookshelf did not answer; for the next 5 seconds it is not asked again. 409 means its sign-in ended; it is never a 401, which would mean Tapedeck's own.
 
 ## Friends, shared playlists and jams
 All of these are for a signed-in person; the agent token gets 403. They work between the accounts of one server. The owner account, once linked to the Backrooms, also reaches friends who run their own server; until the Backrooms has the routes for it, those calls say `unsupported` (502) and the rest keeps working. Nobody sees what you play until you turn that on.

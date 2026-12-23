@@ -1,5 +1,7 @@
 """Audiobooks from a person's own Audiobookshelf (audiobookshelf.py), through Tapedeck's HTTP and a small Audiobookshelf
 that answers over real HTTP as the real one does (fake_audiobookshelf.py)."""
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -36,7 +38,7 @@ def shelf():
 
 @pytest.fixture
 def client(deck_env):
-    for kept in (audiobookshelf._access, audiobookshelf._open, audiobookshelf._files, audiobookshelf._locks):
+    for kept in (audiobookshelf._access, audiobookshelf._open, audiobookshelf._files, audiobookshelf._locks, audiobookshelf._silent):
         kept.clear()
     with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False)) as c:
         yield c
@@ -147,6 +149,34 @@ def test_a_removed_person_leaves_no_sign_in_behind(client, shelf, remove):
     assert Store(account="sara").audiobookshelf() is None
 
 
+def test_a_sign_in_only_ever_goes_to_the_server_that_gave_it(client, shelf):
+    """An admin could point the server at a machine of their own and collect everyone's sign-in, the owner's first."""
+    connect(client, shelf)
+    ali, other = person(client, "ali", "admin"), FakeAudiobookshelf()
+    try:
+        assert connect(client, shelf, ali, "ali", url=other.url).status_code == 200
+        assert books(client) == {"state": "expired", **NOTHING}
+        assert client.get(f"/api/books/{ALICE}", headers=h(OWNER)).status_code == 409
+        assert ("POST", "/auth/refresh") not in other.seen
+        assert [r[0] for r in Store().db.execute("SELECT detail FROM activity WHERE what='settings'")][-1] == "changed the Audiobookshelf address"
+        connect(client, shelf, ali, "ali", url=shelf.url)  # a mistake put right: nobody has to sign in again
+        assert books(client)["state"] == "on"
+        connect(client, shelf, ali, "ali", url=other.url)
+        client.delete("/api/audiobookshelf", headers=h(OWNER))
+        assert ("POST", "/logout") not in other.seen
+        assert ("POST", "/logout") in shelf.seen
+    finally:
+        other.close()
+
+
+def test_someone_deleted_while_signing_in_leaves_nothing(client, shelf, monkeypatch):
+    connect(client, shelf)
+    omar, tokens = person(client, "omar"), shelf._tokens
+    monkeypatch.setattr(shelf, "_tokens", lambda name: (Store().delete_account("omar"), tokens(name))[1])
+    assert connect(client, shelf, omar).status_code == 404
+    assert Store(account="omar").audiobookshelf() is None
+
+
 # ---- tokens --------------------------------------------------------------------------------------
 def test_a_token_that_ended_is_changed_once_however_many_ask(client, shelf):
     connect(client, shelf)
@@ -183,6 +213,42 @@ def test_a_server_that_is_off_is_not_a_sign_in_that_ended(client, shelf):
     assert r.status_code == 502
     assert "did not answer" in r.json()["error"]
     assert client.get("/api/audiobookshelf", headers=h(OWNER)).json()["state"] == "on"
+
+
+def test_one_that_hangs_leaves_the_music_its_threads(client, shelf, monkeypatch):
+    connect(client, shelf)
+    go, inside = threading.Event(), []
+
+    def hang(*_a, **_k):
+        inside.append(1)
+        go.wait(20)
+        raise audiobookshelf.Unreachable("off")
+    monkeypatch.setattr(audiobookshelf, "_send", hang)
+    with ThreadPoolExecutor(60) as pool:
+        waiting = [pool.submit(client.get, f"/api/books/{ALICE}/cover", headers=h(OWNER)) for _ in range(50)]
+        try:
+            for _ in range(200):
+                if inside:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.3)
+            assert client.get("/api/likes", headers=h(OWNER)).status_code == 200  # it needs a thread, and gets one
+            assert len(inside) <= 8
+        finally:
+            go.set()
+        assert {w.result().status_code for w in waiting} == {502}
+
+
+def test_one_that_is_off_is_waited_for_once(client, shelf, monkeypatch):
+    connect(client, shelf)
+    shelf.close()
+    assert client.get("/api/books", headers=h(OWNER)).status_code == 502
+    monkeypatch.setattr(audiobookshelf.requests, "request", lambda *_a, **_k: pytest.fail("asked again at once"))
+    monkeypatch.setattr(audiobookshelf.requests, "get", lambda *_a, **_k: pytest.fail("asked again at once"))
+    assert client.get(f"/api/books/{ALICE}/cover", headers=h(OWNER)).status_code == 502
+    audiobookshelf._silent[shelf.url] = time.monotonic() - 1
+    with pytest.raises(pytest.fail.Exception):
+        audiobookshelf.book("owner", ALICE)
 
 
 # ---- books ---------------------------------------------------------------------------------------
@@ -239,6 +305,27 @@ def test_a_cover_is_a_picture_or_nothing(client, shelf):
     assert client.get(url, headers=h(OWNER)).status_code == 502
 
 
+def test_only_ids_come_through_as_ids(client, shelf):
+    """The apps build addresses on this server from them: "../privacy/reset-taste?" as an id would be a signed-in request."""
+    connect(client, shelf)
+    shelf.items[1]["id"] = "../privacy/reset-taste?"
+    assert [b["title"] for b in books(client)["books"]] == ["Alice"]
+    shelf.items[0]["wire_id"] = "../privacy/reset-taste?"
+    assert client.get(f"/api/books/{ALICE}", headers=h(OWNER)).status_code == 502
+
+
+def test_a_chapter_without_a_name_gets_its_number(client, shelf):
+    connect(client, shelf)
+    shelf.items[0]["media"]["chapters"][1]["title"] = " "
+    assert [c["title"] for c in client.get(f"/api/books/{ALICE}", headers=h(OWNER)).json()["chapters"]] == ["Down", "Chapter 2"]
+
+
+def test_an_answer_without_end_is_not_read_to_the_end(client, shelf, monkeypatch):
+    connect(client, shelf)
+    monkeypatch.setattr(audiobookshelf, "COVER_MAX_BYTES", 5)
+    assert client.get(f"/api/books/{ALICE}/cover", headers=h(OWNER)).status_code == 502
+
+
 # ---- podcasts ------------------------------------------------------------------------------------
 def test_a_show_has_its_episodes_newest_first_and_its_words_without_the_feeds_html(client, shelf):
     connect(client, shelf)
@@ -278,6 +365,16 @@ def test_the_place_goes_through_one_play_session_and_survives_a_restart_there(cl
     shelf.restart()
     assert place(client, ALICE, at=45, listened=15).json() == {"ok": True}
     assert (shelf.places["sara"][ALICE, None]["currentTime"], shelf.listened["sara"]) == (45, 45)
+
+
+def test_each_day_of_listening_is_a_session_of_its_own(client, shelf, monkeypatch):
+    """Audiobookshelf counts a whole session on the day it began."""
+    connect(client, shelf)
+    place(client, ALICE, at=15, listened=15)
+    monkeypatch.setattr(audiobookshelf.time, "strftime", lambda _f: "2030-01-01")
+    place(client, ALICE, at=30, listened=15)
+    place(client, ALICE, at=45, listened=15)
+    assert shelf.seen.count(("POST", f"/api/items/{ALICE}/play")) == 2
 
 
 @pytest.mark.parametrize("body", [{}, {"at": "5"}, {"at": -1}, {"at": True}, {"at": 5, "listened": "x"}])

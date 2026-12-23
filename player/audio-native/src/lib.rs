@@ -1341,6 +1341,33 @@ mod tests {
         assert_eq!(stream, None);
         assert!(look(&p, &both, &mut stream, false));
         assert_eq!(stream.as_deref(), Some("DAC"));
+        // Unplugged and plugged in again it starts over: held by another program now, it leaves the default playing.
+        look(&p, &both[..1], &mut stream, false);
+        for _ in 0..5 {
+            look(&p, &both, &mut stream, true);
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
+    }
+
+    /// Bluetooth headphones take a moment to open, and meanwhile another speaker is picked that will not open: that the
+    /// first one opened says nothing about the second.
+    #[test]
+    fn a_speaker_picked_while_another_opens_gets_its_own_tries() {
+        let (mut p, _speaker) = player_and_speaker();
+        let (sp, listed) = (p.speakers.clone(), ["Speakers", "AirPods", "DAC"].map(str::to_owned));
+        p.set_output_device(Some("AirPods".into()));
+        let mut stream = None;
+        for _ in 0..5 {
+            speaker_check(&sp, &listed, Some("Speakers"), &mut stream, |name| Some(name.to_owned()), |name| match name.as_str() {
+                "DAC" => Err("busy".to_owned()),
+                "AirPods" => {
+                    p.set_output_device(Some("DAC".into()));
+                    Ok(name)
+                }
+                _ => Ok(name),
+            });
+        }
+        assert_eq!(stream.as_deref(), Some("Speakers"), "no speaker is open");
     }
 
     /// ALSA gives most sound cards to one program at a time, and cpal lists speakers by opening them: the one we play on
@@ -1459,6 +1486,7 @@ mod tests {
         s.finished_at.store(seen_by_callback, Ordering::Release);
         assert!(!s.finished(), "an end from before the load counted for the new song");
         s.eof.store(true, Ordering::Release);
+        s.playing.store(true, Ordering::Release);
         let (_prod, mut cons) = HeapRb::<f32>::new(64).split();
         let mut cb = CallbackState::new();
         let mut out = vec![0.0f32; 64];
@@ -1798,6 +1826,32 @@ mod tests {
             (1.1..2.0).contains(&p.position())
         });
         assert!(!p.is_finished());
+    }
+
+    /// The same while paused: the song waits at its end, or the app would go on to the next one out loud. Play ends it.
+    #[test]
+    fn a_paused_song_moved_to_its_end_is_over_only_after_play() {
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&serve(FRAGMENTED, FRAGMENTED.len(), Duration::ZERO));
+        wait("sound", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        p.pause();
+        p.seek(p.duration().expect("the length is known once it plays"));
+        wait("the seek to the end", 5.0, || {
+            speaker();
+            p.is_draining()
+        });
+        for _ in 0..20 {
+            speaker();
+            assert!(!p.is_finished(), "the paused song ended by itself");
+        }
+        p.play();
+        wait("the song to end", 1.5, || {
+            speaker();
+            p.is_finished()
+        });
     }
 
     /// Another song is picked while no callback runs (AirPods still waking up, or the only headset switched off): once

@@ -1,6 +1,9 @@
 """Where a song's audio comes from: the library when its file is there, else YouTube, and one of the two for as long as it plays."""
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
 from starlette.testclient import TestClient
@@ -96,3 +99,55 @@ def test_a_song_whose_file_cannot_be_read_streams_from_youtube(client, tmp_path,
         shut.chmod(0o755)
     assert str(tmp_path) not in r.text, "the server's folder is nobody's business"
     assert (r.status_code, r.content) == (200, STREAMED)
+
+
+@pytest.fixture
+def hang(monkeypatch):
+    """hang(path): from now on nobody who looks at what is under it gets an answer, as on a hard NFS mount whose server is
+    gone. Returns the looks that wait, and the event that ends it; a server that waits for the drive gets it back after 15 s."""
+    back, waiting = threading.Event(), []
+    late = threading.Timer(15, back.set)
+
+    def start(path):
+        def stuck(look):
+            def answer(p, *args, **kwargs):
+                if isinstance(p, (str, os.PathLike)) and os.fspath(p).startswith(str(path)) and not back.is_set():
+                    waiting.append(p)
+                    back.wait()
+                return look(p, *args, **kwargs)
+            return answer
+        monkeypatch.setattr(os, "stat", stuck(os.stat))
+        monkeypatch.setattr(os, "lstat", stuck(os.lstat))
+        late.start()
+        return waiting, back
+    yield start
+    late.cancel()
+    back.set()
+
+
+def test_a_song_plays_from_youtube_while_the_drive_with_its_file_hangs(client, tmp_path, hang):
+    song, sara = save(tmp_path), Store().add_account("sara")
+    assert part(client, "bytes=0-", sara)[2] == SAVED
+    _, back = hang(tmp_path / "lib")
+    assert part(client, "bytes=0-")[2] == STREAMED
+    assert part(client, "bytes=1000-1999")[2] == STREAMED[1000:2000]
+    assert part(client, "bytes=1000-1999", sara)[0] == 502, "never bytes of another file in the middle of a song"
+    assert part(client, "bytes=0-", sara)[2] == STREAMED, "but it can start over"
+    assert not back.is_set(), "it answered only when the drive did"
+    back.set()
+    assert song.exists() and part(client, "bytes=0-", Store().add_account("omar"))[2] == SAVED
+
+
+def test_songs_that_wait_for_a_drive_hold_up_nothing_else(client, tmp_path, hang):
+    waiting, back = hang(save(tmp_path))  # the folder still answers, from what the computer remembers of it
+    with ThreadPoolExecutor(60) as pool:
+        plays = [pool.submit(part, client, "bytes=0-") for _ in range(45)]
+        seen = -1
+        while seen != len(waiting):  # until no more of them get through to the drive
+            seen = len(waiting)
+            time.sleep(0.3)
+        others = {p: pool.submit(client.get, p, headers={"Authorization": f"Bearer {OWNER}"}) for p in ("/api/health", "/api/library", "/")}
+        wait(others.values(), timeout=5)
+        late = [p for p, f in others.items() if not f.done()]
+        back.set()
+    assert (late, {f.result().status_code for f in others.values()}, {f.result()[2] for f in plays}) == ([], {200}, {SAVED})

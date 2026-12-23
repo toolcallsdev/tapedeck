@@ -34,7 +34,7 @@ from .feeds import impressions as _impressions  # noqa: F401 - legacy test seam
 from .genius import _song_key, build, daypart
 from .health import local as local_source
 from .library import Log, download, video_of
-from .live import music_folder
+from .live import music_drive_answers, music_folder
 from .models import UNTITLED, Track, Unreachable
 from .privacy import Filter, key
 from .runtime import Runtime
@@ -2058,10 +2058,10 @@ class Deck:
         return undo_job(job, self.log)
 
     def stream_source(self, video_id: str) -> tuple[str, str | Path]:
-        """('file', path) for songs you own, else ('url', googlevideo url). Agents always get the proxied stream,
+        """('file', path) for songs you own, unless their drive hangs, else ('url', googlevideo url). Agents always get the proxied stream,
         so the response never reveals whether (or when) a song was downloaded."""
         check_video_id(video_id)
-        if self.scope == "owner" and (p := self.log.have(video_id)):
+        if self.scope == "owner" and music_drive_answers() and (p := self.log.have(video_id)):
             return "file", p
         if self.runtime is _DEFAULT_RUNTIME:
             return "url", resolve_stream(video_id)

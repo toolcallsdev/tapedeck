@@ -61,7 +61,7 @@ from .covers import (  # noqa: F401 - re-exported constants for callers/tests
     COVERS_KEPT,
 )
 from .covers import cover_url as _cover_url
-from .live import Live
+from .live import Live, music_drive_answers
 from .models import Unreachable
 from .service import BadRequest, Conflict, Deck, NotFound
 from .social import Social
@@ -1421,15 +1421,28 @@ class _ClosingStreamingResponse(StreamingResponse):
             self._on_close()
 
 
-def r_stream(request):
+STREAM_SLOTS = 40  # songs being opened at a time
+
+
+async def r_stream(request):
+    import anyio
+
+    # That can wait for YouTube, or for a network drive that hangs, so songs have threads of their own like covers (r_cover).
+    return await anyio.to_thread.run_sync(_open_stream, request, limiter=request.app.state.stream_slots)
+
+
+def _open_stream(request):
     vid = request.path_params["id"]
     _note(request)
-    kind, src = deck(request).stream_source(vid)
-    streams, player = _rt(request).streams, hash((_extract_token(request.headers, request.query_params), vid))
+    d, streams = deck(request), _rt(request).streams
+    player = hash((_extract_token(request.headers, request.query_params), vid))
+    start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
+    if not start and not streams.reading(player) and d.scope == "owner" and not music_drive_answers() and vid in d.log.owned():
+        raise Unreachable("The drive with the music doesn't answer")  # this player has that file: YouTube's is another one
+    kind, src = d.stream_source(vid)
     if kind == "file" and streams.reading(player):
         # The download landed while this player has the song from YouTube. The library's file is laid out differently, so
         # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails.
-        start = request.headers.get("range", "bytes=0-").startswith("bytes=0-")
         try:
             r = _from_youtube(request, vid, player)
         except Exception:
@@ -1603,7 +1616,7 @@ async def r_cover(request):
     size = max(60, min(int(request.query_params.get("s", 544)), 1200))
     u = _cover_url(request.query_params.get("u", ""), size)
     # A cover that isn't here yet can wait 15 s and more for YouTube. Those get threads of their own: every other
-    # request, songs on this server's disk included, shares AnyIO's 40 and must not run out of them.
+    # request but a song's shares AnyIO's 40 and must not run out of them.
     slots = None if await _thread(lambda: rt.covers.has(u)) else request.app.state.cover_slots
     return await anyio.to_thread.run_sync(_cover_response, request, rt, u, limiter=slots)
 
@@ -1901,6 +1914,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         requests.RequestException: _upstream})
     app.state.runtime = rt
     app.state.cover_slots = anyio.CapacityLimiter(COVER_SLOTS)
+    app.state.stream_slots = anyio.CapacityLimiter(STREAM_SLOTS)
     app.state.live = Live()
     app.state.social = social or Social()
     app.mount("/", _CachedStaticFiles(directory=WEB, html=True), name="web")

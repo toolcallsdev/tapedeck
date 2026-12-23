@@ -36,8 +36,8 @@ Errors are `{"error": "..."}` with:
 |---|---|---|
 | GET | `/api/admin/users` | `{users:[user]}`: `account` (permanent id), `username`, `display_name`, `avatar`, `role`, `disabled`, `you`, `created`, `last_seen`, `sessions`, `plays`, `minutes`, `plays_week`, `minutes_week` (all four `null` when `history_encrypted`), `downloads`, `playlists`, `history_encrypted`, `may` and `may_set` (below), and `can: {edit, password, role, disable, delete, sessions}`, what you may do to them |
 | POST | `/api/admin/users` | body `{username, password, display_name?, role?}` → 201 user; 409 when the username is taken |
-| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere and keeps their data |
-| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays |
+| GET, PATCH | `/api/admin/users/{account}` | one user. PATCH takes any of `{username, display_name, role, disabled, may}`, all or nothing. Disabling signs them out everywhere, stops their downloads at the next song and keeps their data |
+| DELETE | `/api/admin/users/{account}` | removes the login, history, likes, playlists and picture for good. Music they downloaded stays; downloads still running or in line stop at the next song |
 | POST | `/api/admin/users/{account}/password` | body `{password, forget_history?}` → `{ok, signed_out}`; ends every session, pairing code and old account token. For someone with an encrypted history: 409 `{error, needs: "forget_history"}` until the body has `forget_history: true`, which erases that history, their likes and dislikes, and starts a new one, still encrypted |
 | GET, DELETE | `/api/admin/users/{account}/sessions[/{id}]` | the devices signed in, `{id, device, created, last_seen, current}`; DELETE signs out one or all (on yourself: all but this one) |
 | DELETE | `/api/admin/users/{account}/avatar` | removes their picture |

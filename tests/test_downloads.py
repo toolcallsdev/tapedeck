@@ -5,6 +5,7 @@ import struct
 import pytest
 import requests
 from mutagen.mp4 import MP4
+from social_kit import World
 
 from tapedeck import config, library, service, spotify
 from tapedeck.models import Track
@@ -139,3 +140,37 @@ def test_downloading_again_finds_a_file_that_was_moved_to_the_new_folder(songs, 
     assert deck.stream_source(B)[0] == "url"
     deck.undo(first)
     assert not moved.exists() and theirs.exists(), "undo knows the moved file, and leaves alone what Tapedeck didn't make"
+
+
+@pytest.mark.parametrize("how", ["turned off", "deleted", "stopped, then deleted"])
+@pytest.mark.parametrize("when", ["waiting", "being looked up", "running"])
+def test_what_someone_is_downloading_stops_when_their_account_is_shut(songs, deck_env, monkeypatch, how, when):
+    world, seen = World(), []
+    step = (deck_env, "song") if when == "being looked up" else (library, "fetch_audio")
+    real = getattr(*step)
+
+    def shut():
+        if how == "stopped, then deleted":
+            world.owner.ok("PATCH", "/api/admin/users/sara", {"may": {"download": False}})
+        if how == "turned off":
+            world.owner.ok("PATCH", "/api/admin/users/sara", {"disabled": True})
+        else:
+            world.owner.ok("DELETE", "/api/admin/users/sara")
+
+    def watched(video_id, *rest):
+        seen.append(video_id)
+        if video_id == A and when != "waiting":
+            shut()
+        return real(video_id, *rest)
+
+    monkeypatch.setattr(*step, watched)
+    world.sara.ok("POST", "/api/downloads", {"items": [{"video_id": i} for i in (A, B)]})
+    world.omar.ok("POST", "/api/downloads", {"items": [{"video_id": C}]})
+    if when == "waiting":
+        shut()
+    work()
+    assert seen == ([C] if when == "waiting" else [A, C]), "her next song is left alone, and it is Omar's turn"
+    omars, saras = world.owner.ok("GET", "/api/jobs")
+    assert (omars["status"], omars["done"]) == ("done", 1)
+    assert (saras["status"], saras["done"]) == ("failed", 1 if when == "running" else 0)
+    assert saras["error"] == "This account was turned off or deleted"

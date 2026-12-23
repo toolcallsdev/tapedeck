@@ -689,6 +689,10 @@ class Store:
         """This account is turned off (Admin): it can't sign in, and others don't see it."""
         return self._is_off(self.db, account)
 
+    def is_shut(self, account: str) -> bool:
+        """This account is turned off, or there is no such account any more."""
+        return self._is_off(self.db, account) or not self._exists(self.db, account)
+
     def accounts(self) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             "SELECT a.name, a.created, l.username FROM accounts a LEFT JOIN logins l ON l.account=a.name ORDER BY a.name")]

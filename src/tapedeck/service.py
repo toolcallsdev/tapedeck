@@ -518,10 +518,13 @@ def _work() -> None:
 
             def check(actor=actor):  # it can have waited in line for hours, and can run for hours
                 if actor != "agent":
-                    Store(account=actor).check_may("download")
-            check()
+                    store = Store(account=actor)
+                    if store.is_shut(actor):  # a deleted account would follow the server's rule, like someone new
+                        raise PermissionError("This account was turned off or deleted")
+                    store.check_may("download")
             tracks, lost = [], []
             for it in items:  # one song that is gone doesn't keep the others from downloading
+                check()
                 try:
                     tracks += expand([it], shared_ytm(), lost=lost)
                 except Exception as e:

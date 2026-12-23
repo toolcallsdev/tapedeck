@@ -405,6 +405,7 @@ pub enum Message {
     DownloadMany(Vec<DownloadItem>, String),
     Downloaded(Result<tapedeck_core::Job, String>),
     Radio(String),
+    /// Tagged with the `play_seq` it was asked at.
     RadioLoaded(u64, Result<Vec<Track>, String>),
     Hide(Track),
     AutoplayLoaded(u64, u64, Result<Vec<Track>, String>),
@@ -464,7 +465,7 @@ pub enum Message {
     PastePrompt,
     Pasted(Option<String>),
     SpotifyLoaded(String, Result<SpotifyImport, String>),
-    /// The song behind a pasted YouTube Music link.
+    /// The song behind a pasted YouTube Music link, tagged with the `play_seq` it was asked at.
     LinkTrack(u64, Result<Track, String>),
     Key(keyboard::Event, bool),
     ToastExpired(u64),
@@ -965,6 +966,9 @@ pub struct App {
     pub following: Option<String>,
     /// A user command invalidates any pending link lookup, even through a keyboard shortcut.
     pub playback_intent: u64,
+    /// Counts what is chosen to play, and every pause. A radio or a link's song that was asked for before the last of them
+    /// comes too late: it must not start over a newer choice.
+    pub(crate) play_seq: u64,
     /// The backend can pick a speaker (the desktop app; a browser can't): show the speaker button.
     pub speaker_picker: bool,
     /// The speaker menu is open with these speakers.
@@ -1391,6 +1395,7 @@ impl App {
             backrooms: None,
             following: None,
             playback_intent: 0,
+            play_seq: 0,
             speaker_picker: false,
             speakers: None,
             sleep_menu: false,
@@ -2830,9 +2835,9 @@ impl App {
             Action::PlayLink => match self.palette.link.clone() {
                 Some(YtLink::Song(id)) => {
                     self.close_palette();
-                    let session = self.session_gen;
-                    let c = self.client.clone();
-                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(session, r))
+                    self.play_seq += 1;
+                    let (c, seq) = (self.client.clone(), self.play_seq);
+                    Task::perform(async move { c.track(&id).await.map_err(err) }, move |r| Message::LinkTrack(seq, r))
                 }
                 _ => Task::none(),
             },
@@ -2935,6 +2940,7 @@ impl App {
 
     /// Quiet on this device only: others in a jam play on, and Play joins them again.
     fn pause_here(&mut self) {
+        self.play_seq += 1;
         self.audio.pause();
         self.queue.on_pause();
         self.jam_hold();
@@ -2950,6 +2956,10 @@ impl App {
         }
         if self.offline.is_some() && needs_server(&message) {
             return Task::none();
+        }
+        // Here, because in a jam these two go to the server. Lists count in `start_list`, other pauses in `pause_here`.
+        if matches!(message, Message::QueueJump(_)) || (matches!(message, Message::TogglePlay) && self.audio.is_playing()) {
+            self.play_seq += 1;
         }
         if let Some(t) = self.jam_takes(&message) {
             return t;
@@ -3049,6 +3059,7 @@ impl App {
                 self.import_session += 1;
                 self.session_gen += 1;
                 self.search_seq += 1;
+                self.play_seq += 1;
                 self.import = Load::Idle;
                 self.import_note = None;
                 self.import_skipped.clear();
@@ -3268,7 +3279,7 @@ impl App {
                     }
                 }
             }
-            Message::LinkTrack(session, _) if session != self.session_gen => Task::none(),
+            Message::LinkTrack(seq, _) if seq != self.play_seq => Task::none(),
             Message::LinkTrack(_, r) => match r {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
@@ -4452,11 +4463,11 @@ impl App {
                 Err(e) => self.toast(format!("Download failed: {e}")),
             },
             Message::Radio(v) => {
-                let session = self.session_gen;
-                let c = self.client.clone();
-                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(session, r))
+                self.play_seq += 1;
+                let (c, seq) = (self.client.clone(), self.play_seq);
+                Task::perform(async move { c.radio(&v).await.map_err(err) }, move |r| Message::RadioLoaded(seq, r))
             }
-            Message::RadioLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::RadioLoaded(seq, _) if seq != self.play_seq => Task::none(),
             Message::RadioLoaded(_, r) => match r {
                 Ok(list) if !list.is_empty() => {
                     self.playing_from = Some("Radio".to_owned());
@@ -6793,7 +6804,7 @@ mod tests {
         let now = |app: &App| app.queue.current().and_then(|t| t.video_id.clone()).unwrap_or_default();
         let ask = |app: &mut App| {
             let _ = app.update(Message::Radio("a".into()));
-            app.session_gen
+            app.play_seq
         };
         let radio = |app: &mut App, asked| app.update(Message::RadioLoaded(asked, Ok(vec![song("r1", "c"), song("r2", "c")]))).units();
         for (choice, plays, paused) in [
@@ -6835,7 +6846,7 @@ mod tests {
         let _ = app.update(Message::SearchInput("https://music.youtube.com/watch?v=dQw4w9WgXcQ".into()));
         for (meanwhile, plays) in [(None, "dQw4w9WgXcQ"), (Some(song("x", "c")), "x")] {
             assert_eq!(app.act(PItem::Link, Action::PlayLink).units(), 1);
-            let asked = app.session_gen;
+            let asked = app.play_seq;
             if let Some(t) = meanwhile {
                 let _ = app.update(Message::PlayList(vec![t], 0));
             }

@@ -191,6 +191,12 @@ impl SessionStore for Keychain {
     fn save_spatial(&self, on: bool) {
         save_switch("spatial_audio", on);
     }
+    fn autoplay(&self) -> bool {
+        support_file("autoplay").and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "0")
+    }
+    fn save_autoplay(&self, on: bool) {
+        save_switch("autoplay", on);
+    }
     fn save_shortcuts_shown(&self) {
         if quiet_mode() {
             return;

@@ -82,6 +82,11 @@ pub trait SessionStore {
         false
     }
     fn save_include_videos(&self, _: bool) {}
+    /// Whether Autoplay goes on when the queue ends (it does the first time).
+    fn autoplay(&self) -> bool {
+        true
+    }
+    fn save_autoplay(&self, _: bool) {}
     /// Whether headphones with Spatial Audio may use it.
     fn spatial(&self) -> bool {
         false
@@ -1148,8 +1153,9 @@ pub struct App {
     /// When the app started (skeleton pulse phase).
     pub(crate) started: Instant,
     pub(crate) position: f64,
-    /// Where the seek rail is held while dragging; the audio seeks there on release.
-    seek_drag: Option<f64>,
+    /// Where the seek rail is held while dragging, and the song (video id) that played when the drag began. The audio seeks
+    /// there on release, if that song still plays.
+    seek_drag: Option<(Option<String>, f64)>,
     pub(crate) volume: f32,
     volume_seq: u64,
     muted_from: Option<f32>,
@@ -1414,6 +1420,7 @@ impl App {
         let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
         let mut queue = Queue::default();
         queue.set_repeat(store.repeat());
+        queue.set_autoplay(store.autoplay());
         let mut audio = audio;
         audio.set_volume(volume);
         if let Some(speaker) = store.output_device() {
@@ -1901,7 +1908,12 @@ impl App {
 
     /// The position the seek rail and time show: where it is dragged, else where audio is.
     pub(crate) fn shown_position(&self) -> f64 {
-        self.seek_drag.unwrap_or(self.position)
+        self.dragged_to().unwrap_or(self.position)
+    }
+
+    fn dragged_to(&self) -> Option<f64> {
+        let playing = self.queue.current().and_then(|t| t.video_id.as_ref());
+        self.seek_drag.as_ref().filter(|(song, _)| song.as_ref() == playing).map(|(_, s)| *s)
     }
 
     pub fn feed(&self) -> Option<&Feed> {
@@ -1937,9 +1949,20 @@ impl App {
 
     pub(crate) fn seek_here(&mut self, s: f64) {
         self.held_at_end = false;
-        self.seek_drag = None;
         self.audio.seek(s);
         self.position = s;
+    }
+
+    /// The song never made a sound: its stream could not be loaded. The backend calls that finished too.
+    fn failed_to_start(&self) -> bool {
+        !self.reported_playing && self.audio.error().is_some()
+    }
+
+    /// The music stopped because the last song ended, and Play has nothing to go on to. When the sleep timer stopped it, Autoplay
+    /// was not asked at the end: Play does that.
+    fn queue_over(&self) -> bool {
+        let ended = if self.held_at_end { !self.queue.autoplay() } else { self.audio.is_finished() };
+        ended && !self.audio.is_playing() && !self.failed_to_start() && self.queue.is_last()
     }
 
     pub(crate) fn play_state(&mut self, on: bool) {
@@ -2515,6 +2538,11 @@ impl App {
                     self.held_at_end = false;
                     // A new try: an old failure of this song must not keep its next failure quiet.
                     self.row_errors.remove(&video_id);
+                    // Retry would load this song, not the one the toast is about.
+                    if matches!(self.toast_retry, Some(Message::RetryPlay)) {
+                        self.toast = None;
+                        self.toast_retry = None;
+                    }
                     self.preloaded_next = None;
                     let t0 = Instant::now();
                     self.audio.load(&self.client.stream_url(&video_id));
@@ -3157,10 +3185,11 @@ impl App {
                 }
                 self.audio.set_volume(self.volume);
                 self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
-                // The repeat choice is the person's, not the account's: it stays.
-                let repeat = self.queue.repeat();
+                // The repeat and Autoplay choices are the person's, not the account's: they stay.
+                let (repeat, autoplay) = (self.queue.repeat(), self.queue.autoplay());
                 self.queue = Queue::default();
                 self.queue.set_repeat(repeat);
+                self.queue.set_autoplay(autoplay);
                 self.position = 0.0;
                 self.history.clear();
                 self.forward.clear();
@@ -3755,6 +3784,7 @@ impl App {
                 Task::none()
             }
             Message::Autoplay(on) => {
+                self.store.save_autoplay(on);
                 let fx = self.queue.set_autoplay(on);
                 self.run(fx)
             }
@@ -3765,11 +3795,16 @@ impl App {
             Message::Prev => match self.queue.prev(self.position) {
                 Some(fx) => self.run(fx),
                 None => {
-                    self.held_at_end = false;
-                    self.audio.seek(0.0);
+                    self.seek_here(0.0);
                     Task::none()
                 }
             },
+            // Its decoder is gone: only loading it again can play it.
+            Message::TogglePlay if self.failed_to_start() && !self.audio.is_playing() => self.update(Message::RetryPlay),
+            Message::TogglePlay if self.queue_over() => {
+                let fx = self.queue.replay();
+                self.run(fx)
+            }
             Message::TogglePlay if self.held_at_end && !self.audio.is_playing() => {
                 // Stopped by the sleep timer at the end of a song: Play goes on to the next one.
                 self.held_at_end = false;
@@ -3798,13 +3833,17 @@ impl App {
                 Task::none()
             }
             Message::SeekDrag(s) => {
-                self.seek_drag = Some(s);
+                match &mut self.seek_drag {
+                    Some((_, at)) => *at = s,
+                    None => self.seek_drag = Some((self.queue.current().and_then(|t| t.video_id.clone()), s)),
+                }
                 Task::none()
             }
-            Message::SeekRelease => match self.seek_drag.take() {
-                Some(s) => self.update(Message::Seek(s)),
-                None => Task::none(),
-            },
+            Message::SeekRelease => {
+                let to = self.dragged_to();
+                self.seek_drag = None;
+                to.map_or_else(Task::none, |s| self.update(Message::Seek(s)))
+            }
             Message::SpeakerMenu(open) => {
                 self.sleep_menu = false;
                 self.speakers = open.then(|| self.audio.output_devices());
@@ -4693,7 +4732,7 @@ impl App {
             Message::WindowZoom => window::latest().and_then(window::toggle_maximize),
             Message::PlayMixCard(si) => {
                 let Some(title) = self.feed.ready().and_then(|f| f.shelves.get(si)).map(|s| s.title.clone()) else { return Task::none() };
-                if self.playing_from.as_ref() == Some(&title) && self.queue.current().is_some() {
+                if self.playing_from.as_ref() == Some(&title) && self.queue.current().is_some() && !self.queue_over() {
                     return self.update(Message::TogglePlay);
                 }
                 self.update(Message::PlayShelf(si, 0))
@@ -4762,7 +4801,8 @@ impl App {
                 Err(e) => self.toast(format!("Couldn't make the picture: {e}")),
             },
             Message::PagePlay => {
-                if self.page_plays() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
+                // Once the list has ended this button starts it again, not only its last song.
+                if self.page_plays() && !self.queue_over() { self.update(Message::TogglePlay) } else { self.update(Message::PlayRow(0)) }
             }
             Message::Hover(h) => {
                 self.hover = Some(h);
@@ -4902,13 +4942,10 @@ impl App {
             Message::RetryPlay => {
                 self.toast = None;
                 self.toast_retry = None;
-                let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) else { return Task::none() };
-                self.row_errors.remove(&v);
                 self.jam_unhold();
-                self.audio.load(&self.client.stream_url(&v));
-                self.position = 0.0;
-                self.reported_playing = false;
-                Task::none()
+                // A new listen: a song that broke off has its end behind it already.
+                let fx = self.queue.replay();
+                self.run(fx)
             }
             Message::OfflineTick(now) => match self.offline {
                 Some(o) if !o.checking && now >= o.next => self.check_health_now(),
@@ -5673,7 +5710,7 @@ impl App {
         // started, so it is not a play: it stays current with its red row and Retry, instead of logging "finish" and
         // starting the next song, which fails the same way while the server is refused (2026-12-12: ~110 songs at
         // ~3 a second). A song that breaks after it started still moves on, as before.
-        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let failed_to_start = self.failed_to_start();
         let finished = self.audio.is_finished() && !failed_to_start;
         // Sleep timer: a timed one fades, then pauses; "end of song" pauses when the song ends. Either way
         // the queue is not moved on when it ends there: the next song (or Autoplay) waits for Play.
@@ -5701,9 +5738,15 @@ impl App {
             return Task::batch([self.run(fx), ended]);
         }
         self.jam_tick();
-        let moved_on = finished && !self.held_at_end && self.following.is_none();
+        // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
+        let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none();
         if moved_on {
-            fx.extend(self.queue.on_ended());
+            let mut ended = self.queue.on_ended();
+            // A song that broke off was not heard to its end (one that was heard to 90 % said so above).
+            if self.audio.error().is_some() {
+                ended.retain(|e| !matches!(e, Effect::Report(_, tapedeck_core::Event::Finish)));
+            }
+            fx.extend(ended);
         }
         // Lyric line change starts its 180 ms highlight.
         if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
@@ -5728,6 +5771,10 @@ impl App {
                 None => self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg),
             };
             if new {
+                // Silent, so shown as paused: Play then tries it again. In a jam Play and Pause are everybody's.
+                if failed_to_start && self.social.jam.is_none() {
+                    self.audio.pause();
+                }
                 return Task::batch([self.run(fx), tip, self.error_toast(msg, Message::RetryPlay)]);
             }
         }
@@ -6209,7 +6256,7 @@ impl App {
         if !self.audio.is_playing() {
             return Some(1000);
         }
-        let failed_to_start = !self.reported_playing && self.audio.error().is_some();
+        let failed_to_start = self.failed_to_start();
         let waiting_autoplay = self.audio.is_finished() && self.queue.is_fetching();
         let dur = self.duration();
         let near_end = !failed_to_start
@@ -6514,6 +6561,9 @@ mod tests {
         /// The repeat mode saved before this run, and every mode saved during it.
         repeat: Repeat,
         repeat_saved: Rc<RefCell<Vec<Repeat>>>,
+        /// Autoplay was switched off before this run, and every switch saved during it.
+        autoplay_off: bool,
+        autoplay_saved: Rc<RefCell<Vec<bool>>>,
     }
 
     impl SessionStore for Store {
@@ -6534,6 +6584,12 @@ mod tests {
         }
         fn save_repeat(&self, r: Repeat) {
             self.repeat_saved.borrow_mut().push(r);
+        }
+        fn autoplay(&self) -> bool {
+            !self.autoplay_off
+        }
+        fn save_autoplay(&self, on: bool) {
+            self.autoplay_saved.borrow_mut().push(on);
         }
         fn output_device(&self) -> Option<String> {
             self.speaker.borrow().clone()
@@ -6762,6 +6818,34 @@ mod tests {
         assert!(!calls.borrow().paused);
     }
 
+    /// The same when Autoplay was not asked yet, as after Clear queue: Play asks it and goes on to its pick, also on the page of
+    /// the list. The song starts again only when no pick came.
+    #[test]
+    fn play_after_a_sleep_on_the_last_song_asks_autoplay() {
+        for (button, found) in [(Message::TogglePlay, true), (Message::PagePlay, true), (Message::TogglePlay, false)] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+            let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+            let _ = app.update(Message::PagePlay);
+            let _ = app.update(Message::QueueClear);
+            let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+            play_to_the_end(&mut app, &calls);
+            assert!(calls.borrow().paused && !app.queue.is_fetching());
+            let loads = calls.borrow().loads;
+            let _ = app.update(button.clone());
+            assert!(calls.borrow().loads == loads && app.queue.is_fetching(), "{button:?} did not ask Autoplay");
+            let g = app.queue.generation();
+            let answer = if found { Ok(vec![song("auto1", "c")]) } else { Err("server said 502".into()) };
+            let _ = app.update(Message::AutoplayLoaded(0, g, answer));
+            if !found {
+                assert!(calls.borrow().paused);
+                let _ = app.update(button.clone());
+            }
+            assert_eq!((calls.borrow().loads, app.queue.current_index()), (loads + 1, Some(usize::from(found))), "{button:?}");
+            assert!(!calls.borrow().paused);
+        }
+    }
+
     /// A Library, Likes, History or Profile answer asked for before Sign Out lands after it: it belongs to the
     /// account that left and must not show (or be cached) for whoever signs in next.
     #[test]
@@ -6890,6 +6974,132 @@ mod tests {
         let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
         assert_eq!(calls.borrow().loads, loads, "handoff pause must stop Autoplay pick from starting");
         assert!(calls.borrow().paused);
+    }
+
+    /// The song plays to its end. The native backend says "finished" from there until the next load or seek, also while
+    /// paused.
+    fn play_to_the_end(app: &mut App, calls: &Rc<RefCell<Calls>>) {
+        calls.borrow_mut().pos = 199.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        calls.borrow_mut().finished = true;
+        let _ = app.update(Message::Tick(Instant::now()));
+    }
+
+    /// The last song ended and Autoplay is still looking. Pause, or headphones taken off, wins: the pick waits for Play.
+    #[test]
+    fn a_pause_after_the_last_song_ended_keeps_autoplays_pick_from_starting() {
+        for lost in [false, true] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+            play_to_the_end(&mut app, &calls);
+            assert!(app.queue.is_fetching());
+            if lost {
+                let mut c = calls.borrow_mut();
+                (c.paused, c.lost) = (true, Some("AirPods Pro".into()));
+            } else {
+                let _ = app.update(Message::Pause);
+            }
+            // The poll goes on while paused (the first one is where the app hears of the headphones).
+            for _ in 0..2 {
+                let _ = app.update(Message::Tick(Instant::now()));
+            }
+            let loads = calls.borrow().loads;
+            let g = app.queue.generation();
+            let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("auto1", "c")])));
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert_eq!(calls.borrow().loads, loads, "a song started while paused (headphones lost: {lost})");
+            assert!(calls.borrow().paused);
+            assert_eq!(app.queue.tracks().len(), 2, "the pick is still queued");
+            let _ = app.update(Message::TogglePlay);
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(1), loads + 1), "Play goes on to it");
+            assert!(!calls.borrow().paused);
+        }
+    }
+
+    /// Autoplay could not be reached at the end of the queue: the app stops, and asks no more until somebody presses
+    /// something. Music starting hours later, when the server is back, is nobody's wish.
+    #[test]
+    fn a_failed_autoplay_at_the_end_is_not_asked_again_by_itself() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Err("server said 502".into())));
+        play_to_the_end(&mut app, &calls);
+        assert!(app.queue.is_fetching(), "the end of the queue asks once more");
+        let _ = app.update(Message::AutoplayLoaded(0, g, Err("server said 502".into())));
+        assert!(calls.borrow().paused, "nothing to play: paused");
+        for _ in 0..3 {
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(!app.queue.is_fetching(), "asked Autoplay again although nobody pressed anything");
+        }
+    }
+
+    /// The queue ended and the app is paused: adding a song or switching Repeat on starts nothing.
+    #[test]
+    fn an_ended_queue_starts_again_only_with_play() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        play_to_the_end(&mut app, &calls);
+        assert!(calls.borrow().paused);
+        let loads = calls.borrow().loads;
+        for m in [Message::Enqueue(song("v2", "c"), false), Message::CycleRepeat] {
+            let _ = app.update(m.clone());
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert_eq!(calls.borrow().loads, loads, "{m:?} started a song");
+            assert!(calls.borrow().paused);
+        }
+        let _ = app.update(Message::TogglePlay);
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!((app.queue.current_index(), calls.borrow().loads), (Some(1), loads + 1), "Play goes on to the added song");
+    }
+
+    /// The queue ended with nothing to follow. Play starts the last song again; the button of the album or the mix that
+    /// ended starts all of it again.
+    #[test]
+    fn play_works_again_after_the_queue_ended() {
+        for (button, want) in [(Message::TogglePlay, 19), (Message::PagePlay, 0), (Message::PlayMixCard(1), 0)] {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::Autoplay(false));
+            if let Message::PlayMixCard(_) = button {
+                let _ = app.update(Message::FeedLoaded(0, 1, Ok(feed())));
+                let _ = app.update(button.clone());
+            } else {
+                let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+                let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+                let _ = app.update(Message::PagePlay);
+            }
+            let _ = app.update(Message::QueueJump(app.queue.tracks().len() - 1));
+            play_to_the_end(&mut app, &calls);
+            assert!(calls.borrow().paused, "the queue ended");
+            let loads = calls.borrow().loads;
+            let _ = app.update(button.clone());
+            assert_eq!((calls.borrow().loads, app.queue.current_index()), (loads + 1, Some(want)), "{button:?}");
+            assert!(!calls.borrow().paused);
+        }
+        // Autoplay is on, but its lookups failed: the same, and it is asked again for what comes after.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        play_to_the_end(&mut app, &calls);
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Err("server said 502".into())));
+        assert!(calls.borrow().paused);
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!((calls.borrow().loads, calls.borrow().paused), (loads + 1, false));
+        assert!(app.queue.is_fetching());
+        // The sleep timer stopped at the end of the last song. A change of speaker meanwhile makes the backend say
+        // "not finished" again; the song is over all the same.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        play_to_the_end(&mut app, &calls);
+        calls.borrow_mut().finished = false;
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!((calls.borrow().loads, calls.borrow().paused), (loads + 1, false));
     }
 
     #[test]
@@ -7028,6 +7238,22 @@ mod tests {
         assert!(!calls.borrow().paused);
     }
 
+    /// Previous twice in a row: to the start of this song, then to the song before, also when no tick comes between the presses
+    /// (one comes every 250 ms, and once a second while paused).
+    #[test]
+    fn previous_twice_in_a_row_goes_to_the_song_before() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c"), song("v2", "c")], 1));
+        calls.borrow_mut().pos = 100.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.update(Message::Prev);
+        assert_eq!(calls.borrow().seeks, [0.0], "the first press starts the song over");
+        assert_eq!(app.queue.current_index(), Some(1));
+        assert_eq!(app.position, 0.0, "the seek bar goes back at once");
+        let _ = app.update(Message::Prev);
+        assert_eq!(app.queue.current_index(), Some(0));
+    }
+
     #[test]
     fn sleep_timer_needs_something_playing_and_closes_the_menu() {
         let (mut app, _) = test_app();
@@ -7057,6 +7283,21 @@ mod tests {
         assert_eq!(app.queue.repeat(), Repeat::One);
         let _ = app.update(Message::SignOut);
         assert_eq!(app.queue.repeat(), Repeat::One);
+    }
+
+    #[test]
+    fn the_autoplay_switch_is_saved_and_restored() {
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let (mut app, _) = test_app_with(Store { autoplay_saved: saved.clone(), ..Default::default() });
+        for on in [false, true, false] {
+            let _ = app.update(Message::Autoplay(on));
+        }
+        assert_eq!(*saved.borrow(), [false, true, false]);
+        // Off stays off in the next launch, and after signing out.
+        let (mut app, _) = test_app_with(Store { autoplay_off: true, ..Default::default() });
+        assert!(!app.queue.autoplay());
+        let _ = app.update(Message::SignOut);
+        assert!(!app.queue.autoplay());
     }
 
     #[test]
@@ -7891,6 +8132,48 @@ mod tests {
         assert_eq!(calls.borrow().seeks.len(), 1);
     }
 
+    /// The next song starts while the seek bar is held: the drag was for the song before, so letting go leaves this one alone.
+    #[test]
+    fn a_seek_drag_ends_with_its_song() {
+        use crate::social::Msg as So;
+        for (jam, moves_on) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut app, calls) = test_app();
+            if jam {
+                let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+            } else {
+                let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c")], 0));
+            }
+            let _ = app.update(crate::widgets::seek_moved(130.0));
+            assert_eq!(app.shown_position(), 130.0);
+            if jam {
+                let _ = app.update(so(So::Polled("jam-1".into(), Ok(jam_state(2, 1, false, 0.0)))));
+            } else {
+                play_to_the_end(&mut app, &calls);
+            }
+            assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+            // The pointer may still move before the button comes up.
+            if moves_on {
+                let _ = app.update(crate::widgets::seek_moved(131.0));
+            }
+            assert_eq!(app.shown_position(), app.position, "the bar shows the song that plays");
+            let seeks = calls.borrow().seeks.clone();
+            let asked = app.update(Message::SeekRelease).units();
+            assert_eq!((&calls.borrow().seeks, asked), (&seeks, 0), "the next song jumped (jam: {jam}, moved: {moves_on})");
+            // The next drag works as ever.
+            let _ = app.update(crate::widgets::seek_moved(20.0));
+            let _ = app.update(Message::SeekRelease);
+            assert_eq!(calls.borrow().seeks.last(), Some(&20.0));
+        }
+        // Repeat One starts the same song again: going back to that place is still what the hand is doing.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "c")], 0));
+        app.queue.set_repeat(Repeat::One);
+        let _ = app.update(crate::widgets::seek_moved(130.0));
+        play_to_the_end(&mut app, &calls);
+        let _ = app.update(Message::SeekRelease);
+        assert_eq!(calls.borrow().seeks, [130.0]);
+    }
+
     #[test]
     fn row_menus_act_on_their_row() {
         let (mut app, _) = test_app();
@@ -7908,6 +8191,19 @@ mod tests {
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Removed 2 files"));
         let _ = app.update(Message::Undone(Err("server said 409".into())));
         assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
+    }
+
+    /// Play next on a song Autoplay had picked makes it the listener's: the Queue page keeps it and the rest of the list under
+    /// "Next up", with their count, handles and Clear queue.
+    #[test]
+    fn play_next_on_an_autoplay_pick_keeps_the_list_under_next_up() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "c"), song("b", "c"), song("c", "c")], 0));
+        let g = app.queue.generation();
+        let _ = app.update(Message::AutoplayLoaded(0, g, Ok(vec![song("p1", "c"), song("p2", "c")])));
+        assert_eq!(app.manual_upcoming(), 2);
+        let _ = app.update(Message::Enqueue(song("p2", "c"), true));
+        assert_eq!(app.manual_upcoming(), 3, "p2, b and c");
     }
 
     fn search_result() -> SearchAll {
@@ -8758,6 +9054,67 @@ mod tests {
         assert!(app.toast_retry.is_some(), "a second failure of the same song said nothing");
     }
 
+    /// A song that can't load is not playing: the buttons, the media panel and headsets get Play, and that tries it again,
+    /// also long after the toast with Retry went.
+    #[test]
+    fn play_tries_a_song_that_failed_to_load_again() {
+        use crate::social::Msg as So;
+        let fail = |app: &mut App, calls: &Rc<RefCell<Calls>>| {
+            {
+                let mut c = calls.borrow_mut();
+                c.error = Some("server said 502".into());
+                c.finished = true;
+            }
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(app.toast_retry.is_some());
+            let _ = app.update(Message::ToastClose);
+        };
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("bad", "c"), song("next", "c")], 0));
+        fail(&mut app, &calls);
+        assert!(!app.audio_playing(), "a song that never loaded is shown as playing");
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::TogglePlay);
+        assert_eq!(calls.borrow().loads, loads + 1, "Play did not load the failed song again");
+        assert!(app.audio_playing());
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("bad"));
+        // The album's button tries it too, also when nothing follows it: the album has not ended.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        let _ = app.update(Message::AlbumLoaded(0, Ok(album())));
+        let _ = app.update(Message::PlayRow(19));
+        fail(&mut app, &calls);
+        let loads = calls.borrow().loads;
+        let _ = app.update(Message::PagePlay);
+        assert_eq!((calls.borrow().loads, app.queue.current_index()), (loads + 1, Some(19)));
+        // In a jam that button plays and pauses for everyone, so it goes on showing what the jam does.
+        let (mut app, calls) = test_app();
+        let _ = app.update(so(So::Entered(false, Ok(jam_state(1, 0, false, 1_000.0)))));
+        fail(&mut app, &calls);
+        assert!(app.audio_playing());
+    }
+
+    /// Retry in the toast loads the song that is on. Once that is another song than the one that failed, the toast goes.
+    #[test]
+    fn the_retry_of_a_failed_song_goes_when_another_one_plays() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("bad", "c"), song("next", "c"), song("last", "c")], 0));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("server said 502".into());
+            c.finished = true;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(app.toast_retry.is_some());
+        let _ = app.update(Message::Next);
+        assert!(app.toast.is_none() && app.toast_retry.is_none(), "Retry would start the next song over");
+        // A Retry of something else stays.
+        let _ = app.error_toast("Not saved".into(), Message::NotForMe(Box::new(song("x", "c"))));
+        let _ = app.update(Message::Next);
+        assert!(app.toast_retry.is_some());
+    }
+
     /// A song that breaks after it started playing still moves on to the next one, as before.
     #[test]
     fn a_song_that_breaks_after_it_started_moves_on() {
@@ -8775,6 +9132,51 @@ mod tests {
         assert_eq!(calls.borrow().loads, loads + 1, "stuck on a song that had played");
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v2"));
         assert!(!app.row_errors.contains_key("v2"), "the next song was blamed for the last one's error");
+    }
+
+    /// It was not heard to the end, though: no "finish" is sent. A tick's requests can only be counted, and a clean end makes
+    /// one more.
+    #[test]
+    fn a_song_that_breaks_in_the_middle_is_not_finished() {
+        let sent = |error: Option<&str>| {
+            let (mut app, calls) = test_app();
+            let _ = app.update(Message::PlayList((0..6).map(|i| song(&format!("v{i}"), "c")).collect(), 0));
+            calls.borrow_mut().pos = 10.0; // of 200
+            let _ = app.update(Message::Tick(Instant::now()));
+            {
+                let mut c = calls.borrow_mut();
+                c.error = error.map(str::to_owned);
+                c.finished = true;
+            }
+            let sent = app.update(Message::Tick(Instant::now())).units();
+            assert_eq!(app.queue.current_index(), Some(1), "moves on either way");
+            sent
+        };
+        assert_eq!(sent(Some("stream error: connection lost: server said 502")) + 1, sent(None));
+    }
+
+    /// Retry on a last song that broke off is a new listen, with its own "play" and "finish".
+    #[test]
+    fn retry_of_a_song_that_broke_off_is_a_new_listen() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        calls.borrow_mut().pos = 40.0; // of 200
+        let _ = app.update(Message::Tick(Instant::now()));
+        {
+            let mut c = calls.borrow_mut();
+            c.error = Some("stream error: connection lost: server said 502".into());
+            c.finished = true;
+        }
+        // The first tick ends the queue, the next one says why it is silent.
+        for _ in 0..2 {
+            let _ = app.update(Message::Tick(Instant::now()));
+        }
+        assert!(matches!(app.toast_retry, Some(Message::RetryPlay)));
+        let _ = app.update(Message::RetryPlay);
+        assert_eq!((calls.borrow().loads, calls.borrow().paused), (2, false));
+        assert!(matches!(app.queue.on_playing()[..], [Effect::Report(_, tapedeck_core::Event::Play)]));
+        assert!(matches!(app.queue.on_progress(190.0, 200.0)[..], [Effect::Report(_, tapedeck_core::Event::Finish)]));
     }
 
     #[test]

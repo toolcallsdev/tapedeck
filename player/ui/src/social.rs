@@ -69,6 +69,13 @@ impl Jam {
 const JAM_ADD: usize = 200;
 const JAM_BEFORE: usize = 5;
 
+/// The songs a new jam starts with, and which of them is playing. (Everything in the queue has a video id.)
+fn jam_start(queue: &[Track], playing: Option<usize>) -> (Vec<Track>, usize) {
+    let index = playing.unwrap_or(0);
+    let from = index.saturating_sub(JAM_BEFORE);
+    (queue.iter().skip(from).take(JAM_ADD).cloned().collect(), index - from)
+}
+
 /// A report that a song ended is repeated after this long when the jam has not moved on.
 const ENDED_AGAIN: Duration = Duration::from_secs(5);
 
@@ -632,11 +639,7 @@ impl App {
                 if self.social.jam.is_some() || std::mem::replace(&mut self.social.busy, true) {
                     return Task::none();
                 }
-                let songs: Vec<Track> = self.queue_tracks().iter().filter(|t| t.video_id.is_some()).cloned().collect();
-                let playing = self.current_track().and_then(|t| t.video_id.clone());
-                let index = playing.and_then(|v| songs.iter().position(|t| t.video_id.as_ref() == Some(&v))).unwrap_or(0);
-                let from = index.saturating_sub(JAM_BEFORE);
-                let (songs, index): (Vec<Track>, _) = (songs.into_iter().skip(from).take(JAM_ADD).collect(), index - from);
+                let (songs, index) = jam_start(self.queue_tracks(), self.current_index());
                 let (at, paused) = (self.position() * 1000.0, !self.audio_playing());
                 Task::perform(async move { c.start_jam(&songs, index, at, paused).await.map_err(words) }, move |r| back(s_, Msg::Entered(true, r)))
             }
@@ -765,6 +768,19 @@ mod tests {
         for no in ["https://thebackrooms.app/listen/bob/K7QMZ2XH4PNA", "https://thebackrooms.app/listen/jam/short", "https://music.youtube.com/playlist?list=PL1", "http://h/#/shared/", "http://h/#/library/x", "jam"] {
             assert_eq!(link(no), None, "{no}");
         }
+    }
+
+    /// A list may hold a song twice: the jam goes on from the copy that plays, not from the first one.
+    #[test]
+    fn a_jam_starts_at_the_copy_that_plays() {
+        let song = |i: usize| Track { video_id: Some(if i == 39 { "v2".into() } else { format!("v{i}") }), ..Default::default() };
+        let queue: Vec<Track> = (0..50).map(song).collect();
+        for (playing, first) in [(39, "v34"), (2, "v0")] {
+            let (songs, index) = jam_start(&queue, Some(playing));
+            let ids: Vec<&str> = songs.iter().filter_map(|t| t.video_id.as_deref()).collect();
+            assert_eq!((ids[0], ids[index], ids[index + 1]), (first, "v2", format!("v{}", playing + 1).as_str()));
+        }
+        assert_eq!(jam_start(&[], None).1, 0);
     }
 
     #[test]

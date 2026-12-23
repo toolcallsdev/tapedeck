@@ -580,3 +580,19 @@ fn every_page_comes_to_rest() {
         }
     }
 }
+
+/// The server cuts every import at 1,000 songs. Only a Spotify playlist may be explained with Spotify's own limit.
+#[test]
+fn a_long_youtube_playlist_is_not_blamed_on_spotify() {
+    const SPOTIFY_LIMIT: &str = "Spotify shows only the first 100 songs to apps without an account.";
+    for (source, says_spotify) in [("spotify", true), ("youtube", false)] {
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::Imported(0, LINK.into(), None, Ok(started("td-1", 1000, true))));
+        let list = MyPlaylist { source: Some(source.into()), ..my_list("td-1", "ready", 3, 0) };
+        let loaded = page(&d.app, "td-1", Ok(list));
+        let _ = d.app.update(loaded);
+        d.frame();
+        assert_eq!(!d.find(SPOTIFY_LIMIT).is_empty(), says_spotify, "{source}");
+        assert_eq!(!d.find("Tapedeck imports only the first 1,000 songs of a playlist.").is_empty(), !says_spotify, "{source}");
+    }
+}

@@ -576,10 +576,13 @@ mod tests {
         assert_eq!(src("spotify:album:1A2GTWGtFfWp7KSQTwWOyo"), Some(Source::Spotify));
         assert_eq!(src("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"), Some(Source::Apple));
         assert_eq!(src("https://music.apple.com/gb/album/currents/1440838039?i=1"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/us/playlist/pl.u-AbCdEf123"), Some(Source::Apple));
+        assert_eq!(src("https://music.apple.com/US/playlist/my-mix/pl.u-AbCdEf123?l=en"), Some(Source::Apple));
         // Songs, other pages and words are not playlists.
         assert_eq!(src("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M"), None);
         assert_eq!(src("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM"), None);
         assert_eq!(src("https://music.apple.com/us/artist/tame-impala/462715"), None);
+        assert_eq!(src("https://music.apple.com/us/playlist/?l=en"), None);
         assert_eq!(src("today's hits"), None);
     }
 

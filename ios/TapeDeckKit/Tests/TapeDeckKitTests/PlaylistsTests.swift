@@ -119,6 +119,10 @@ final class PlaylistTextTests: XCTestCase {
         XCTAssertEqual(done.notes(started: nil, missedOpen: false), [.missed(2)])
         XCTAssertEqual(done.notes(started: nil, missedOpen: true), [.missed(2), .missedLine(0), .missedLine(1)])
 
+        // Only Spotify's cut is explained with Spotify's limit.
+        let long = ImportStarted(id: "td-1", name: "Big", source: "youtube", total: 1000, truncated: true)
+        XCTAssertFalse(done.notes(started: long, missedOpen: false).contains(.truncated) && PlaylistText.truncated.contains("Spotify"))
+
         XCTAssertEqual(MyPlaylist(id: "td-2", name: "x", state: "failed").notes(started: nil, missedOpen: false), [.failed])
         XCTAssertEqual(MyPlaylist(id: "td-3", name: "New playlist").notes(started: nil, missedOpen: false), [.empty])
     }
@@ -348,12 +352,18 @@ private func message(_ body: () throws -> Upload) -> String {
 final class ExportTests: XCTestCase {
     override func tearDown() { removeScratch() }
 
-    func testAFolderSendsLibraryFilesAndNeverHistoryOrVideos() throws {
+    func testAFolderSendsLibraryFilesWithSpotifysHistoryAndNeverOtherHistoryOrVideos() throws {
         let d = try scratch("folder")
         try write(#"{"playlists":[]}"#, d.appendingPathComponent("Spotify Account Data/Playlist1.json"))
         try write("[]", d.appendingPathComponent("Spotify Account Data/StreamingHistory_music_0.json"))
+        try write("[]", d.appendingPathComponent("Spotify Account Data/watch-history.json"))
         try write("x", d.appendingPathComponent("Spotify Account Data/clip.mp4"))
-        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#], zips: [:], skipped: []))
+        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#,
+                                                            "Spotify Account Data/StreamingHistory_music_0.json": "[]"], zips: [:], skipped: []))
+        // The lifetime history comes in a download of its own.
+        let only = try scratch("history")
+        try write("[]", only.appendingPathComponent("Streaming_History_Audio_2020_0.json"))
+        XCTAssertEqual(try Export.read([only]), .files(files: ["Streaming_History_Audio_2020_0.json": "[]"], zips: [:], skipped: []))
     }
 
     func testAZipIsStreamedFromDiskAndUtf16TextIsDecoded() throws {

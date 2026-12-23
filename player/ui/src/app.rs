@@ -8301,6 +8301,46 @@ mod tests {
         ImportStarted { id: id.into(), name: "Today's Top Hits".into(), source: Some("spotify".into()), state: "importing".into(), total, truncated }
     }
 
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A server on this computer that answers every request the same, and what it was asked: ("POST /api/…", body).
+    fn answering(status: &'static str, answer: serde_json::Value) -> (Client, Asked) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", server.local_addr().unwrap()), Some("t".into())).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let size = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                let mut body = vec![0; size.unwrap_or(0)];
+                reader.read_exact(&mut body).unwrap();
+                let line = head.lines().next().unwrap_or("").trim_end_matches(" HTTP/1.1").to_owned();
+                log.lock().unwrap().push((line, serde_json::from_slice(&body).unwrap_or_default()));
+                let said = answer.to_string();
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).unwrap();
+            }
+        });
+        (client, asked)
+    }
+
+    /// Run a Task as the app would: the first `n` messages it sends back.
+    fn run(task: Task<Message>, n: usize) -> Vec<Message> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else { return Vec::new() };
+        let sent = stream.filter_map(|a| async move {
+            match a {
+                iced_runtime::Action::Output(m) => Some(m),
+                _ => None,
+            }
+        });
+        iced::executor::Default::new().unwrap().block_on(sent.take(n).collect())
+    }
+
     /// The link `my_list` was imported from.
     const LINK: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M";
 
@@ -8411,19 +8451,52 @@ mod tests {
         assert_eq!(app.my_playlist.ready().map(|p| p.state.as_str()), Some("ready"));
     }
 
+    /// A stopped import is a playlist like any other: people rename it, share it and add songs. Retry has the server
+    /// fill up that one. A server that makes a new one instead (an older version) doesn't cost them the first.
     #[test]
-    fn a_failed_import_retries_in_place() {
+    fn retry_fills_up_the_stopped_import_and_deletes_nothing() {
+        for made in ["td-old", "td-new"] {
+            let (mut app, _) = test_app();
+            let answer = serde_json::json!({ "id": made, "name": "Leg day", "source": "spotify", "state": "importing", "total": 50 });
+            let (client, asked) = answering("201 Created", answer);
+            app.client = client;
+            let _ = app.update(Message::Go(Route::Library));
+            let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
+            let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
+            assert_eq!(app.playlist_notes(), [Note::Failed]);
+            let _ = app.view();
+            let retry = app.retry(app.open_playlist().unwrap()).expect("Retry is live");
+            let started = run(app.update(retry), 1).remove(0);
+            // The answers to the list and the page, then the toast's end.
+            let _ = run(app.update(started), 3);
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked[0], ("POST /api/my/playlists/import".to_owned(), serde_json::json!({ "link": LINK, "into": "td-old" })));
+            assert!(asked.iter().all(|(line, _)| !line.starts_with("DELETE")), "{asked:?}");
+            assert_eq!(app.route, Route::MyPlaylist(made.into()));
+            if made == "td-old" {
+                assert_eq!(app.playlist_notes(), [Note::Importing(3, Some(50))]);
+            }
+            let _ = app.update(Message::Back);
+            assert_eq!(app.route, if made == "td-old" { Route::Library } else { Route::MyPlaylist("td-old".into()) });
+        }
+    }
+
+    /// One import at a time: the refusal says what to do, and that is what the person has to read.
+    #[test]
+    fn a_refused_import_shows_the_servers_words() {
+        const SAID: &str = "A playlist is still importing. Wait for it to finish, then paste the next link.";
         let (mut app, _) = test_app();
-        let _ = app.update(Message::Go(Route::Library));
-        let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
-        let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
-        assert_eq!(app.playlist_notes(), [Note::Failed]);
-        let _ = app.view();
-        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 50, false))));
-        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
-        // Back skips the deleted playlist.
-        let _ = app.update(Message::Back);
-        assert_eq!(app.route, Route::Library);
+        app.client = answering("409 Conflict", serde_json::json!({ "error": SAID })).0;
+        let refused = run(app.update(Message::ImportLink(LINK.into(), None)), 1).remove(0);
+        let _ = app.update(refused);
+        assert!(toast_is(&app, &format!("Can't import that link: {SAID}")), "{:?}", app.toast);
+        // The first run keeps the link in its field, so it has its own words.
+        let _ = app.update(Message::Onboard(Ob::Start(Step::Playlists, false)));
+        app.onboarding.as_mut().unwrap().link = LINK.into();
+        let refused = run(app.update(Message::Onboard(Ob::Import)), 1).remove(0);
+        let _ = app.update(refused);
+        let import = &app.onboarding.as_ref().unwrap().import;
+        assert!(matches!(import, Some(Load::Failed(e)) if e.ends_with("then press Return again.")), "{import:?}");
     }
 
     #[test]
@@ -8688,9 +8761,9 @@ mod tests {
         assert!(app.update(Message::ImportLink(LINK.into(), None)).units() > 0);
     }
 
-    /// Review findings 1 and 5: Retry is busy while it runs, and the old playlist goes before the list reloads.
+    /// Review finding 1: Retry is busy while it runs.
     #[test]
-    fn retry_is_busy_and_deletes_the_old_playlist_first() {
+    fn retry_is_busy_until_the_server_answers() {
         let (mut app, _) = test_app();
         let _ = app.update(Message::Go(Route::MyPlaylist("td-old".into())));
         let _ = app.update(page(&app, "td-old", Ok(my_list("td-old", "failed", 3, 0))));
@@ -8701,11 +8774,7 @@ mod tests {
         let _ = app.view();
         assert_eq!(app.update(Message::ImportLink(LINK.into(), Some("td-old".into()))).units(), 0);
         let list = app.pl_sync.list.0;
-        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-new", 5, false))));
-        assert_eq!(app.route, Route::MyPlaylist("td-new".into()));
-        assert_eq!(app.pl_sync.list.0, list, "the list waits until the old playlist is deleted");
-        let _ = app.update(Message::OldDeleted("td-old".into(), Err("server said 500".into())));
-        assert!(toast_is(&app, "The stopped import is still in your playlists: server said 500"));
+        let _ = app.update(Message::Imported(0, LINK.into(), Some("td-old".into()), Ok(started("td-old", 5, false))));
         assert_eq!(app.pl_sync.list.0, list + 1);
         assert!(app.pl_busy.is_empty());
         // A Retry whose import is refused frees the button.

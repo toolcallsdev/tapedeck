@@ -207,15 +207,27 @@ mod tests {
     }
 
     #[test]
-    fn folder_sends_library_files_and_never_history_or_videos() {
+    fn folder_sends_library_files_with_spotifys_history_and_never_other_history_or_videos() {
         let d = tmp("folder");
         std::fs::create_dir_all(d.join("Spotify Account Data")).unwrap();
         std::fs::write(d.join("Spotify Account Data/Playlist1.json"), r#"{"playlists":[]}"#).unwrap();
         std::fs::write(d.join("Spotify Account Data/StreamingHistory_music_0.json"), "[]").unwrap();
+        std::fs::write(d.join("Spotify Account Data/watch-history.json"), "[]").unwrap();
         std::fs::write(d.join("Spotify Account Data/clip.mp4"), "x").unwrap();
         let Upload::Files { files, zips, skipped } = read(&d).unwrap() else { panic!("a folder is sent as files") };
-        assert_eq!(files, vec![("Spotify Account Data/Playlist1.json".to_owned(), r#"{"playlists":[]}"#.to_owned())]);
+        assert_eq!(
+            files,
+            vec![
+                ("Spotify Account Data/Playlist1.json".to_owned(), r#"{"playlists":[]}"#.to_owned()),
+                ("Spotify Account Data/StreamingHistory_music_0.json".to_owned(), "[]".to_owned())
+            ]
+        );
         assert!(zips.is_empty() && skipped.is_empty());
+        // The lifetime history comes in a download of its own.
+        let only = tmp("history");
+        std::fs::write(only.join("Streaming_History_Audio_2020_0.json"), "[]").unwrap();
+        let Upload::Files { files, .. } = read(&only).unwrap() else { panic!("a folder is sent as files") };
+        assert_eq!(files, vec![("Streaming_History_Audio_2020_0.json".to_owned(), "[]".to_owned())]);
     }
 
     #[test]

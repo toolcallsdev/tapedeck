@@ -1,5 +1,6 @@
 //! tapedeck desktop player: the shared UI with native audio and the session in an owner-only file on a Mac, or the
-//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux).
+//! system's credential store elsewhere (Windows Credential Manager, the Secret Service on Linux; what it can't keep
+//! goes to that file too).
 //!
 //! `tapedeck-player --remove-server [--delete-data] [--quiet]` removes the local server without opening a window
 //! (what the "Remove Tapedeck Server…" menu item does; Linux has no menu bar). `--quiet` only prints the result, for
@@ -76,7 +77,8 @@ use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
 /// Server address + token. On a Mac: an owner-only file (`session.rs`), so an ad-hoc-signed new build never meets a
 /// Keychain password prompt and a re-downloaded app signs straight back in; the Keychain item older builds wrote is
 /// read once to carry the login over and never changed. Elsewhere: one credential-store item (service "tapedeck",
-/// account "session") in Windows Credential Manager or the Secret Service.
+/// account "session") in Windows Credential Manager or the Secret Service. A Linux desktop need not have a keyring
+/// service, and its unlock prompt can be dismissed: what it can't keep goes to the same owner-only file.
 struct Keychain;
 
 impl Keychain {
@@ -107,28 +109,23 @@ fn save_switch(name: &str, on: bool) {
 
 impl SessionStore for Keychain {
     fn load(&self) -> Option<Session> {
+        let file = support_file("session")?;
         if cfg!(target_os = "macos") {
-            return session::load(&support_file("session")?, Self::stored);
+            return session::load(&file, Self::stored);
         }
-        Self::stored()
+        // There only when the credential store refused the last change, so it is the newer one.
+        std::fs::read_to_string(file).map_or_else(|_| Self::stored(), |raw| session::parse(&raw))
     }
     fn save(&self, s: &Session) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::save(&f, s);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.set_password(&session::to_json(s));
-        }
+        let Some(file) = support_file("session") else { return };
+        let stored = !cfg!(target_os = "macos") && Self::entry().is_some_and(|e| e.set_password(&session::to_json(s)).is_ok());
+        let _ = if stored { std::fs::remove_file(file) } else { session::save(&file, s) };
     }
     fn clear(&self) {
-        if cfg!(target_os = "macos") {
-            if let Some(f) = support_file("session") {
-                let _ = session::clear(&f);
-            }
-        } else if let Some(e) = Self::entry() {
-            let _ = e.delete_credential();
-        }
+        let Some(file) = support_file("session") else { return };
+        let gone = !cfg!(target_os = "macos")
+            && Self::entry().is_some_and(|e| matches!(e.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry)));
+        let _ = if gone { std::fs::remove_file(file) } else { session::clear(&file) };
     }
     fn volume(&self) -> Option<f32> {
         std::fs::read_to_string(volume_file()?).ok()?.trim().parse().ok()
@@ -656,6 +653,7 @@ fn boot() -> (Desktop, Task<Msg>) {
     if !onboard_window {
         tasks.push(window::latest().and_then(|id| window::run(id, |w| chrome::hidden_titlebar(w, true)).discard()));
     }
+    tasks.push(window::latest().and_then(|id| window::run(id, screen::keep_inside).discard()));
     let (w, h) = window_size();
     let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
     let d = Desktop {
@@ -713,7 +711,8 @@ fn sync_window(d: &mut Desktop) -> Task<Msg> {
     d.onboard_window = want;
     let size = if want { Size::new(theme::ONBOARD_W, theme::ONBOARD_H) } else { d.player_size };
     window::latest().and_then(move |id| {
-        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, !want)).discard(), window::resize(id, size)])
+        let resize = window::resize(id, size).chain(window::run(id, screen::keep_inside).discard());
+        Task::batch([window::run(id, move |w| chrome::hidden_titlebar(w, !want)).discard(), resize])
     })
 }
 
@@ -1262,6 +1261,47 @@ mod chrome {
     }
 }
 
+/// Windows opens a window as large as it is asked to, and the player's 1440 x 900 is more than most laptop screens have
+/// at their usual scale: its bottom, with the play controls, would lie under the taskbar.
+#[cfg(windows)]
+mod screen {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    /// Move and shrink the window into the free part of its screen. Dev-harness runs keep the size they ask for.
+    pub fn keep_inside(w: &dyn iced::window::Window) {
+        if !super::quiet_mode() && let Ok(h) = w.window_handle() && let RawWindowHandle::Win32(h) = h.as_raw() {
+            fit(h.hwnd.get() as HWND);
+        }
+    }
+
+    /// Where the window is, and the part of its screen that is free (the taskbar is not).
+    pub fn placed(hwnd: HWND) -> Option<(RECT, RECT)> {
+        let mut window = RECT::default();
+        let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the calls only write into the two structs above, which outlive them; `cbSize` tells the second one's size.
+        let ok = unsafe {
+            GetWindowRect(hwnd, &mut window) != 0 && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen) != 0
+        };
+        ok.then_some((window, screen.rcWork))
+    }
+
+    pub fn fit(hwnd: HWND) {
+        let Some((r, free)) = placed(hwnd) else { return };
+        let (w, h) = ((r.right - r.left).min(free.right - free.left), (r.bottom - r.top).min(free.bottom - free.top));
+        let (x, y) = (r.left.min(free.right - w).max(free.left), r.top.min(free.bottom - h).max(free.top));
+        // SAFETY: only numbers, for a window of this process on its own thread.
+        unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+}
+
+#[cfg(not(windows))]
+mod screen {
+    pub fn keep_inside(_: &dyn iced::window::Window) {}
+}
+
 #[cfg(not(target_os = "macos"))]
 mod quiet {
     pub fn frontmost() -> Option<i32> {
@@ -1402,6 +1442,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// Sway, i3 or Hyprland without a keyring service: the login to a server on another computer is there at the next start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_is_kept_without_a_keyring_service() {
+        const CHILD: &str = "TAPEDECK_TEST_NO_KEYRING";
+        if std::env::var_os(CHILD).is_none() {
+            // In a process of its own: an empty home folder and a session bus nobody answers on.
+            let home = std::env::temp_dir().join(format!("tapedeck-no-keyring-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::the_login_is_kept_without_a_keyring_service"])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", home.join("no-bus").display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let login = Session { base: "http://192.168.1.20:4540".into(), token: "fixture".into() };
+        Keychain.save(&login);
+        assert_eq!(Keychain.load(), Some(login), "the next start finds the login");
+        Keychain.clear();
+        assert_eq!(Keychain.load(), None, "signed out");
+    }
+
+    /// The player asks for more room than many laptop screens have beside the taskbar.
+    #[cfg(windows)]
+    #[test]
+    fn a_window_larger_than_the_screen_is_brought_inside_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let (no, none) = (std::ptr::null_mut(), std::ptr::null());
+        // SAFETY: a hidden window of a built-in class, made, measured and destroyed on this thread.
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), none, WS_OVERLAPPEDWINDOW, 200, 200, 20_000, 20_000, no, no, no, none.cast()) };
+        assert!(!hwnd.is_null());
+        let (before, free) = screen::placed(hwnd).unwrap();
+        screen::fit(hwnd);
+        let (r, _) = screen::placed(hwnd).unwrap();
+        unsafe { DestroyWindow(hwnd) };
+        assert!(before.right > free.right && before.bottom > free.bottom, "it starts larger than the screen");
+        assert_eq!((r.left, r.top, r.right, r.bottom), (free.left, free.top, free.right, free.bottom));
+    }
 
     #[test]
     fn a_second_click_while_the_open_panel_is_up_does_nothing() {

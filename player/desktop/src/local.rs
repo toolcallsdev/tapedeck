@@ -2114,9 +2114,10 @@ pub fn own_session(p: &Paths, saved: Option<Session>) -> Option<Session> {
     })
 }
 
-/// Remote mode: the saved session (a file on a Mac, the credential store elsewhere). Local mode: `own_session`; the env
-/// file's token is never copied into the Keychain, and signing out forgets it for this run only. No session is handed
-/// out while port 4540 is held by a process that fails `token_target_ok`; setup then shows the port-busy screen.
+/// Remote mode: the saved session (a file on a Mac, elsewhere the credential store, or that file when the store can't
+/// keep it). Local mode: `own_session`; the env file's token is never copied into the Keychain, and signing out forgets
+/// it for this run only. No session is handed out while port 4540 is held by a process that fails `token_target_ok`;
+/// setup then shows the port-busy screen.
 pub struct DesktopStore {
     inner: Box<dyn SessionStore>,
     paths: Paths,

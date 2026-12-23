@@ -1273,9 +1273,10 @@ pub fn bootout_and_wait(p: &Paths) -> Result<(), LocalError> {
     }
     host::stop(p);
     // launchd's `bootout` returns before the job is gone (bootstrapping too early fails with exit 5); systemd and
-    // Task Scheduler can take a moment to end the process too.
+    // Task Scheduler can take a moment to end the process too. Windows calls the task ended while the process still
+    // answers; once `runtime_dir` is another folder, that one would pass for a server the person runs.
     let start = Instant::now();
-    while is_loaded() {
+    while managed_listener(port(p)) || is_loaded() {
         if start.elapsed() > Duration::from_secs(30) {
             return Err(LocalError::Service { disabled: false, msg: "the old server did not stop within 30 s".into() });
         }

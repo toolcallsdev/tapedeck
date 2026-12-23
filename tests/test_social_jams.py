@@ -287,6 +287,14 @@ def test_an_empty_jam_waits_for_its_first_song(world):
     assert (playing(got), got["paused"]) == ("Song A", False)
 
 
+def test_a_seek_that_comes_after_the_last_song_was_removed_changes_nothing(world):
+    path = together(world, A)
+    act(world.sara, path, "remove", item=world.sara.ok("GET", path)["queue"][0]["id"])
+    act(world.omar, path, "seek", position_ms=60000)  # he let go of the bar before he saw that the song is gone
+    got = act(world.sara, path, "add", tracks=[B, C])
+    assert (playing(got), got["paused"], got["position_ms"]) == ("Song B", False, 0)
+
+
 def test_strangers_agents_and_bad_input(world):
     path = together(world, A)
     assert world.owner.refused("GET", path)[0] == 404

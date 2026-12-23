@@ -128,7 +128,7 @@ Each desktop app bundles its own local server, so you install one app and start 
   </tr>
 </table>
 
-- **Native iPhone app.** Built in Swift with Liquid Glass on iOS 26.1+, synced lyrics, an Up next queue, offline downloads, and one-time QR code sign-in from the desktop app (**Settings > Add your phone > Show a code**). See the [iPhone build guide](ios/README.md).
+- **Native iPhone app.** Built in Swift with Liquid Glass on iOS 26.1+, synced lyrics, an Up next queue, offline downloads, and one-time QR code sign-in from the desktop app (**System > Phone > Pair a phone**). See the [iPhone build guide](ios/README.md).
 - **Installable web UI (PWA).** Plain HTML and JavaScript with no build step: Home, Search, Your Library, a full-screen player with lyrics, Wrapped, Friends, Settings, and Manage server. Open your server in Safari or Chrome and add it to your Home Screen.
 - **Multi-user home accounts.** Each person gets their own login, listening history, likes, playlists, and Genius feed while sharing the downloaded library.
 - **Plain HTTP/1.1 API.** Build your own client apps, even for older devices like iOS 13. See [`docs/api.md`](docs/api.md).

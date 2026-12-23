@@ -1818,12 +1818,12 @@ async function newPlaylist(t = null) {
     if (t) toast(`Added to ${p.name}`);
   } catch (err) { toast(err.message, true); }
 }
-// The second menu, in the same place as the first (like the sleep timer's): New playlist, then up to 8, never the open one.
-// Yours come first, but always leave room for some that others share with you to edit.
+// The second menu, in the same place as the first (like the sleep timer's): New playlist, then every other one, never the open
+// one. Yours come first, then those that others share with you to edit.
 function openAddMenu(anchor, t) {
   const here = openPlaylistId();
   const own = shownPlaylists().filter((p) => p.id !== here), shared = SOCIAL.withMe.filter((p) => p.id && p.role === "editor" && p.id !== here);
-  const lists = [...own.slice(0, Math.max(8 - shared.length, 4)), ...shared].slice(0, 8);
+  const lists = [...own, ...shared];
   const m = $("#menu");
   showMenu(anchor, [["plus", "New playlist", () => newPlaylist(t)], ...(lists.length ? ["hr"] : []), ...lists.map((p) => ["playlist", p.name, () => addToPlaylist(p, t), { pid: p.id }])], { title: "Add to playlist" });
   m.dataset.addFor = t.video_id || "";

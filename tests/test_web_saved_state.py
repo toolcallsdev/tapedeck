@@ -95,7 +95,7 @@ CODE = "".join(map(const, (
     "SWR", "who", "openPlaylistId",
 ))) + "".join(map(fn, (
     "api", "plainError", "loadMe", "loadPlaylists", "loadLibrary", "loadWithMe", "loadBackrooms", "resetPlaylists", "libraryRows", "start", "route",
-    "importProgress", "importView", "toggleLike", "saveLike", "showLiked", "setOffline", "health", "checkHealth",
+    "importProgress", "importView", "toggleLike", "saveLike", "forgetLike", "showLiked", "setOffline", "health", "checkHealth",
     "swrRead", "swrWrite", "vMyPlaylist", "listItems", "openListMenu",
 )))
 
@@ -221,8 +221,9 @@ const button = (label) => inside(view).find((x) => x["aria-label"] === label || 
 const playing = (b) => { press(b); return plays; }, rows = () => view.querySelectorAll(".song");
 const page = () => ({ rows: rows().map((x) => x.track.video_id), numbers: view.querySelectorAll(".num").map((x) => words(x).trim()), says: words(view.querySelector(".band-m")).trim() });
 """ + "".join(map(const, ("songKey", "unwanted", "wanted", "artistsOf", "heart", "minutes", "plural", "roundButton", "routeName", "songsHere", "noLikes"))) + "".join(map(fn, (
-    "songsAndTime", "playButton", "band", "songs", "showing", "vLikes", "toggleLike", "takeOffPage", "dontRecommend", "fold",
+    "songsAndTime", "playButton", "band", "songs", "showing", "vLikes", "toggleLike", "saveLike", "takeOffPage", "dontRecommend", "fold",
 ))) + """
+const route = vLikes;
 ["harbour0000", "lantern0000", "meadow00000"].forEach((id) => server.likes.add(id));
 location.hash = "#/library/likes";
 await vLikes();
@@ -237,6 +238,16 @@ def test_a_song_that_leaves_liked_songs_leaves_its_count_and_play_too(off):
     """)
     left = ["harbour0000", "meadow00000"]
     assert got == {"rows": left, "numbers": ["1", "2"], "says": "2 songs", "play": left, "row": left, "download": left}
+
+
+@pytest.mark.parametrize("off", ["press(heart(rows()[0].track))", "dontRecommend(rows()[0].track)"], ids=["unliked", "don't recommend"])
+def test_a_song_that_left_liked_songs_stays_away_when_the_next_unlike_is_not_saved(off):
+    got = page(LIKED_SONGS + off + """; await settle();
+    server.up = false;
+    press(heart(rows()[0].track)); await settle();
+    console.log(JSON.stringify(page()));
+    """)
+    assert got == {"rows": ["lantern0000", "meadow00000"], "numbers": ["1", "2"], "says": "2 songs"}
 
 
 def test_liked_songs_says_it_is_empty_after_the_last_one_left():

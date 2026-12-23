@@ -1234,6 +1234,7 @@ function saveLike(t, on, known) {
       await api("/api/events", { method: "POST", body: { track: t, event: on ? "like" : "unlike" } });
       s.has = on;
       s.known = true;
+      if (!on && TOKEN === asked) forgetLike(id);
     } catch (err) {
       if (s.last !== mine || TOKEN !== asked) return;
       showLiked(t, s.has);
@@ -1243,6 +1244,11 @@ function saveLike(t, on, known) {
     } finally { if (s.last === mine) SAVING.delete(id); }
   });
   return (s.last = mine);
+}
+// Liked Songs is drawn from its remembered answer first: a song that is no longer liked must not come back with it.
+function forgetLike(id) {
+  const kept = swrRead("likes");
+  if (kept) swrWrite("likes", kept.filter((t) => t.video_id !== id));
 }
 function showLiked(t, on, b = null) {
   t.liked = on;
@@ -1303,7 +1309,7 @@ async function dontRecommend(t) {
     redraw();
     toast(`${t.title} can be recommended again`);
   } }, 6000);
-  try { await sent; } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
+  try { await sent; if (TOKEN === asked) forgetLike(t.video_id); } catch (err) { if (TOKEN === asked) { back(); redraw(); toast(plainError(err), true); } }  // signed out meanwhile: nothing of theirs comes back
 }
 // A server without /api/dislikes: "unlike" is the opinion that comes after, so the song counts as neither again.
 async function recommendAgain(t) {

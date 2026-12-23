@@ -630,13 +630,24 @@ def r_autoplay(request):
     return ok(deck(request).autoplay(request.path_params["id"], exclude[:200], q.get("limit", 10)))
 
 
+EVENT_MAX_AGE = 90 * 86400
+
+
+def _happened(at) -> float | None:
+    """When an event was, from the `at` an app sends with one that had to wait. None is now: for one without it, and for a
+    time that can't be right (a phone's clock can be wrong)."""
+    now, number = time.time(), isinstance(at, (int, float)) and not isinstance(at, bool)
+    return at if number and now - EVENT_MAX_AGE <= at <= now else None
+
+
 async def r_event(request):
     data = await body(request)
     _note(request)
-    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", "")))
+    at = _happened(data.get("at"))
+    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", ""), at))
     request.app.state.live.heard(Store.session_key(_extract_token(request.headers, request.query_params)),
                                  request.state.account, device_name(request.headers.get("user-agent", "")), track,
-                                 data["event"])
+                                 data["event"], at)
     return ok({"ok": True})
 
 

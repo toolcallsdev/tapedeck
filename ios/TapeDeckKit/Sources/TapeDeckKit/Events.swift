@@ -8,6 +8,12 @@ public enum PlayEvent: String, Codable, Sendable, CaseIterable {
 /// Anything that can deliver one event to the server. `Client` is one; tests use fakes.
 public protocol EventSender: Sendable {
     func event(_ track: Track, _ event: PlayEvent) async throws(ClientError)
+    /// The same for one that had to wait: `at` is when it happened.
+    func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError)
+}
+
+extension EventSender {
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try await self.event(track, event) }
 }
 
 extension Client: EventSender {
@@ -16,6 +22,12 @@ extension Client: EventSender {
     public func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
         struct Body: Encodable { let track: Track; let event: PlayEvent }
         let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event)))
+    }
+
+    /// With `at` in Unix seconds. An older server ignores it and takes the event as happening now.
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) {
+        struct Body: Encodable { let track: Track; let event: PlayEvent; let at: Double }
+        let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event, at: at.timeIntervalSince1970)))
     }
 
     /// What to play when the queue runs out. `exclude` = video ids already queued.
@@ -51,9 +63,11 @@ public struct PendingEvent: Codable, Equatable, Sendable {
     public var event: PlayEvent
     /// Who listened. Files written before this field existed decode it as nil; those events can't be attributed and are dropped.
     public var account: String?
+    /// When it happened. Files written before this field existed decode it as nil: nobody knows.
+    public var at: Date?
 
-    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?) {
-        self.id = id; self.track = track; self.event = event; self.account = account
+    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?, at: Date? = nil) {
+        self.id = id; self.track = track; self.event = event; self.account = account; self.at = at
     }
 }
 
@@ -140,7 +154,7 @@ public final class Outbox: @unchecked Sendable {
     public func append(_ track: Track, _ event: PlayEvent) {
         lock.withLock {
             guard let account else { return }
-            queue.append(PendingEvent(track: track, event: event, account: account))
+            queue.append(PendingEvent(track: track, event: event, account: account, at: Date()))
             store.save(queue)
         }
     }
@@ -162,6 +176,7 @@ public final class Outbox: @unchecked Sendable {
             return true
         }
         guard started else { return .busy }
+        let began = Date()
         enum Step { case send(PendingEvent, EventSender), done, signedOut }
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
@@ -178,7 +193,12 @@ public final class Outbox: @unchecked Sendable {
             case .send(let h, let s): head = h; sender = s
             }
             do {
-                try await sender.event(head.track, head.event)
+                // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
+                if let at = head.at, began.timeIntervalSince(at) > 10 {
+                    try await sender.event(head.track, head.event, at: at)
+                } else {
+                    try await sender.event(head.track, head.event)
+                }
             } catch .unauthorized {
                 lock.withLock { flushing = false }
                 return .unauthorized

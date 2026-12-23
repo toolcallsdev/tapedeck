@@ -1628,8 +1628,9 @@ class Deck:
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
-    def event(self, track: dict, event: str) -> dict:
-        """Record a listening event. Returns the track with what the catalog knew about it filled in."""
+    def event(self, track: dict, event: str, at: float | None = None) -> dict:
+        """Record a listening event that happened `at` (None: now). Returns the track with what the catalog knew about it
+        filled in."""
         self._listener_only("recording plays")  # agents can't fake plays to steer your feed
         if not isinstance(track, dict):
             raise BadRequest("track must be an object")
@@ -1673,7 +1674,7 @@ class Deck:
                 logger.warning("no catalog details for %s; storing the event as sent", track["video_id"])
         ends = event in ("finish", "skip")
         via = self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None
-        self.store.add_event(track, event, via=via)
+        self.store.add_event(track, event, ts=at, via=via)
         # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
         if event == "play" and agent_filter is not None and self.store.visitor_reporting():

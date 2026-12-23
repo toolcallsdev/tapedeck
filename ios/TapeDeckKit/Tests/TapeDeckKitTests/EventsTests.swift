@@ -296,4 +296,26 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(events, ["play", "finish"])
         XCTAssertTrue(box.pending.isEmpty)
     }
+
+    /// A song played on a flight says when that was. One that goes straight out leaves the time to the server's clock.
+    func testAnEventThatWaitedSaysWhenItHappened() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let client = try Client(address: "http://h:4540", token: "tok", session: URLSession(configuration: cfg))
+        let flight = Date(timeIntervalSinceNow: -7200)
+        let store = MemoryOutboxStore([PendingEvent(track: song("a"), event: .play, account: "me", at: flight),
+                                       PendingEvent(track: song("b"), event: .play, account: "me")])
+        let box = makeBox(client, store: store)
+        box.append(song("c"), .play)
+        let kept = try XCTUnwrap(box.pending.last?.at, "the time is kept with the event")
+        XCTAssertLessThan(abs(kept.timeIntervalSinceNow), 5)
+        StubProtocol.seen = []
+        StubProtocol.answer = (200, #"{"ok":true}"#)
+        await box.flush()
+        let sent = StubProtocol.seen.compactMap { try? JSONSerialization.jsonObject(with: $0.httpBody ?? Data()) as? [String: Any] }
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(try XCTUnwrap(sent[0]["at"] as? Double), flight.timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertNil(sent[1]["at"], "kept by an older version, which didn't write the time down")
+        XCTAssertNil(sent[2]["at"])
+    }
 }

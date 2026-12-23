@@ -153,9 +153,10 @@ class Live:
         self.disks = SlowFact(_disks, ttl=30)
         self.navidrome = SlowFact(_navidrome, ttl=15)
 
-    def heard(self, key: str, account: str, device: str | None, track: dict, event: str) -> None:
-        """A device reported a listening event. `key` stands for the device (Store.session_key of its token)."""
-        t = now()
+    def heard(self, key: str, account: str, device: str | None, track: dict, event: str, when: float | None = None) -> None:
+        """A device reported a listening event, from `when` if it had to wait: a song that has ended since doesn't show.
+        `key` stands for the device (Store.session_key of its token)."""
+        t = when or now()
         with self._lock:
             at = self._playing.get(key)
             if event == "play":

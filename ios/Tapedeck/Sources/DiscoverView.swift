@@ -7,6 +7,8 @@ import TapeDeckKit
 /// behind it, and pulling down refreshes.
 struct DiscoverView: View {
     @Environment(Session.self) private var session
+    @Environment(Router.self) private var router
+    @Environment(\.scenePhase) private var phase
     @State private var actions = BrowseActions()
     @State private var feed: Feed?
     @State private var error: String?
@@ -19,6 +21,9 @@ struct DiscoverView: View {
     var body: some View {
         // The feed on screen, else the one saved last time (read once, then kept in memory).
         let shown = (feed ?? session.demoFeed ?? HomeFeedCache.cached(session))?.without(Set(session.turnedDown.keys))
+        // The person looks at Home: the app is open, on this tab, without a "Show all" page over it (a new feed may not have
+        // its shelf). Coming back to the app is not an appearance, nor is coming back to this tab under the dock.
+        let showing = phase != .background && router.tab == .discover && allShelf == nil
         NavigationStack {
             GeometryReader { geo in
                 ScrollView {
@@ -51,7 +56,7 @@ struct DiscoverView: View {
             .sheet(item: $more) { SongSheet(track: $0.track) }
         }
         .tint(DS.text)
-        .task { await load(refresh: false) }
+        .task(id: showing) { if showing { await load(refresh: false) } }
     }
 
     private func page(_ feed: Feed) -> some View {

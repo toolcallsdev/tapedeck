@@ -39,6 +39,20 @@ final class PlaylistParseTests: XCTestCase {
         XCTAssertEqual(made.state, "failed")
     }
 
+    func testASongPutBackIsWhereItWas() {
+        let songs = (1...4).map { MyPlaylistItem(id: $0, slot: Double($0), track: Track(title: "Song \($0)")) }
+        var p = MyPlaylist(id: "td-1", name: "Mine", items: [songs[0], songs[3]])
+        p.putBack(songs[1])
+        p.putBack(songs[2])
+        XCTAssertEqual(p.items, songs)
+        // The page was read again meanwhile and has it already.
+        p.putBack(songs[2])
+        XCTAssertEqual(p.items, songs)
+        p.items.removeLast()
+        p.putBack(songs[3])
+        XCTAssertEqual(p.items, songs)
+    }
+
     func testImportAnswerParses() throws {
         let json = #"{"id":"td-31baa18e9403","name":"Today’s Top Hits","source":"spotify","state":"importing","total":50,"truncated":false}"#
         let s = try Client.decoder.decode(ImportStarted.self, from: Data(json.utf8))

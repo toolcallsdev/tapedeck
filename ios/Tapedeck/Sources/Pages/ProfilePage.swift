@@ -52,7 +52,8 @@ struct ProfilePage: View {
             if let notice {
                 ProfileUI.Notice(message: notice).padding(.top, DS.inset).padding(.horizontal, DS.inset)
             }
-            if let backrooms, backrooms.status != nil {
+            // Only the server's owner may link: whoever runs the server can read the link it keeps.
+            if p.owner, let backrooms, backrooms.status != nil {
                 BackroomsSection(link: backrooms)
                     .padding(.top, 28)
                     .padding(.horizontal, DS.inset)
@@ -73,7 +74,7 @@ struct ProfilePage: View {
             topArtists(recap?.topArtists ?? (period == .month ? p.topArtists : []), label: label)
             section("Top songs", label).padding(.top, 28)
             playedRows(recap?.topPlayed ?? (period == .month ? p.topSongs : []), ranked: true)
-            section("Your playlists", PlayedWhen.plural(p.playlists.count, "playlist")).padding(.top, 28).id("playlists")
+            section("Your playlists", PlayedWhen.plural(p.playlistCount, "playlist")).padding(.top, 28).id("playlists")
             playlistCards(p.playlists)
             section("Recently played", "").padding(.top, 28)
             playedRows(p.recent, ranked: false)

@@ -9,14 +9,16 @@ import TapeDeckKit
 /// a toast says where the song went.
 struct AddToPlaylistMenu: View {
     let track: Track
+    /// The playlist whose own page this menu is on.
+    let here: String?
 
-    init(track: Track) { self.track = track }
+    init(track: Track, here: String? = nil) { self.track = track; self.here = here }
 
     var body: some View {
         let model = PlaylistsModel.shared
         if ShelfQueue.playable(track) && !model.forbidden {
             Menu("Add to playlist") {
-                ForEach(model.addTargets) { p in
+                ForEach(model.addTargets(leavingOut: here)) { p in
                     Button(p.name) { Task { await model.add(track, to: p.id) } }
                 }
                 Button(PlaylistText.newPlaylist) { Task { await model.newPlaylist(with: track, opening: false) } }

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import requests
 
-from . import config
+from . import config, importer
 from .health import SourceHealth
 from .http_pool import TTLCache, thread_session
 from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm
@@ -531,7 +531,10 @@ class YTM:
         return tracks
 
     def playlist_tracks(self, playlist_id: str, limit: int | None = 100) -> tuple[dict, list[Track]]:
-        p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
+        try:
+            p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
+        except (KeyError, IndexError, TypeError) as e:  # a private or missing list comes without contents to read
+            raise ValueError(importer.YT_NOT_SHARED) from e
         return p, [_track(t) for t in p.get("tracks") or [] if isinstance(t, dict) and t.get("videoId")]
 
     def artist(self, channel_id: str) -> dict:

@@ -11,7 +11,7 @@ import requests
 import yt_dlp
 from starlette.testclient import TestClient
 
-from tapedeck import cli, config, genius, server, service, stream, streams, ytm
+from tapedeck import cli, config, genius, importer, server, service, stream, streams, ytm
 from tapedeck.library import Log
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -312,3 +312,12 @@ def test_what_youtube_music_no_longer_has_is_not_found(client, youtube_music_ans
     youtube_music_answers(404, "Not Found", '{"error": {"message": "Requested entity was not found."}}')
     r = client.get(path, headers=H)
     assert (r.status_code, r.json()) == (404, {"error": "YouTube Music doesn't have this anymore."})
+
+
+def test_a_private_playlist_says_how_to_share_it_wherever_its_link_goes(client, youtube_music_answers):
+    youtube_music_answers(200, "OK", '{"responseContext": {}}')  # a private or missing list: a page without contents, and no error
+    page = client.get("/api/playlist/PLone", headers=H)
+    brought_over = client.post("/api/my/playlists/import", headers=H, json={"link": "https://music.youtube.com/playlist?list=PLone"})
+    assert (page.status_code, page.json()) == (brought_over.status_code, brought_over.json()) == (400, {"error": importer.YT_NOT_SHARED})
+    with pytest.raises(ValueError, match="private or it doesn't exist"):  # what its download says in Activity
+        service.expand([{"playlist_id": "PLone"}], service._ytm)

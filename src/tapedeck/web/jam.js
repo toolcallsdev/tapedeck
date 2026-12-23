@@ -114,7 +114,12 @@ function createJam({ audio, api, load, again, queue, changed, blocked, over, has
       if (held || (audio.error && audio.paused)) { held = false; if (s.paused) return s.can_control ? act("resume") : changed(s); start(); return changed(s); }
       const here = () => { if (s && !s.paused) { held = true; audio.pause(); changed(s); } };
       if (!s.can_control) return here();
-      return s.paused ? act("resume") : act("pause").catch((err) => { here(); throw err; });  // no answer, or a no: this speaker stops at least
+      if (s.paused) return act("resume");
+      // A no, or no answer: this speaker stops at least. A server that sleeps doesn't even refuse, so it has two seconds.
+      let late = false;
+      const wait = setTimeout(() => { late = true; here(); }, 2000);
+      return act("pause").then(() => { if (late) held = false; }, (err) => { if (!late) here(); throw err; })  // answered after all: paused with everyone
+        .finally(() => clearTimeout(wait));
     },
     hold() { if (s) held = true; },
     pausedOutside() { if (s && !s.paused && !audio.ended && playing()) { held = true; changed(s); } },

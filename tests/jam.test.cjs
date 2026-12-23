@@ -21,7 +21,7 @@ function rig(over = {}) {
     if (opts.method === "POST") { w.acts.push([url, opts.body]); return Promise.resolve(state({ rev: 2 })); }
     return new Promise((resolve, reject) => { w.answers.push({ url, resolve, reject }); });
   };
-  const sandbox = { Date: { now: () => w.now }, setTimeout: (fn, ms) => (w.timers.push({ fn, ms }), w.timers.length), clearTimeout: () => {},
+  const sandbox = { Date: { now: () => w.now }, setTimeout: (fn, ms) => (w.timers.push({ fn, ms }), w.timers.length), clearTimeout: (id) => { if (id) w.timers[id - 1].fn = () => {}; },
     setInterval: (fn) => { w.second = fn; return 1; }, clearInterval: () => { w.second = null; }, AbortController, encodeURIComponent, console };
   vm.runInNewContext(`${code}\nthis.createJam = createJam;`, sandbox);
   const jam = sandbox.createJam({ audio, api,
@@ -172,6 +172,37 @@ test("Pause stops this speaker when the server gives no answer, or says no", asy
     assert.equal(audio.paused, false);
     near(audio.currentTime, 15);
   }
+});
+
+test("Pause stops this speaker after two seconds when no answer comes, and a late one still counts for everyone", async () => {
+  let answer, w, audio, jam, state;  // a computer that sleeps, or a dead tunnel, refuses nothing: the request just stays open
+  const pressPause = () => {
+    ({ w, audio, jam, state } = rig({ api: (url, opts = {}) => new Promise((resolve) => { if (opts.method) answer = resolve; else w.answers.push({ resolve }); }) }));
+    jam.enter(state());
+    return jam.toggle();
+  };
+  const twoSeconds = () => { const due = w.timers.at(-1); assert.equal(due && due.ms, 2000, "it waits two seconds"); due.fn(); };
+  const goesOn = async () => { w.answers.at(-1).resolve(state({ rev: 3 })); await settle(); return [audio.paused, jam.held]; };
+  pressPause();
+  assert.equal(audio.paused, false);
+  twoSeconds();
+  assert.deepEqual([audio.paused, jam.held, w.shown.paused], [true, true, false], "paused on this device");
+  answer(state({ rev: 2, paused: true }));
+  await settle();
+  assert.deepEqual([audio.paused, jam.held], [true, false], "paused for everyone after all");
+  assert.deepEqual(await goesOn(), [false, false], "so it goes on with everyone");
+  pressPause();
+  answer(state({ rev: 2, paused: true }));
+  await settle();
+  assert.deepEqual(await goesOn(), [false, false]);
+  twoSeconds();
+  assert.equal(audio.paused, false, "answered in time: nothing is left to run out");
+  const asked = pressPause();
+  twoSeconds();
+  jam.toggle();
+  answer(Promise.reject(new TypeError("Failed to fetch")));  // a minute later the browser gives up
+  await assert.rejects(asked);
+  assert.equal(audio.paused, false, "Play was pressed since");
 });
 
 test("no answer: the music plays on and it asks again, more slowly each time", async () => {

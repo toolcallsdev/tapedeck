@@ -37,9 +37,9 @@ final class NowPlayingModel {
     @ObservationIgnored private var retried: Set<String> = []
     @ObservationIgnored private var retryWait: Task<Void, Never>?
     @ObservationIgnored private var sleepTask: Task<Void, Never>?
-    /// The song the sleep timer last saw, and where it was.
-    @ObservationIgnored private var sleepSong: (id: String, time: Double, duration: Double)?
-    /// The timer is waiting to hear that the player's song changed.
+    /// The player's `songsEnded` when the sleep timer started.
+    @ObservationIgnored private var endsBefore = 0
+    /// The timer is waiting to hear that the player's song ended.
     @ObservationIgnored private var watchingSong = false
     @ObservationIgnored private weak var session: Session?
     @ObservationIgnored private weak var player: Player?
@@ -47,8 +47,6 @@ final class NowPlayingModel {
 
     /// Untimed or missing lyrics are asked for once more after this wait (or when the page opens again, if sooner).
     private static let lyricsRetryAfter = Duration.seconds(25)
-    /// A song that changes this close to its end ran out by itself; the longest crossfade starts 12 s before the end.
-    private static let endWindow = Double(CrossfadeRules.range.upperBound) + 1
 
     init() {
         #if DEBUG
@@ -254,9 +252,9 @@ final class NowPlayingModel {
     /// Starts a sleep timer, or turns it off (nil). It needs a playing song: the timer watches the player.
     func setSleep(_ choice: Sleep?) {
         endSleep()
-        guard let choice, let player, let id = player.current?.videoId else { return }
+        guard let choice, let player, player.current != nil else { return }
         sleep = SleepTimer.start(choice, now: Date())
-        sleepSong = (id, player.time, player.duration)
+        endsBefore = player.songsEnded
         sleepTask = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -267,13 +265,13 @@ final class NowPlayingModel {
         watchSong()
     }
 
-    /// "The end of this song" hears of a new song the moment the player has it, not a quarter second later, so
-    /// the next song is paused before it is heard.
+    /// The end of "this song" is noticed at once, not a quarter second later, so the next song is paused before it is
+    /// heard.
     private func watchSong() {
         guard sleep == .endOfSong, !watchingSong, let player else { return }
         watchingSong = true
         withObservationTracking {
-            _ = player.current
+            _ = player.songsEnded
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.watchingSong = false
@@ -286,13 +284,12 @@ final class NowPlayingModel {
     private func endSleep() {
         sleepTask?.cancel()
         sleepTask = nil
-        sleepSong = nil
         sleep = nil
     }
 
     /// One look at the running timer, four times a second (the Mac app does this on its playback tick).
     private func sleepTick() {
-        guard let timer = sleep, let player, let seen = sleepSong, let current = player.current?.videoId else {
+        guard let timer = sleep, let player, player.current != nil else {
             endSleep()   // nothing is queued any more
             return
         }
@@ -303,24 +300,14 @@ final class NowPlayingModel {
             if timer.step(now: Date()) == .stop {
                 player.pause()
                 endSleep()
-                return
             }
         case .endOfSong:
-            // A song whose length isn't known yet has not really started: leaving it is a skip, not its end.
-            let nearEnd = seen.duration > 0 && seen.time >= seen.duration - Self.endWindow
-            if current != seen.id, nearEnd {
-                // The song ran out and the next one started by itself: hold it, paused, until Play.
+            // The song ran out: what started after it, or itself on repeat, waits, paused, until Play. A song the listener
+            // skipped did not: "this song" is now the new one.
+            if player.songsEnded != endsBefore {
                 player.pause()
                 endSleep()
-                return
             }
-            if current == seen.id, nearEnd, seen.time > 1, !player.isPlaying, player.time < 1 {
-                // The last song of the queue ended; the player stopped by itself.
-                endSleep()
-                return
-            }
-            // A song changed earlier than that was skipped by the listener: "this song" is now the new one.
         }
-        sleepSong = (current, player.time, player.duration)
     }
 }

@@ -8,6 +8,12 @@ public enum PlayEvent: String, Codable, Sendable, CaseIterable {
 /// Anything that can deliver one event to the server. `Client` is one; tests use fakes.
 public protocol EventSender: Sendable {
     func event(_ track: Track, _ event: PlayEvent) async throws(ClientError)
+    /// The same for one that had to wait: `at` is when it happened.
+    func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError)
+}
+
+extension EventSender {
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) { try await self.event(track, event) }
 }
 
 extension Client: EventSender {
@@ -16,6 +22,12 @@ extension Client: EventSender {
     public func event(_ track: Track, _ event: PlayEvent) async throws(ClientError) {
         struct Body: Encodable { let track: Track; let event: PlayEvent }
         let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event)))
+    }
+
+    /// With `at` in Unix seconds. An older server ignores it and takes the event as happening now.
+    public func event(_ track: Track, _ event: PlayEvent, at: Date) async throws(ClientError) {
+        struct Body: Encodable { let track: Track; let event: PlayEvent; let at: Double }
+        let _: [String: Bool] = try await send(request("POST", "api/events", json: Body(track: track, event: event, at: at.timeIntervalSince1970)))
     }
 
     /// What to play when the queue runs out. `exclude` = video ids already queued.
@@ -82,9 +94,11 @@ public struct PendingEvent: Codable, Equatable, Sendable {
     public var event: PlayEvent
     /// Who listened. Files written before this field existed decode it as nil; those events can't be attributed and are dropped.
     public var account: String?
+    /// When it happened. Files written before this field existed decode it as nil: nobody knows.
+    public var at: Date?
 
-    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?) {
-        self.id = id; self.track = track; self.event = event; self.account = account
+    public init(id: UUID = UUID(), track: Track, event: PlayEvent, account: String?, at: Date? = nil) {
+        self.id = id; self.track = track; self.event = event; self.account = account; self.at = at
     }
 }
 
@@ -146,13 +160,18 @@ public final class Outbox: @unchecked Sendable {
     // Everything below is guarded by `lock`, which is never held across an `await`.
     private let lock = NSLock()
     private let store: OutboxStore
+    private let now: @Sendable () -> Date
     private var queue: [PendingEvent]
     private var account: String?
     private var sender: EventSender?
     private var flushing = false
+    /// When the server last answered an event that went without a time, by account. It keeps that one under the time it
+    /// arrived, so nothing sent after it may name an earlier time.
+    private var untimed: [String?: Date] = [:]
 
-    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil) {
+    public init(store: OutboxStore, account: String? = nil, sender: EventSender? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
+        self.now = now
         self.account = account
         self.sender = sender
         let loaded = store.load()
@@ -171,7 +190,7 @@ public final class Outbox: @unchecked Sendable {
     public func append(_ track: Track, _ event: PlayEvent) {
         lock.withLock {
             guard let account else { return }
-            queue.append(PendingEvent(track: track, event: event, account: account))
+            queue.append(PendingEvent(track: track, event: event, account: account, at: now()))
             store.save(queue)
         }
     }
@@ -205,23 +224,29 @@ public final class Outbox: @unchecked Sendable {
             return true
         }
         guard started else { return .busy }
-        enum Step { case send(PendingEvent, EventSender), done, signedOut }
+        enum Step { case send(PendingEvent, EventSender, at: Date?), done, signedOut }
         while true {
             // Pick the head and the sender together, so an account switch mid-flush can't send one account's event as another.
             let step: Step = lock.withLock {
                 // `self.`: a local `sender` is declared below in this scope, and older compilers bind the name to it.
                 guard let sender = self.sender, let account = self.account else { flushing = false; return .signedOut }
                 guard let head = queue.first(where: { $0.account == account }) else { flushing = false; return .done }
-                return .send(head, sender)
+                // Only one that waited says when it happened. For the others the server's own clock is better than this phone's.
+                let at = head.at.map { max($0, untimed[account] ?? $0) }
+                return .send(head, sender, at: at.flatMap { now().timeIntervalSince($0) > 10 ? $0 : nil })
             }
-            let head: PendingEvent, sender: EventSender
+            let head: PendingEvent, sender: EventSender, at: Date?
             switch step {
             case .done: return .empty
             case .signedOut: return .unauthorized
-            case .send(let h, let s): head = h; sender = s
+            case .send(let h, let s, let t): head = h; sender = s; at = t
             }
             do {
-                try await sender.event(head.track, head.event)
+                if let at {
+                    try await sender.event(head.track, head.event, at: at)
+                } else {
+                    try await sender.event(head.track, head.event)
+                }
             } catch .unauthorized {
                 lock.withLock { flushing = false }
                 return .unauthorized
@@ -238,6 +263,8 @@ public final class Outbox: @unchecked Sendable {
                 // Refused for good (or taken with an odd answer): done with it.
             }
             lock.withLock {
+                // Not for one an older version kept: the listens behind it can be from long ago, and do know when.
+                if at == nil, head.at != nil { untimed[head.account] = now() }
                 queue.removeAll { $0.id == head.id }
                 store.save(queue)
             }

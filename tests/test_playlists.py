@@ -35,6 +35,20 @@ def test_bulk_add_appends_after_existing_songs(tmp_path):
     assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Song A", "Song B", "Song A"]
 
 
+def test_a_song_added_at_the_end_is_the_last_one_also_while_an_import_adds_more(tmp_path):
+    end = 1e9  # the slot every app sends for "at the end"
+    s = Store(tmp_path / "t.db")
+    pid = s.create_playlist("Mix", state="importing")
+    s.add_playlist_items(pid, [A])
+    s.add_playlist_item(pid, B, end)
+    s.add_playlist_items(pid, [{**A, "video_id": f"import{n:05d}", "title": f"Import {n}"} for n in (1, 2)])
+    for n in (1, 2):
+        s.add_playlist_item(pid, {**B, "video_id": f"later{n:06d}", "title": f"Later {n}"}, end)
+    assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Song A", "Song B", "Import 1", "Import 2", "Later 1", "Later 2"]
+    s.add_playlist_item("navidrome1", A, end)  # its other songs are in Navidrome, which this can't see: the slot stays far away
+    assert s.playlist_items("navidrome1")[0]["slot"] == end
+
+
 def test_playlists_are_per_account(tmp_path):
     mine = Store(tmp_path / "t.db")
     theirs = Store(tmp_path / "t.db", account="sam")
@@ -119,6 +133,15 @@ def test_import_matches_in_source_order_and_counts_misses(tmp_path):
     meta = s.playlist_meta(pid)
     assert meta["state"] == "ready"
     assert meta["missed"] == ["Nowhere — Band"]
+
+
+def test_filling_a_stopped_import_again_adds_only_the_rest(tmp_path):
+    s = Store(tmp_path / "t.db")
+    pid = s.create_playlist("From Apple", source="apple", state="importing")
+    wanted = [Track(title=t, artists=["Band"]) for t in ("Alpha", "Beta", "Alpha", "Gamma")]
+    importer.fill(lambda: Store(tmp_path / "t.db"), FakeYTM(), pid, wanted[:2])
+    importer.fill(lambda: Store(tmp_path / "t.db"), FakeYTM(), pid, wanted)
+    assert [i["track"]["title"] for i in s.playlist_items(pid)] == ["Alpha", "Beta", "Alpha", "Gamma"], "a song twice in the source too"
 
 
 # ---- over HTTP ------------------------------------------------------------------------------------------------------

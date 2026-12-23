@@ -64,6 +64,7 @@ class Visit:
         self.names: dict[str, str] = {}
         self.name, self.rev_there, self.host_at, self.knocked = "", -1, now, -KNOCK
         self.host_on = True  # what the host's server last said about the host's own apps
+        self.looked = now  # when an app of the person here last looked at the jam
 
     @property
     def me(self) -> str | None:
@@ -171,7 +172,9 @@ class Visits:
 
     def view(self, account: str, jam_id: str) -> dict:
         with self._lock:
-            return self._get(account, jam_id).state(self._now())
+            visit = self._get(account, jam_id)
+            visit.looked = self._now()
+            return visit.state(visit.looked)
 
     def rev(self, jam_id: str) -> int:
         visit = (self._visits or {}).get(jam_id.removeprefix(ID))
@@ -222,6 +225,10 @@ class Visits:
                 if now - v.jam.ended["at"] > ENDED_KEPT:
                     with self._lock:
                         self._drop(v)
+                continue
+            if v.jam and now - v.looked > AWAY:  # reading would tell the host's server that this person is there
+                with self._lock:
+                    v.settle(now)
                 continue
             try:
                 got = self._wire.read_jam(v.code, v.rev_there)

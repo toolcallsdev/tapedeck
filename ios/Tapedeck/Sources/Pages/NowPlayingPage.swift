@@ -300,9 +300,11 @@ struct NowPlayingPage: View {
 
     /// "Start radio": songs that follow from this one replace the queue, as the row menus' Start radio does.
     private func startRadio(from videoId: String) {
+        let choice = player.queue.newChoice()
         Task {
             do {
                 let list = try await Browse(session: session).radio(videoId)
+                guard player.queue.choice == choice else { return }
                 guard let first = list.firstIndex(where: ShelfQueue.playable), let client = session.client else {
                     player.showNotice("No radio for this song")
                     return
@@ -311,7 +313,7 @@ struct NowPlayingPage: View {
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
-                player.showNotice("Radio failed: \(Browse.message(error))")
+                if player.queue.choice == choice { player.showNotice("Radio failed: \(Browse.message(error))") }
             }
         }
     }

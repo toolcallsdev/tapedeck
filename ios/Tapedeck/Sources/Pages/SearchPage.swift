@@ -355,6 +355,11 @@ struct SearchPage: View {
         }
         if session.demoFeed != nil { return SearchAll(playlists: try await browse.search(ask.query, filter: .all, source: source).playlists) }
         guard let client = session.client else { throw ClientError.unauthorized }
-        return SearchAll(playlists: try await client.search(ask.query, kind: "playlists", limit: 20, source: source))
+        do {
+            return SearchAll(playlists: try await client.search(ask.query, kind: "playlists", limit: 20, source: source))
+        } catch ClientError.rejected {
+            // All that is refused here is the kind, by a server as old as the one in 0.5.2.
+            throw ClientError.rejected("Update the server to search for playlists.")
+        }
     }
 }

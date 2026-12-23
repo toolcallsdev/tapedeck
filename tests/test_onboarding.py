@@ -1,6 +1,7 @@
 """Onboarding taste picks (they seed Genius for a new listener) and the Profile page's numbers."""
 import random
 import time
+from datetime import UTC, datetime
 
 import pytest
 from starlette.testclient import TestClient
@@ -136,7 +137,7 @@ def test_suggest_offers_artists_from_youtube_music_home_with_portraits(client, d
 
 # ---- profile numbers ------------------------------------------------------------------------------
 def _noon(days_ago: int) -> float:
-    """Local noon `days_ago` days back: streaks are counted in the server's local days."""
+    """Local noon `days_ago` days back: streaks are counted in the server's local days while the listener's clock is unknown."""
     t = time.localtime(time.time() - days_ago * 86400)
     return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 12, 0, 0, 0, 0, -1))
 
@@ -193,6 +194,21 @@ def test_streak_survives_until_the_day_ends_and_breaks_after(tmp_path):
     assert Store(tmp_path / "q.db").profile_stats(_noon(0))["streak_days"] == 0
 
 
+def test_streak_days_are_the_listeners_once_their_clock_is_known(tmp_path):
+    """A server in a container runs in UTC. For someone 8 hours behind it, an evening is the server's next day."""
+    s = Store(tmp_path / "p.db")
+    ahead = time.localtime(datetime(2026, 12, 21, tzinfo=UTC).timestamp()).tm_gmtoff // 60  # this machine's own zone
+    s.set_clock(480 - ahead)
+
+    def at(day, hour):
+        return datetime(2026, 12, day, hour, tzinfo=UTC).timestamp() + (480 - ahead) * 60
+    for day, hour in ((18, 10), (19, 20), (20, 10), (21, 20)):
+        s.add_event(_song("songAAAAAAA", "Nights", "Frank Ocean"), "play", at(day, hour))
+    assert s.profile_stats(at(21, 21))["streak_days"] == 4
+    assert s.profile_stats(at(22, 23))["streak_days"] == 4, "the next day isn't over for them"
+    assert s.profile_stats(at(23, 1))["streak_days"] == 0
+
+
 def test_event_duration_is_stored(tmp_path):
     s = Store(tmp_path / "p.db")
     s.add_event(_song("songAAAAAAA", "Nights", "Frank Ocean", duration=207), "play")
@@ -239,3 +255,14 @@ def test_profile_endpoint(client, deck_env):
     assert client.put("/api/profile", headers=h(OWNER), json={"display_name": "  Rowan M  "}).json()["display_name"] == "Rowan M"
     assert client.get("/api/profile", headers=h(OWNER)).json()["display_name"] == "Rowan M"
     assert client.put("/api/profile", headers=h(OWNER), json={"display_name": "  "}).status_code == 400
+
+
+def test_every_playlist_comes_with_its_covers(client):  # Your Library in the web app draws them
+    st = Store()
+    for n in range(30):
+        st.add_playlist_items(st.create_playlist(f"Mix {n}"), [_song(f"song{n:07d}", "Nights", "Frank Ocean")])
+    rows = client.get("/api/my/playlists", headers=h(OWNER)).json()
+    assert {x["name"]: x["covers"] for x in rows} == {f"Mix {n}": [f"https://lh3.googleusercontent.com/song{n:07d}=w60-h60"] for n in range(30)}
+    # Profile keeps to a few: the desktop app 0.6.0 loads all of Profile's covers ahead of the ones on screen.
+    p = client.get("/api/profile", headers=h(OWNER)).json()
+    assert (len(p["playlists"]), p["playlist_count"]) == (12, 30)

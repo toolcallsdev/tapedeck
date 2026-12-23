@@ -7,14 +7,18 @@
 
 use iced::widget::image::Handle;
 use lru::LruCache;
-use std::collections::{HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 /// Concurrent network cover requests (the server proxies each one to Google and caches hits in ~20 ms).
 pub const MAX_IN_FLIGHT: usize = 12;
 /// How many disk-cached covers to decode in one background batch so reloads paint in 1-2 redraws
 /// instead of one redraw per cover.
 pub const DISK_BATCH: usize = 16;
+/// A cover that failed is not asked for again before this: a page that scrolls past a dead link must not hammer it.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Request sizes in physical pixels (2x the drawn size, rounded up to share cache entries).
 /// Rows, the capsule and the pane (26 to 44 pt).
@@ -37,6 +41,9 @@ pub enum Slot {
 
 pub struct Covers {
     ready: LruCache<Key, Handle>,
+    /// Those at `PX_LARGE`, seven times the bytes of a shelf cover: counted apart, so a day of songs doesn't fill the
+    /// memory with them. In a cell because drawing one counts as using it: the art of the page you left open stays.
+    large: RefCell<LruCache<Key, Handle>>,
     /// Wanted and not yet requested, front first.
     pending: VecDeque<Key>,
     in_flight: HashSet<Key>,
@@ -45,29 +52,37 @@ pub struct Covers {
     /// Keys checked on disk and absent or corrupt while still uncached, so `take_cached` never
     /// re-stats them on every pump (or loops on corrupt files). Cleared when a network fetch settles.
     disk_skip: HashSet<Key>,
-    missing: HashSet<Key>,
+    /// Covers that could not be fetched, and when: the server or YouTube may only have been away for a moment.
+    missing: HashMap<Key, Instant>,
 }
 
 impl Default for Covers {
     fn default() -> Self {
-        // ~400 covers: at 2x 160 px each is ~400 KB, so this is ~160 MB worst case.
+        // ~400 covers: at 2x 160 px each is ~400 KB, so this is ~160 MB worst case. A large one is ~2.8 MB: ~110 MB more.
         Self {
             ready: LruCache::new(NonZeroUsize::new(400).unwrap()),
+            large: RefCell::new(LruCache::new(NonZeroUsize::new(40).unwrap())),
             pending: VecDeque::new(),
             in_flight: HashSet::new(),
             disk_in_flight: HashSet::new(),
             disk_skip: HashSet::new(),
-            missing: HashSet::new(),
+            missing: HashMap::new(),
         }
     }
 }
 
 impl Covers {
-    /// Look a cover up without changing LRU order (views are `&self`).
+    /// Where a cover of this size is kept.
+    fn kept(&mut self, key: &Key) -> &mut LruCache<Key, Handle> {
+        if key.1 == PX_LARGE { self.large.get_mut() } else { &mut self.ready }
+    }
+
+    /// Look a cover up (views are `&self`). Only a large one moves in the LRU order.
     pub fn get(&self, key: &Key) -> Slot {
-        if let Some(h) = self.ready.peek(key) {
-            Slot::Ready(h.clone())
-        } else if self.missing.contains(key) {
+        let ready = if key.1 == PX_LARGE { self.large.borrow_mut().get(key).cloned() } else { self.ready.peek(key).cloned() };
+        if let Some(h) = ready {
+            Slot::Ready(h)
+        } else if self.missing.contains_key(key) {
             Slot::Missing
         } else {
             Slot::Loading
@@ -79,8 +94,8 @@ impl Covers {
     pub fn want(&mut self, keys: impl IntoIterator<Item = Key>, visible: bool) {
         let mut front = Vec::new();
         for k in keys {
-            if self.ready.get(&k).is_some()
-                || self.missing.contains(&k)
+            if self.kept(&k).get(&k).is_some()
+                || self.missing.get(&k).is_some_and(|at| at.elapsed() < RETRY_AFTER)
                 || self.in_flight.contains(&k)
                 || self.disk_in_flight.contains(&k)
             {
@@ -100,6 +115,12 @@ impl Covers {
         for k in front.into_iter().rev() {
             self.pending.push_front(k);
         }
+    }
+
+    /// The server is back after an outage: ask again for every cover that failed.
+    pub fn retry(&mut self) {
+        let lost: Vec<Key> = self.missing.drain().map(|(k, _)| k).collect();
+        self.want(lost, false);
     }
 
     /// Pull up to [`DISK_BATCH`] pending keys whose bytes are already on disk, without consuming
@@ -154,7 +175,7 @@ impl Covers {
 
     #[cfg(test)]
     pub fn is_wanted(&self, key: &Key) -> bool {
-        self.pending.contains(key) || self.in_flight.contains(key) || self.disk_in_flight.contains(key) || self.ready.contains(key)
+        self.pending.contains(key) || self.in_flight.contains(key) || self.disk_in_flight.contains(key) || matches!(self.get(key), Slot::Ready(_))
     }
 
     pub fn is_in_flight(&self, key: &Key) -> bool {
@@ -167,10 +188,11 @@ impl Covers {
         self.disk_skip.remove(&key);
         match result {
             Ok(h) => {
-                self.ready.put(key, h);
+                self.missing.remove(&key);
+                self.kept(&key).put(key, h);
             }
             Err(_) => {
-                self.missing.insert(key);
+                self.missing.insert(key, Instant::now());
             }
         }
     }
@@ -180,7 +202,7 @@ impl Covers {
             self.disk_in_flight.remove(&key);
             match result {
                 Ok(h) => {
-                    self.ready.put(key, h);
+                    self.kept(&key).put(key, h);
                 }
                 Err(_) => {
                     // Corrupt or evicted cache file: mark disk-skipped so `take_cached` never loops
@@ -390,8 +412,14 @@ mod tests {
         c.arrived(b.clone(), Err("404".into()));
         assert!(matches!(c.get(&a), Slot::Ready(_)));
         assert!(matches!(c.get(&b), Slot::Missing));
-        c.want([a, b], true);
+        c.want([a, b.clone()], true);
         assert!(c.next_fetches().is_empty());
+        // Missing is not for ever: after a while it is asked for again, once.
+        c.missing.insert(b.clone(), Instant::now() - RETRY_AFTER);
+        c.want([b.clone(), b.clone()], true);
+        assert_eq!(c.next_fetches(), vec![b.clone()]);
+        c.arrived(b.clone(), Ok(Handle::from_rgba(1, 1, vec![0u8; 4])));
+        assert!(matches!(c.get(&b), Slot::Ready(_)));
     }
 
     #[test]
@@ -405,6 +433,30 @@ mod tests {
         c.arrived(keys[0].clone(), Err("x".into()));
         assert_eq!(c.next_fetches(), vec![keys[MAX_IN_FLIGHT].clone()]);
         assert_eq!(c.in_flight(), MAX_IN_FLIGHT);
+    }
+
+    /// Every song played brings its cover at 832 px, 2.8 MB decoded. A day of them doesn't stay in memory, and what is on
+    /// the screen all the time does.
+    #[test]
+    fn a_day_of_songs_does_not_fill_the_memory() {
+        let mut c = Covers::default();
+        let page: [Key; 2] = [("album".into(), PX_LARGE), ("shelf".into(), PX_SHELF)];
+        for key in &page {
+            c.arrived(key.clone(), Ok(Handle::from_rgba(1, 1, vec![0u8; 4])));
+        }
+        let Handle::Rgba { pixels, .. } = Handle::from_rgba(PX_LARGE, PX_LARGE, vec![0u8; (PX_LARGE * PX_LARGE * 4) as usize]) else {
+            unreachable!("made from pixels")
+        };
+        let songs: Vec<Key> = (0..200).map(|i| (format!("song{i}"), PX_LARGE)).collect(); // about twelve hours
+        for key in &songs {
+            // The same pixels each time, not a copy: the test itself stays small.
+            let cover = Ok(Handle::from_rgba(PX_LARGE, PX_LARGE, pixels.clone()));
+            if key.0.ends_with('5') { c.arrived_cached(vec![(key.clone(), cover)]) } else { c.arrived(key.clone(), cover) }
+            assert!(page.iter().all(|k| matches!(c.get(k), Slot::Ready(_))), "gone from the open page after {}", key.0);
+        }
+        let held = songs.iter().filter(|k| matches!(c.get(k), Slot::Ready(_))).count() * pixels.len();
+        assert!(held < 160_000_000, "{} MB of large covers", held / 1_000_000);
+        assert!(matches!(c.get(&songs[199]), Slot::Ready(_)), "the playing song has its cover");
     }
 
     #[test]

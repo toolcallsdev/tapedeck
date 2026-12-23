@@ -1,4 +1,24 @@
+import os
+import pwd
+import socket
+from pathlib import Path
+
+import pytest
+
 from tapedeck import config
+
+
+def test_these_tests_have_a_home_and_a_data_folder_of_their_own():
+    """Not those of whoever runs them: their history and their sign-ins are in there."""
+    assert Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert config.data_dir().is_relative_to(Path.home()) and config.env_path().is_relative_to(Path.home())
+
+
+def test_these_tests_reach_only_this_computer():
+    for host in ("music.youtube.com", b"music.youtube.com", "192.0.2.1"):
+        with pytest.raises(socket.gaierror, match="these tests reach only this computer"):
+            socket.create_connection((host, 443), timeout=1)
+    assert socket.getaddrinfo("127.0.0.1", 80) and socket.getaddrinfo("localhost", 80) and socket.getaddrinfo(None, 80)
 
 
 def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):
@@ -10,6 +30,41 @@ def test_env_file_fills_missing_settings_only(tmp_path, monkeypatch):
     import os
     assert os.environ["TAPEDECK_LIBRARY"] == "/srv/music"
     assert os.environ["TAPEDECK_PROXY"] == "http://already-set"
+
+
+def test_an_empty_data_folder_or_port_does_not_hide_the_one_in_the_settings_file(tmp_path, monkeypatch):
+    f = tmp_path / "env"
+    f.write_text(f"TAPEDECK_DATA={tmp_path / 'mine'}\nTAPEDECK_PORT=5000\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TAPEDECK_DATA", "")
+    monkeypatch.setenv("TAPEDECK_PORT", "")
+    config.load_env_file(f)
+    assert (config.data_dir(), config.port()) == (tmp_path / "mine", 5000)
+
+
+def test_a_settings_file_in_another_encoding_is_named(tmp_path):
+    f = tmp_path / "env"
+    f.write_bytes("TAPEDECK_LIBRARY=/srv/Música\n".encode("cp1252"))
+    with pytest.raises(SystemExit, match="UTF-8") as e:
+        config.load_env_file(f)
+    assert str(f) in str(e.value)
+
+
+def test_the_mark_notepad_puts_in_front_of_utf8_does_not_hide_the_first_setting(tmp_path, monkeypatch):
+    from tapedeck import cli
+    f = tmp_path / ".config" / "tapedeck" / "env"
+    f.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in ("CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE", "TAPEDECK_LIBRARY", "TAPEDECK_OWNER_TOKEN"):
+        monkeypatch.setenv(v, "")
+    f.write_text("TAPEDECK_LIBRARY=/srv/Música\n", encoding="utf-8-sig")
+    config.load_env_file(f)
+    assert config.os.environ["TAPEDECK_LIBRARY"] == "/srv/Música"
+    config.save_env_key("TAPEDECK_LIBRARY", "/srv/new", path=f)
+    assert f.read_text(encoding="utf-8") == "TAPEDECK_LIBRARY=/srv/new\n"
+    f.write_text("TAPEDECK_OWNER_TOKEN=mine\n", encoding="utf-8-sig")
+    cli.main(["token", "--init"])
+    assert f.read_text(encoding="utf-8").count("TAPEDECK_OWNER_TOKEN=") == 1
 
 
 def test_js_runtime_prefers_deno_then_node(tmp_path, monkeypatch):

@@ -4,10 +4,11 @@
 
 /**
  * hooks: load(tracks, index, playing) cues a song; queue(tracks, index) redraws; changed(state) for the screen;
+ * again() loads the playing song anew after its stream failed;
  * has(track): this very song is already loaded, so starting a jam from it must not touch the sound;
  * blocked() when the browser wants a tap first; over(reason) once, when the jam ends for us.
  */
-function createJam({ audio, api, load, queue, changed, blocked, over, has = () => false }) {
+function createJam({ audio, api, load, again, queue, changed, blocked, over, has = () => false }) {
   const SEEK = 2.5, NUDGE = 0.25, CLOSE = 0.08;  // seconds off: jump, speed up or slow down, near enough
   const WAITS = [1000, 2000, 4000, 8000, 15000];
   let s = null;  // the last State
@@ -26,6 +27,8 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
     landing = false;
   }
   function start() {
+    if (audio.ended && target() > audio.duration - SEEK) return;  // over here, and the next song is on its way: play() would begin it again
+    if (audio.error) again();  // play() alone never gets a failed song going
     landing = true;
     align();
     const was = s;
@@ -33,7 +36,7 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
     if (p) p.catch((err) => { if (s && was && err.name === "NotAllowedError") { held = true; blocked(); } });
   }
   function align() {
-    if (!s || held || !playing() || !audio.readyState || audio.seeking) return;
+    if (!s || held || !playing() || audio.error || !audio.readyState || audio.seeking) return;
     const to = target(), off = audio.currentTime - to;
     if (s.paused) { if (Math.abs(off) > NUDGE) seek(to); return; }
     if (Number.isFinite(audio.duration) && to > audio.duration - 0.3) return;  // the server is about to move on
@@ -46,7 +49,7 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
   function apply(next) {
     if (s && next.rev < s.rev) return;
     if (next.state === "ended") return stop(next.reason);
-    const before = s && playing();
+    const before = s && playing(), resumed = s && s.paused;
     s = next;
     samples = [...samples, Date.now() - next.server_now_ms].slice(-8);
     const now = playing();
@@ -58,7 +61,7 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
       queue(tracks(), s.index);
       if (!now) audio.pause();
       else if (s.paused) { if (!audio.paused) audio.pause(); align(); }
-      else if (audio.paused && !held) start();
+      else if (audio.paused && !held && (resumed || !audio.error)) start();  // a failed song waits for Play: this runs every 25 s
       else align();
     }
     changed(s);
@@ -73,7 +76,7 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
       if (s) listen();
     } catch (err) {
       if (ask !== mine) return;
-      if (err.status === 404) return stop("lost");
+      if (err.status === 404 || err.status === 403) return stop("lost");  // 403: they may not use jams any more
       timer = setTimeout(() => { if (ask === mine) listen(tries + 1); }, WAITS[Math.min(tries, WAITS.length - 1)]);
     }
   }
@@ -108,9 +111,10 @@ function createJam({ audio, api, load, queue, changed, blocked, over, has = () =
     act,
     leave() { const id = s && s.id; stop(); return id ? api(`/api/jams/${id}/leave`, { method: "POST" }) : Promise.resolve(); },
     toggle() {
-      if (held) { held = false; if (s.paused) return s.can_control ? act("resume") : changed(s); start(); return changed(s); }
-      if (s.can_control) return act(s.paused ? "resume" : "pause");
-      if (!s.paused) { held = true; audio.pause(); changed(s); }
+      if (held || (audio.error && audio.paused)) { held = false; if (s.paused) return s.can_control ? act("resume") : changed(s); start(); return changed(s); }
+      const here = () => { if (s && !s.paused) { held = true; audio.pause(); changed(s); } };
+      if (!s.can_control) return here();
+      return s.paused ? act("resume") : act("pause").catch((err) => { here(); throw err; });  // no answer, or a no: this speaker stops at least
     },
     hold() { if (s) held = true; },
     pausedOutside() { if (s && !s.paused && !audio.ended && playing()) { held = true; changed(s); } },

@@ -22,7 +22,7 @@ struct ActivityPage: View {
         .libraryToast($toast)
         // The Mac undoes at once. On a phone a tap is easy to make by accident and this deletes files, so it asks
         // first, in the web player's words.
-        .confirmationDialog("Delete the \(undoJob?.done ?? 0) file(s) download #\(undoJob?.id ?? 0) added to your library?",
+        .confirmationDialog("Delete the \(undoJob.map { $0.added ?? $0.done } ?? 0) file(s) download #\(undoJob?.id ?? 0) added to your library?",
                             isPresented: $askUndo, titleVisibility: .visible) {
             Button("Undo", role: .destructive) {
                 if let job = undoJob { Task { await undo(job) } }

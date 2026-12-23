@@ -8,7 +8,7 @@ import Foundation
 // arrives in the server's own words.
 extension Client {
     /// The songs downloaded into the server's Navidrome library, newest first.
-    public func library(limit: Int = 500) async throws(ClientError) -> [Track] {
+    public func library(limit: Int = 5000) async throws(ClientError) -> [Track] {
         var rows: [Track] = try await send(request("GET", "api/library", query: [("limit", String(limit))]))
         // The server leaves `owned` out of these rows: every one of them is a file in the library.
         for i in rows.indices { rows[i].owned = true }

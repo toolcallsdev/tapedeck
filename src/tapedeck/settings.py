@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import requests
 
 from . import config, navidrome
-from .live import SlowFact
+from .live import music_folder
 from .service import BadRequest, Conflict
 from .store import MAY, Store, _printable, clean_display_name
 
@@ -63,15 +63,10 @@ class ServerSettings:
         self._store, self._owner = store, owner
 
     def view(self) -> dict:
-        def look() -> dict | None:
-            folder = _music_folder()
-            return folder and {"library": folder, "library_ok": _usable(Path(folder))}
-        # A drive that hangs must not hang the page: after 2 seconds it counts as not there.
-        folder = SlowFact(look, ttl=0).get(wait=2)[0] or {"library": os.environ.get("TAPEDECK_LIBRARY") or None, "library_ok": False}
         url, user, password = navidrome.login()
         return {
             "name": self._store.server_name() or NAME,
-            **folder, "library_locked": config.locked("TAPEDECK_LIBRARY"),
+            **music_folder(_usable), "library_locked": config.locked("TAPEDECK_LIBRARY"),
             "sleep": "{:g}-{:g}".format(*config.sleep_range()), "sleep_locked": config.locked("TAPEDECK_SLEEP"),
             "navidrome": {"url": config.mask_proxy_url(url), "user": user, "has_password": bool(password),
                           "locked": config.locked(*navidrome.KEYS)},

@@ -46,7 +46,7 @@ final class PlaylistsModel {
     private(set) var page: Load<MyPlaylist> = .idle
     /// A playlist made a moment ago opens with its name ready to type over.
     var renameOnOpen = false
-    /// Import answers this session got, by playlist id: the total to count toward, and Spotify's 100-song cut.
+    /// Import answers this session got, by playlist id: the total to count toward, and whether songs were cut.
     private(set) var imports: [String: ImportStarted] = [:]
     /// Links being imported and failed playlists being retried, until the server answers.
     private(set) var busy: Set<String> = []
@@ -333,36 +333,34 @@ final class PlaylistsModel {
     }
 
     /// A YouTube Music, Spotify or Apple Music playlist link becomes a playlist, and its page opens while the
-    /// songs fill in. `replacing` is the failed playlist a Retry takes the place of: one import per link, and per
-    /// failed playlist, until the server answers.
-    func importLink(_ raw: String, replacing old: String? = nil) async -> LinkResult {
+    /// songs fill in. `into` is the failed playlist a Retry fills up instead: one import per link, and per failed
+    /// playlist, until the server answers.
+    func importLink(_ raw: String, into stopped: String? = nil) async -> LinkResult {
         let link = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if link.isEmpty || busy.contains(link) { return .nothing }
-        if let old, busy.contains(old) { return .nothing }
+        if let stopped, busy.contains(stopped) { return .nothing }
         guard !demo, let client else { return .nothing }
         busy.insert(link)
-        if let old { busy.insert(old) }
+        if let stopped { busy.insert(stopped) }
         show("Reading the link\u{2026}")
         let started: ImportStarted
-        do { started = try await client.importPlaylist(link: link) } catch {
+        do { started = try await client.importPlaylist(link: link, into: stopped) } catch {
             guard still(client) else { return .nothing }
             busy.remove(link)
-            if let old { busy.remove(old) }
+            if let stopped { busy.remove(stopped) }
             guard let words = failed(error) else { return .nothing }
             return .refused(words)
         }
         guard still(client) else { return .nothing }
         busy.remove(link)
+        if let stopped { busy.remove(stopped) }
         imports[started.id] = started
         show("Importing \(started.name)")
-        if let old {
-            // Retry: the new playlist takes the failed one's place. Already gone is what Retry wanted.
-            do { try await client.deletePlaylist(old) } catch {
-                if clientError(error) != .notFound, let words = failed(error) {
-                    show("The stopped import is still in your playlists: \(words)")
-                }
-            }
-            busy.remove(old)
+        // Retry gets the same playlist back. An older server makes a new one; the stopped one then stays too, because
+        // only the person knows what they added to it.
+        if case .ready(var p) = page, p.id == started.id {
+            p.state = started.state
+            page = .ready(p)
         }
         await open(started.id)
         await loadLists()

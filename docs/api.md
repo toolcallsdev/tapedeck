@@ -128,7 +128,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/radio/{video_id}` | `[Track]`, up to 50 similar songs |
 | GET | `/api/track/{video_id}` | Track |
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
-| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk (from YouTube while the drive with them gives no answer), but a player (its token) that got a part of the song from YouTube in the last 6 hours keeps getting it from there: the two files differ, so parts of them can't be mixed. |
+| GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk (from YouTube while the drive with them gives no answer), but a player (its token) that got a part of the song from YouTube in the last 6 hours keeps getting it from there: the two files differ, so parts of them can't be mixed (a request from the start gets the file when YouTube gives no answer within seconds). |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
 | GET | `/api/library?limit=200` | tapedeck's downloads, newest first, 5000 at most (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song, a person only on what they downloaded (else `null`), an agent never |
 | GET | `/api/likes` | `[Track]` |

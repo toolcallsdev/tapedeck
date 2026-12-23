@@ -6,9 +6,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 
 import pytest
+import requests
 from starlette.testclient import TestClient
 
-from tapedeck import server, service
+from tapedeck import server, service, streams
 from tapedeck.library import Log
 from tapedeck.server import create_app
 from tapedeck.store import Store
@@ -42,6 +43,7 @@ def youtube(monkeypatch):
     monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: "https://upstream.invalid/a")
     monkeypatch.setattr(server, "_http_get", lambda url, headers=None, **kw: Upstream(headers, says["status"]))
     service.default_runtime().streams.reset()
+    monkeypatch.setitem(service._streams, VID, ("https://upstream.invalid/a", time.time() + 3600))  # as after a lookup
     return says
 
 
@@ -85,6 +87,26 @@ def test_a_song_begun_from_youtube_plays_from_the_library_when_youtube_refuses(c
     assert part(client, "bytes=200000-200999")[0] == 502, "never bytes of another file in the middle of a song"
     assert part(client, "bytes=0-") == (206, f"bytes 0-{len(SAVED) - 1}/{len(SAVED)}", SAVED)
     assert part(client, "bytes=1000-1999") == (206, f"bytes 1000-1999/{len(SAVED)}", SAVED[1000:2000])
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["its address still good", "its address run out"])
+def test_a_saved_song_starts_soon_while_youtube_gives_no_answer(client, tmp_path, monkeypatch, known):
+    """Also on a player that had it from YouTube before the download. Nothing sleeps: each step says how long it would take."""
+    waited = []
+
+    def silent(seconds):
+        waited.append(seconds)
+        raise requests.ConnectTimeout("packets are dropped")
+    part(client, "bytes=0-")
+    save(tmp_path)
+    if not known:
+        monkeypatch.delitem(service._streams, VID)
+    monkeypatch.setattr(service, "resolve_stream", lambda vid, fresh=False: service._streams[VID][0] if known and not fresh
+                        else silent(streams.LOOKUP_WAIT))
+    monkeypatch.setattr(server, "_http_get", lambda url, timeout, **kw: silent(timeout[0] if isinstance(timeout, tuple) else timeout))
+    assert part(client, "bytes=0-")[2] == SAVED
+    assert sum(waited) <= 5, waited
+    assert part(client, "bytes=1000-1999")[2] == SAVED[1000:2000]
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads everything")

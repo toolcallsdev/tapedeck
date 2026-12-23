@@ -1442,15 +1442,17 @@ def _open_stream(request):
     kind, src = d.stream_source(vid)
     if kind == "file" and streams.reading(player):
         # The download landed while this player has the song from YouTube. The library's file is laid out differently, so
-        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails.
-        try:
-            r = _from_youtube(request, vid, player)
-        except Exception:
-            if not start:
-                raise
-        else:
-            if r.status_code < 400 or not start:
-                return r
+        # the rest must come from YouTube too. Only a player that starts over can change files, and does if YouTube fails
+        # or its address has run out: a song that is on this disk waits for no lookup.
+        if not start or streams.cached(vid):
+            try:
+                r = _from_youtube(request, vid, player, quick=start)
+            except Exception:
+                if not start:
+                    raise
+            else:
+                if r.status_code < 400 or not start:
+                    return r
         streams.note_reading(player, False)
     if kind == "file":
         try:
@@ -1468,8 +1470,9 @@ def _open_stream(request):
     return _from_youtube(request, vid, player, src)
 
 
-def _from_youtube(request, vid: str, player: int, src: str | None = None):
-    """The song's bytes from YouTube, from the address `src` when it is known already."""
+def _from_youtube(request, vid: str, player: int, src: str | None = None, quick: bool = False):
+    """The song's bytes from YouTube, from the address `src` when it is known already. `quick`: give up on a YouTube that
+    is silent after a few seconds, there is a file to play instead."""
     rt = _rt(request)
     is_default = rt is service.default_runtime()
     src = src or (service.resolve_stream(vid) if is_default else rt.streams.resolve(vid))
@@ -1483,9 +1486,9 @@ def _from_youtube(request, vid: str, player: int, src: str | None = None):
     up = None
     for attempt in (0, 1):
         try:
-            up = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+            up = http_get(src, headers=headers, stream=True, timeout=(3, 5) if quick else 20, proxies=config.proxies())
         except (requests.ConnectionError, requests.Timeout):  # its host is gone: a new address can name another one
-            if attempt == 1:
+            if attempt == 1 or quick:
                 raise
             src = service.resolve_stream(vid, fresh=True) if is_default else rt.streams.resolve(vid, fresh=True)
             continue

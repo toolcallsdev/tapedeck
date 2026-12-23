@@ -832,10 +832,11 @@ let focused = null, tabbed = false;
 document.addEventListener("focusin", (e) => { if (e.target !== focused) tabbed = e.target.matches(":focus-visible"); focused = e.target; });
 document.addEventListener("focusout", (e) => { if (e.target !== document.activeElement) focused = null; });
 document.addEventListener("pointerdown", () => { tabbed = false; }, true);
+const inField = () => /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement.type !== "range";
 function shortcutKey(e) {
   const el = document.activeElement;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") { if (slashToSearch()) e.preventDefault(); return; }
-  if (/INPUT|SELECT|TEXTAREA/.test(el.tagName) && el.type !== "range" || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (inField() || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === "Space") {
     if ((el.tagName === "BUTTON" || el.tagName === "SUMMARY") && tabbed) return;
     e.preventDefault();
@@ -2894,6 +2895,7 @@ async function lookForUpdate() {
   if (!TOKEN || !isChromeOS() || !isLocalHost() || Date.now() < Number(localStorage.getItem("update-later") || 0)) return;
   const { version } = await api("/api/update").catch(() => ({}));
   if (!version || TOKEN !== asked || HELD.length || !$("#play-prompt").hidden) return;
+  if (inField()) return updateIn(60000);  // it would take their next keys, and Space would press Close
   const later = () => localStorage.setItem("update-later", String(Date.now() + 864e5));
   openSheet("Update Tapedeck", h("div", { class: "sheet-b upd" },
     h("p", { class: "muted" }, `Tapedeck ${version} is out. `, h("a", { href: "https://github.com/toolcallsdev/tapedeck/releases/latest", target: "_blank", rel: "noopener", text: "See what's new" })),

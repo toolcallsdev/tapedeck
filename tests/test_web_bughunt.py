@@ -455,3 +455,25 @@ def _forget(button: str) -> dict:
 @pytest.mark.parametrize("button", ["clear history", "clear in settings"])
 def test_clearing_the_history_does_not_call_every_event_a_play(button):
     assert _forget(button) == {"left": 0, "said": ["Listening history cleared"]}
+
+
+def test_the_update_window_waits_until_nobody_is_typing():
+    # It comes by a timer. The next key meant for the search field would go to it, and Space there presses Close: a day without it.
+    got = run(const("inField") + "\n" + const("UPDATE_COMMAND") + "\n" + const("updateIn") + "\n" + fn("lookForUpdate") + """
+    let opened = 0, next, wait;
+    const setTimeout = (fn, ms) => { next = fn; wait = ms; }, clearTimeout = () => {};
+    const TOKEN = "tok", HELD = [], $ = () => ({ hidden: true }), isChromeOS = () => true, isLocalHost = () => true, h = () => ({});
+    const openSheet = () => { opened += 1; return { addEventListener() {} }; };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.document = { activeElement: { tagName: "BODY" } };
+    let answered = () => { document.activeElement = { tagName: "INPUT", type: "search" }; };  // they begin while the server is asked
+    const api = async () => { answered(); return { version: "99.0.0" }; };
+    (async () => {
+      await lookForUpdate();
+      const typed = [opened, wait];
+      answered = () => { document.activeElement = { tagName: "INPUT", type: "range" }; };  // the volume slider: nobody types there
+      await next();
+      console.log(JSON.stringify({ typed, opened }));
+    })();
+    """)
+    assert got == {"typed": [0, 60000], "opened": 1}

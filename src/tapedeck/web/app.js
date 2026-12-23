@@ -499,7 +499,8 @@ slider($("#fs-seek"), true);
 slider($("#volume"));
 slider($("#fs-volume"));
 for (const b of document.querySelectorAll("[data-toggle]")) b.append(playGlyph());
-const LIKED = new Set();  // like state survives a reload: /api/likes is read once at start
+const LIKED = new Set();  // like state survives a reload: /api/likes is read at the start, after an import, and when the server is back
+const PRESSED = new Map();  // video id -> liked or not, as changed on this page: a list the server read before that doesn't undo it
 const isLiked = (t) => !!(t && (t.liked || LIKED.has(t.video_id)));
 // A name that leads somewhere: the artist's page, the album's.
 const linked = (href, text, cls = "") => (href ? h("a", { class: `quiet ${cls}`, href, text }) : h("span", { class: cls, text }));
@@ -1228,6 +1229,7 @@ function showLiked(t, on, b = null) {
   t.liked = on;
   if (current() && current().video_id === t.video_id) current().liked = on;
   LIKED[on ? "add" : "delete"](t.video_id);
+  PRESSED.set(t.video_id, on);
   document.querySelectorAll(`[data-like="${CSS.escape(t.video_id)}"]`).forEach((x) => setHeart(x, on, x === b));
   LIB.likes = LIKED.size;
   renderLibrary();
@@ -1568,6 +1570,7 @@ function resetPlaylists() {  // a new session starts with nothing of the last on
   Object.assign(LIB, { likes: null, owned: null, albums: [], artists: [], covers: new Map(), ...(swrRead("lib", true) || {}) });
   LIB.covers = new Map(LIB.covers);
   LIKED.clear();
+  PRESSED.clear();
   NO.clear();
   document.body.classList.remove("no-playlists");
   renderLibrary();
@@ -1596,7 +1599,12 @@ async function loadLibrary() {
   const asked = TOKEN;
   const [likes, owned, me] = await Promise.all(["/api/likes", "/api/library?limit=500", "/api/profile"].map((u) => api(u).catch(() => null)));
   if (TOKEN !== asked) return;
-  if (Array.isArray(likes)) { LIKED.clear(); likes.forEach((t) => t.video_id && LIKED.add(t.video_id)); LIB.likes = likes.length; }
+  if (Array.isArray(likes)) {
+    LIKED.clear();
+    likes.forEach((t) => t.video_id && LIKED.add(t.video_id));
+    PRESSED.forEach((on, id) => LIKED[on ? "add" : "delete"](id));
+    LIB.likes = LIKED.size;
+  }
   if (Array.isArray(owned)) {
     LIB.owned = owned.length;
     const albums = new Map();

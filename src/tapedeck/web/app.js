@@ -674,10 +674,10 @@ function markFrom() {
 // How long after a song ended a starting song still counts as the player moving on by itself (Autoplay's
 // picks can take a few seconds to arrive).
 const AUTO_ADVANCE_MS = 15000;
-// P.quiet: nothing may start by itself, because the person paused, the sleep timer did, or nothing was started yet.
-// audio.paused can't tell: when a stream fails, Chrome pauses the song itself and Safari goes on calling it playing.
 // Lock screen, Control Center and car displays show play or pause from this, not from the <audio> element.
 function setPlaybackState(s) { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = s; }
+// P.quiet: nothing may start by itself, because the person or the sleep timer paused, or nothing was started yet.
+// audio.paused can't tell: when a stream fails, Chrome pauses the song itself and Safari goes on calling it playing.
 audio.addEventListener("play", () => {
   P.quiet = false;
   setPlaybackState("playing");
@@ -752,7 +752,7 @@ async function streamTrouble(isError) {
   // Another song started, or the person signed out, while we asked: this answer is about the old state.
   if (current() !== t || !TOKEN) return;
   if (up) {
-    if (P.resumeAt) return setOffline(false);  // it was back before the song stopped: go on now
+    if (P.resumeAt) return setOffline(false);  // it was away before: that is what stopped the song
     if (!isError) return;
     toast(`Stream failed for ${t.title}. The server couldn't fetch it from YouTube.`, true);
     if (audio.error && !jam.on) audio.pause();  // Safari still calls a failed song playing: every button must offer Play
@@ -763,7 +763,8 @@ async function streamTrouble(isError) {
 }
 audio.addEventListener("error", () => streamTrouble(true));
 audio.addEventListener("stalled", () => { if (!audio.paused) streamTrouble(false); });
-audio.addEventListener("waiting", () => { if (P.resumeAt) streamTrouble(false); });
+// It played on until the server was back, and only now has nothing left. (While the server is away, the health check looks after it.)
+audio.addEventListener("waiting", () => { if (P.resumeAt && !healthTimer) streamTrouble(false); });
 let seeking = false;
 for (const id of ["#seek", "#fs-seek"]) {
   $(id).addEventListener("input", (e) => {

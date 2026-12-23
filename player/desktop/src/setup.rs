@@ -59,6 +59,9 @@ const CREATING: &str = "Creating…";
 const NO_USERNAME: &str = "Pick a username.";
 const NO_PASSWORD: &str = "Pick a password.";
 const MISMATCH: &str = "The two passwords don't match.";
+const OWN_SERVER_LOGIN: &str = "This computer already runs a Tapedeck server, and the app uses that one. What you just typed was not saved: \
+on your phone, sign in with the username and password that server has.";
+const LOGIN_UNKNOWN: &str = "Your username and password were not saved. Tapedeck asks for them again the next time you open it.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
 const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
@@ -139,6 +142,8 @@ pub enum Fault {
     SwitchedOff,
     Stopped,
     UpgradeFailed,
+    /// What was typed on "Create your account" was not saved, and why; shown once setup has signed in.
+    AccountNotSaved(String),
     Failed(String),
 }
 
@@ -262,6 +267,10 @@ struct AccountForm {
 }
 
 impl AccountForm {
+    fn touched(&self) -> bool {
+        !(self.username.is_empty() && self.password.is_empty() && self.again.is_empty())
+    }
+
     /// The form's own checks before the server's: a username, and the same password twice.
     fn check(&self) -> Result<(String, String), &'static str> {
         let user = self.username.trim().to_lowercase();
@@ -883,6 +892,14 @@ impl Setup {
         t
     }
 
+    /// "Create your account" is filled in while the server starts, and only then it turns out that no account can be made
+    /// now. Say so when something was typed.
+    fn account_not_saved(&mut self, why: String) {
+        if std::mem::take(&mut self.form).touched() {
+            self.fault = Some(Fault::AccountNotSaved(why));
+        }
+    }
+
     fn stage_is_off(&self) -> bool {
         matches!(self.stage, Stage::Off)
     }
@@ -1045,6 +1062,7 @@ impl Setup {
                 if prep.reused {
                     // F4: a hand-made server set up from the command line; its owner manages logins there.
                     mark_account_ok(&self.p);
+                    self.account_not_saved(OWN_SERVER_LOGIN.to_owned());
                     return self.finish(app);
                 }
                 let p = self.p.clone();
@@ -1053,6 +1071,11 @@ impl Setup {
             }
             Msg::LoginChecked(Ok(Some(user))) => {
                 mark_account_ok(&self.p);
+                // The data of an earlier install was kept, and its account with it.
+                self.account_not_saved(format!(
+                    "Tapedeck on this computer already has an account, {user}, and its password still counts. What you just typed was not saved: \
+                     on your phone, sign in as {user}."
+                ));
                 self.username = Some(user);
                 self.finish(app)
             }
@@ -1067,6 +1090,7 @@ impl Setup {
             Msg::LoginChecked(Err(f)) => {
                 // The owner token still works: sign in and ask for the account on a later launch.
                 eprintln!("setup: couldn't check the owner login: {f:?}");
+                self.account_not_saved(LOGIN_UNKNOWN.to_owned());
                 self.finish(app)
             }
             Msg::AccountField(field, v) => {
@@ -1717,6 +1741,7 @@ fn fault_body<'a>(f: &'a Fault, in_setup: bool) -> El<'a> {
         Fault::UpgradeFailed => {
             (UPGRADE_FAILED, true, vec![pill("OK", true, Msg::DismissFault), pill(SHOW_LOG, false, Msg::ShowLog)])
         }
+        Fault::AccountNotSaved(why) => (why.as_str(), false, vec![pill("OK", true, Msg::DismissFault)]),
         Fault::Failed(e) => {
             let again = if in_setup { Msg::TryAgain } else { Msg::DismissFault };
             (e.as_str(), true, vec![pill(TRY_AGAIN, true, again), pill(SHOW_LOG, false, Msg::ShowLog)])
@@ -2797,6 +2822,50 @@ mod tests {
         let _ = s.update(Msg::LoginChecked(Ok(None)), &mut app);
         assert!(matches!(s.stage, Stage::Account));
         assert!(!s.form.queued && s.form.saving, "sent once the server answered");
+    }
+
+    /// The account form is filled in while the server starts. When it turns out that there is a login already (the data of an
+    /// earlier install, a server of the person's own), or that nobody can say, what was typed is not dropped without a word.
+    #[cfg(unix)] // uses `fake_bundle`, whose fake python is a shell script
+    #[test]
+    fn a_username_and_password_that_were_not_saved_are_not_dropped_without_a_word() {
+        let (home, _) = fake_bundle("kept-login");
+        let p = local::paths(&home);
+        write_tokens(&p);
+        let own_server = || Msg::Started(Ok(Prepared { reused: true, ..Default::default() }));
+        let kept = || Msg::LoginChecked(Ok(Some("maya".into())));
+        let unknown = || Msg::LoginChecked(Err(internal()));
+        let setup = |typed: &[(Field, &str)], sent: bool, answer: Msg| {
+            let (mut s, _) = Setup::boot_at(home.clone(), None, false, false);
+            let mut app = test_app();
+            s.keep_on = Some(false); // the question about sleep is another page
+            s.stage = Stage::Working(Step::Starting);
+            for (f, v) in typed {
+                let _ = s.update(Msg::AccountField(*f, (*v).into()), &mut app);
+            }
+            if sent {
+                let _ = s.update(Msg::CreateAccount, &mut app);
+                assert!(s.form.queued, "the button says Creating");
+            }
+            let _ = s.update(answer, &mut app);
+            assert!(!s.busy() && !s.form.touched(), "signed in, and no password is kept");
+            match s.fault {
+                Some(Fault::AccountNotSaved(why)) => Some(why),
+                other => {
+                    assert_eq!(other, None);
+                    None
+                }
+            }
+        };
+        let whole = [(Field::Username, "rowan"), (Field::Password, "secret1"), (Field::Again, "secret1")];
+        let why = setup(&whole, true, kept()).expect("rowan's password was neither saved nor refused");
+        assert!(why.contains("sign in as maya"), "{why}");
+        assert!(setup(&whole[..1], false, kept()).is_some(), "the page went away while they typed");
+        assert_eq!(setup(&whole, true, own_server()).as_deref(), Some(OWN_SERVER_LOGIN));
+        assert_eq!(setup(&whole, true, unknown()).as_deref(), Some(LOGIN_UNKNOWN));
+        for answer in [kept(), own_server(), unknown()] {
+            assert_eq!(setup(&[], false, answer), None, "nothing was typed");
+        }
     }
 
     /// Try Again (or a second copy of the app) can unpack the same build while the first unpack runs: both finish

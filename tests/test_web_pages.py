@@ -162,20 +162,27 @@ def test_try_again_on_home_works_more_than_once():
 IMPORTING = """
 const ID = "td-1", kept = {}, swrRead = (k) => kept[k] || null, swrWrite = (k, v) => { kept[k] = v; };
 const song = (title) => ({ track: { title, video_id: title } }), list = { id: ID, name: "Road trip", state: "importing", items: [song("Harbour")] };
-const api = async (path, { method, body } = {}) => { if (method === "PUT") list.name = body.name; return structuredClone(list); };
+const may = new Set(), imports = [];  // what this person may do, and the imports they asked for
+const api = async (path, { method, body } = {}) => {
+  if (method === "PUT") list.name = body.name;
+  if (method === "POST") { imports.push([path, body]); list.state = "importing"; }
+  return structuredClone(list);
+};
 let timers = [];
 const setTimeout = (f) => timers.push(f), clearTimeout = nothing;
 const later = async () => { for (const f of timers.splice(0)) f(); await settle(); };
-const location = { hash: `#/my/${ID}` }, allowed = () => false, only = () => [], loadingBand = () => [el()], empty = el;
+const location = { hash: `#/my/${ID}` }, allowed = (what) => may.has(what), only = () => [], loadingBand = () => [el()], empty = el;
 const band = ({ title, controls, notes }) => [h("header", { class: "band" }, h("h1", { text: title }), controls, notes)];
 const moreButton = (label, open) => Object.assign(h("button", { class: "more" }), { items() { return open(this); } }), showMenu = (a, items) => items;
 const choose = (label) => view.querySelector(".more").items().find((x) => x[1] === label)[2]();
 const songs = (tracks) => h("div", {}, tracks.map((t) => h("p", { class: "song", text: t.title })));
-const rows = () => view.querySelectorAll(".song").map((x) => x.textContent);
+const rows = () => view.querySelectorAll(".song").map((x) => x.textContent), notes = () => view.querySelectorAll(".note").map((x) => x.textContent);
 const [mosaic, art, songsAndTime, shuffleButton, roundButton, backButton, fillButton] = Array(7).fill(nothing);
 const [loadPlaylists, toast, failed] = Array(3).fill(nothing);
 """
-IMPORT_PAGE = [IMPORTING, const("openPlaylistId"), const("RENAME"), *map(fn, ("listItems", "vMyPlaylist", "renameHere", "editTitle", "askDelete"))]
+PEOPLE = (APP.parent / "people.js").read_text()
+ACT = re.search(r"^function act\(.*?^}$", PEOPLE, re.MULTILINE | re.DOTALL)[0]
+IMPORT_PAGE = [IMPORTING, *map(const, ("openPlaylistId", "RENAME", "plural", "pillButton")), ACT, *map(fn, ("listItems", "vMyPlaylist", "renameHere", "editTitle", "askDelete"))]
 
 
 @pytest.mark.parametrize(("chosen", "shown", "cancel"), [
@@ -214,6 +221,51 @@ def test_a_playlist_can_be_renamed_from_your_library_while_its_songs_come_in():
     assert got == ["Summer", ["Harbour", "Lantern"]]
 
 
+@pytest.mark.parametrize(("missed", "says"), [
+    (["Lantern — Juno Vale", "Meadow — Juno Vale"], "2 songs weren't found on YouTube Music"), (["Lantern — Juno Vale"], "1 song wasn't found on YouTube Music")])
+def test_a_playlist_from_a_link_names_the_songs_that_were_not_found(missed, says):
+    got = page(IMPORT_PAGE, f"""
+    Object.assign(list, {{ state: "ready", missed: {json.dumps(missed)} }});
+    await vMyPlaylist(ID);
+    console.log(JSON.stringify(view.querySelectorAll(".note summary, .note li").map((x) => x.textContent)));
+    """)
+    assert got == [says, *missed]
+
+
+RETRY = 'const retry = () => view.querySelectorAll("button").find((b) => b.textContent === "Retry");'
+LINK = "https://open.spotify.com/playlist/1"
+
+
+def test_an_import_that_stopped_goes_on_in_the_same_playlist():
+    got = page(IMPORT_PAGE, RETRY + f"""
+    may.add("import");
+    Object.assign(list, {{ state: "failed", source_url: "{LINK}" }});
+    await vMyPlaylist(ID);
+    const stopped = notes();
+    retry().click();
+    retry().click();  // a second press while the link is read
+    await settle();
+    const going = notes();
+    list.items.push(song("Lantern"));
+    list.state = "ready";
+    await later();
+    console.log(JSON.stringify({{ stopped, imports, going, then: [rows(), notes()] }}));
+    """)
+    assert got == {"stopped": ["Import stopped. Retry"], "imports": [["/api/my/playlists/import", {"link": LINK, "into": "td-1"}]],
+                   "going": ["Still bringing in songs…"], "then": [["Harbour", "Lantern"], []]}
+
+
+@pytest.mark.parametrize(("link", "may"), [("export:spotify:3", "import"), (LINK, "social")], ids=["out of an export", "may not import"])
+def test_an_import_that_stopped_offers_no_retry_the_server_would_refuse(link, may):
+    got = page(IMPORT_PAGE, f"""
+    may.add("{may}");
+    Object.assign(list, {{ state: "failed", source_url: "{link}" }});
+    await vMyPlaylist(ID);
+    console.log(JSON.stringify(notes()));
+    """)
+    assert got == ["Import stopped."]
+
+
 # Profile over a server with two playlists, and `more` that it only counts. later(): the 5 seconds of Undo are over, and the server is asked to delete.
 PROFILE = """
 const SWR = new Map(), swrRead = (k) => SWR.get(k), swrWrite = (k, v) => SWR.set(k, v), $ = (sel) => view.querySelector(sel);
@@ -230,7 +282,6 @@ const [face, mosaic, playButton, moreButton] = Array(4).fill(el);
 const [onRight, drawWrapped, renderLibrary, drawTiles, loadPlaylists, toast] = Array(6).fill(nothing);
 const seen = () => [($(".band-m") || {}).textContent, view.querySelectorAll("h2, .card .t").map((x) => x.textContent)];
 """
-PEOPLE = (APP.parent / "people.js").read_text()
 
 
 @pytest.mark.parametrize(("refuses", "after"), [

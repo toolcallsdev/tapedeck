@@ -2406,10 +2406,19 @@ async function vMyPlaylist(id, quiet = false, look = !quiet) {
       try { await api(`/api/playlists/${encodeURIComponent(id)}/items/${item.id}`, { method: "DELETE" }); toast(`Removed from ${d.name}`); again(); } catch (err) { toast(err.message, true); }
     };
     const covers = [...new Set(tracks.map((t) => t.cover).filter(Boolean))];
+    const notes = [], missed = d.missed || [];
+    if (d.state === "importing") notes.push(h("p", { class: "note muted", text: "Still bringing in songs…" }));
+    else {
+      // Retry fills up this same playlist. One that came out of an export has no link to read again.
+      const canRetry = d.source_url && !d.source_url.startsWith("export:") && allowed("import");
+      const retry = async () => { await api("/api/my/playlists/import", { method: "POST", body: { link: d.source_url, into: id } }); again(); };
+      if (d.state === "failed") notes.push(h("p", { class: "note muted", text: "Import stopped." }, ...(canRetry ? [" ", act("", "Retry", retry)] : [])));
+      if (missed.length) notes.push(h("details", { class: "note muted" }, h("summary", { text: `${plural(missed.length, "song")} ${missed.length === 1 ? "wasn't" : "weren't"} found on YouTube Music` }), h("ul", { class: "imp-miss" }, missed.map((m) => h("li", { text: m })))));
+    }
     view.replaceChildren(...band({ kind: mine ? (d.shared ? "Shared playlist" : "Playlist") : d.role === "editor" ? "Playlist you can edit" : "Shared playlist", title: d.name, picture: covers.length >= 4 ? mosaic(covers, 600) : art({ cover: covers[0] }, 600), tracks,
       meta: [mine ? null : byLine(d.by), `${mine ? "" : " · "}${songsAndTime(tracks)}`],
       controls: [tracks.length > 1 ? shuffleButton() : null, mine ? (allowed("social") ? roundButton("export", d.shared ? "Shared" : "Share", () => openShare(id, d.name)) : null) : roundButton("copy", "Save a copy", () => copyJoined(d)), moreButton(d.name, (a, b = a) => showMenu(a, listItems(d, id, b)))],
-      notes: ["importing", "failed"].includes(d.state) ? [h("p", { class: "note muted", text: d.state === "failed" ? "Import stopped." : "Still bringing in songs…" })] : [] }),
+      notes }),
     tracks.length ? songs(tracks, { from: d.name, extra: (t, i) => (canEdit ? [["trash", "Remove from this playlist", dropItem(d.items[i])]] : []), by: d.shared ? (i) => d.items[i].added_by || d.by : null })
       : empty("music-notes", "No songs yet", canEdit ? "Press + on any song, or right-click it, to add it here." : "", canEdit ? fillButton("search") : null));
     if (d.state === "importing") lookAgain();

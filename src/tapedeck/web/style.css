@@ -676,7 +676,7 @@ kbd { display: grid; place-items: center; min-width: 20px; height: 20px; padding
 .imp-bar { height: 6px; border-radius: 3px; overflow: hidden; background: var(--fill-3); }
 .imp-bar span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width .4s var(--out); }
 .imp-sum li { padding: 2px 0; color: var(--text-2); }
-.imp-sum summary { cursor: pointer; }
+.imp-sum summary, .note summary { cursor: pointer; }
 .imp-miss { max-height: 240px; overflow-y: auto; }
 .imp-guide { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
 .imp-guide ol, .aw-steps { margin: 8px 0 12px; padding-left: 18px; list-style: decimal; color: var(--text-2); font-size: 13px; line-height: 19px; }

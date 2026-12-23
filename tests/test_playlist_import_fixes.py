@@ -55,6 +55,33 @@ def test_restart_marks_unfinished_imports_failed(deck_env):
     assert mine.playlist_meta(stuck)["source_url"], "Retry needs the link"
 
 
+def test_retry_fills_the_stopped_playlist_and_keeps_what_was_added_to_it(client, deck_env):
+    songs = [Track(title=t, artists=["X"], video_id=t[:1].lower() * 11) for t in ("Lift", "Run", "Lift", "Push")]
+    deck_env.playlist_tracks = lambda pid, limit=100: ({"title": "Gym"}, songs)
+    mine = Store()
+    pid = mine.create_playlist("Gym", source="youtube", source_url=YT_LINK, state="importing")
+    mine.add_playlist_items(pid, [songs[0].to_dict()])
+    mine.fail_importing_playlists()  # the server restarted after one song
+    assert client.put(f"/api/my/playlists/{pid}", json={"name": "Leg day"}, headers=H).status_code == 200
+    own = {"video_id": "ooooooooooo", "title": "My own", "artists": ["Me"]}
+    assert client.post(f"/api/playlists/{pid}/items", json={"track": own}, headers=H).status_code == 201
+
+    r = client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": pid}, headers=H)
+    assert (r.status_code, r.json()["id"], r.json()["name"]) == (201, pid, "Leg day")
+    service.wait_imports()
+    got = client.get(f"/api/my/playlists/{pid}", headers=H).json()
+    assert (got["name"], got["state"]) == ("Leg day", "ready")
+    # The song it already had once is not added again; the second "Lift" of the source is.
+    assert [i["track"]["title"] for i in got["items"]] == ["Lift", "My own", "Run", "Lift", "Push"]
+    assert len(client.get("/api/my/playlists", headers=H).json()) == 1
+
+    # Only a stopped import of one's own: a finished one keeps what was taken out of it.
+    again = client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": pid}, headers=H)
+    assert again.status_code == 409 and "finished" in again.json()["error"]
+    theirs = Store(account="sam").create_playlist("Theirs", source_url=YT_LINK, state="failed")
+    assert client.post("/api/my/playlists/import", json={"link": YT_LINK, "into": theirs}, headers=H).status_code == 404
+
+
 def test_fill_marks_failed_when_the_store_cannot_open(tmp_path):
     s = Store(tmp_path / "t.db")
     pid = s.create_playlist("Locked", state="importing")
@@ -175,7 +202,7 @@ def import_thirty(deck_env, monkeypatch):
     monkeypatch.setattr(importer, "TRY_AGAIN", (0, 0))
     find = deck_env.match
 
-    def run(trouble, count=30):
+    def run(trouble, count=30, into=None):
         def match(want):
             trouble(want.title)
             return find(want)
@@ -184,7 +211,7 @@ def import_thirty(deck_env, monkeypatch):
         monkeypatch.setattr(spotify, "fetch", lambda ref: ("Road trip", songs, False))
         monkeypatch.setattr(deck_env, "match", match)
         deck = service.Deck("owner")
-        pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")["id"]
+        pid = deck.import_playlist("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", into)["id"]
         service.wait_imports()
         return deck.my_playlist(pid)
     return run
@@ -205,6 +232,20 @@ def test_an_import_youtube_music_stops_answering_fails_and_blames_no_song(import
     got = import_thirty(trouble, count)
     assert [i["track"]["title"] for i in got["items"]] == [f"Song {i}" for i in range(first)], "what was found stays"
     assert (got["state"], got["missed"]) == ("failed", []), "Retry, and no song called missing"
+
+
+def test_retry_after_an_outage_goes_on_from_the_first_song_without_an_answer(import_thirty):
+    """Song 15 was found while it began. Retry adds at the end, so 13 and 14 would stand behind it for good."""
+    def trouble(title):
+        if int(title.split()[1]) in (13, 14, *range(16, 30)):
+            raise OFFLINE
+
+    stopped = import_thirty(trouble)
+    Store().add_playlist_items(stopped["id"], [{"video_id": "ooooooooooo", "title": "My own", "artists": ["Me"]}])
+    got = import_thirty(lambda title: None, into=stopped["id"])
+    assert (got["id"], got["state"], got["missed"]) == (stopped["id"], "ready", [])
+    assert [i["track"]["title"] for i in got["items"]] == [
+        *[f"Song {i}" for i in range(13)], "My own", *[f"Song {i}" for i in range(13, 30)]]
 
 
 def test_songs_that_got_no_answer_are_asked_for_again_and_keep_their_place(import_thirty):

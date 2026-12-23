@@ -56,7 +56,7 @@ import XCTest
         XCTAssertEqual(store.folder.loadIndex().entry("aaa")?.track.duration, 215, "kept for the next launch")
         offline()
         r.player.play(store.index.done.map(\.track), at: 0, client: r.client)
-        XCTAssertEqual(r.deck.items.map(\.end), store.index.done.prefix(2).map { Double($0.track.duration!) + 0.25 })
+        XCTAssertEqual(r.deck.items.map(\.end), store.index.done.prefix(2).map { $0.track.duration.map { Double($0) + 0.25 } })
         // The same songs from a page that lists them without a length.
         r.player.play([song("aaa"), song("ppp")], at: 0, client: r.client)
         await until("ends at its length") { r.deck.items.map(\.end) == [215.25, 215.25] }

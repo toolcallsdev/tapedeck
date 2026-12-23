@@ -646,8 +646,8 @@ def _owner_scope(request) -> str:
 
 
 async def r_backrooms(request):
-    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}); nothing
-    ever returns the token."""
+    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}) or end it
+    (DELETE ?end=1; a plain DELETE only removes the copy here); nothing ever returns the token."""
     account = _owner_scope(request)
     if request.method == "GET":
         return ok(await _thread(lambda: backrooms.status(account)))
@@ -655,7 +655,7 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account)
+            return backrooms.forget(account, end=request.query_params.get("end") == "1")
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
@@ -684,6 +684,8 @@ async def r_backrooms_now(request):
 
 def r_private_check(request):
     private = deck(request).private_check(request.query_params.get("video_id", ""))
+    # The Mac app tells the Backrooms what it plays by itself, and asks here first: a pause made in another app counts there too.
+    private = private or backrooms.status(request.state.account)["paused"]
     return JSONResponse({"private": private}, headers={"Cache-Control": "no-store"})
 
 

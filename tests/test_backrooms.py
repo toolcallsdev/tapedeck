@@ -18,10 +18,13 @@ H = {"Authorization": f"Bearer {OWNER}"}
 @pytest.fixture
 def wire(deck_env, monkeypatch):
     """Every request the server would send Backrooms, and a privacy rule hiding one song."""
-    w = SimpleNamespace(calls=[], code=200)
+    w = SimpleNamespace(calls=[], code=200, asked=[])
 
-    def send(link, method, body=None):
-        w.calls.append((link["base"], link["token"], method, body))
+    def send(link, method, body=None, path="activity"):
+        if path != "activity":  # about the link itself, not about a song
+            w.asked.append((method, path, link["token"]))
+        else:
+            w.calls.append((link["base"], link["token"], method, body))
         return w.code
 
     monkeypatch.setattr(backrooms, "_send", send)
@@ -216,3 +219,42 @@ def test_only_the_owner_pauses_and_only_with_true_or_false(client, wire):
     for bad in ({}, {"paused": "yes"}, {"paused": None}, {"paused": True, "token": TOKEN}):
         assert client.patch("/api/backrooms", headers=H, json=bad).status_code == 400
     assert client.get("/api/backrooms", headers=H).json()["paused"] is False
+
+
+def test_a_pause_made_in_the_web_page_holds_when_the_mac_app_starts_again(client, wire, deck_env):
+    """The Mac app hands over its saved link, `paused` as that app last had it, at every start. That is nobody's Resume."""
+    deck_env.song_row = lambda vid: {"videoId": vid, "title": "Never Gonna", "artists": [{"name": "Rick", "id": "UCrick"}], "album": None}
+
+    def hidden():  # what the Mac app asks before it tells the Backrooms about a song by itself
+        return client.get(f"/api/private/check?video_id={SONG['video_id']}", headers=H).json()["private"]
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert hidden() is False
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert hidden() is True, "a Mac app that is running stops too"
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert wire.calls == [] and hidden() is True
+    assert client.patch("/api/backrooms", headers=H, json={"paused": False}).json()["paused"] is False
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+    assert hidden() is False
+    # Pause and Resume in the Mac app itself: a resume there counts, also after a pause in the web page.
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert client.put("/api/backrooms", headers=H, json={**LINK, "paused": True}).json()["paused"] is True
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+
+
+def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire):
+    """The Mac app has its own copy: only the Backrooms can end that one."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.asked.clear()
+    assert client.delete("/api/backrooms", headers=H).json()["connected"] is False
+    assert wire.asked == [], "a Mac app that pauses on someone else's server takes only the copy there down"
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.asked.clear()
+    got = client.delete("/api/backrooms?end=1", headers=H).json()
+    assert (got["connected"], got["ended"]) == (False, True)
+    assert wire.asked == [("DELETE", "pair", TOKEN)]
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.code = 503
+    got = client.delete("/api/backrooms?end=1", headers=H).json()
+    assert (got["connected"], got["ended"]) == (False, False), "the page can say that one step is left"

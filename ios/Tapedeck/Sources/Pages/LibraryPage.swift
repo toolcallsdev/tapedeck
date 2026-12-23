@@ -171,6 +171,8 @@ struct LibraryPage: View {
         switch filter {
         case .songs: songs
         case .downloaded: downloaded
+        // The list says why there are none; the grid has no words.
+        case .albums where entries.isEmpty, .artists where entries.isEmpty: listContent
         default:
             if grid { gridContent } else { listContent }
         }

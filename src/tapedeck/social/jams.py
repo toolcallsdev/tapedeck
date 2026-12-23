@@ -329,6 +329,7 @@ class Jams:
             source, _, account = p["who"].partition(":")
             if source == "server" and not jam.ended and not people.takes_part(account):
                 jam.leave(pid, now)
+        jam.data["invited"] = [w for w in jam.data["invited"] if people.takes_part(w.partition(":")[2])]  # the name can be used again
         pid = next((pid for pid, p in jam.data["people"].items() if p["who"] == _who(OWNER)), None)
         if pid and not jam.ended:
             hidden = people.hides(open_store(OWNER))

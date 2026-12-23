@@ -3574,7 +3574,7 @@ impl App {
                     self.whoami = Some(w.clone());
                     self.full_search |= w.role.is_some();
                     // Refused once is an answer too: asking again would go on for ever, because a refusal asks who this is.
-                    if w.role.is_none() && !matches!(&self.privacy_settings, Load::Failed(e) if e.contains("403")) {
+                    if w.role.is_none() {
                         // Only this tells what it can search: 0.2.2 gives its version as 0.2.1, like the ones before it.
                         let c = self.client.clone();
                         ask = Task::perform(async move { c.privacy_settings().await.map_err(err) }, move |r| Message::PrivacySettingsLoaded(session, r));

@@ -22,7 +22,7 @@ static WAITING: Mutex<Option<Waiting>> = Mutex::new(None);
 /// Asked after every message: what the server would never hear if the app quit now.
 pub fn keep(app: &App) {
     let Ok(mut now) = WAITING.lock() else { return };
-    let (delete, stopped) = (app.waiting_delete(), app.stopped_report());
+    let (delete, stopped) = (app.waiting_delete(), app.stopped_report().filter(|_| app.waiting_delete().is_none()));
     if now.as_ref().map_or((None, None), |w| (w.delete.as_deref(), w.stopped.as_ref())) == (delete, stopped) {
         return;
     }

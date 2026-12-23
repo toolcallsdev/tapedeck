@@ -1364,6 +1364,9 @@ pub(crate) fn list_id() -> Id {
 pub(crate) fn palette_input_id() -> Id {
     Id::new("palette-input")
 }
+pub(crate) fn pane_list_id() -> Id {
+    Id::new("pane-list")
+}
 pub(crate) fn top_search_id() -> Id {
     Id::new("top-search")
 }
@@ -2898,6 +2901,17 @@ impl App {
         Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true), self.want_selected_cover()])
     }
 
+    /// Scrolls the command pane's list so that the selected row shows: a third of the way down, or where the list ends.
+    fn show_selected(&self) -> Task<Message> {
+        let (mut bottom, mut last) = (0.0, "");
+        for item in palette::items(self).iter().take(self.palette.sel + 1) {
+            let section = item.section(self);
+            bottom += if section == last { th::PANE_ROW } else { th::PANE_LABEL + th::PANE_ROW };
+            last = section;
+        }
+        operation::scroll_to(pane_list_id(), scrollable::AbsoluteOffset { x: None, y: Some((bottom - th::PANE_H / 3.0).max(0.0)) })
+    }
+
     fn search(&mut self) -> Task<Message> {
         self.search_seq += 1;
         let seq = self.search_seq;
@@ -3408,7 +3422,7 @@ impl App {
                         let items = palette::items(self);
                         self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
                         let page = if self.route == Route::Search { self.want_search_covers() } else { Task::none() };
-                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page])
+                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.show_selected()])
                     }
                     Err(e) => {
                         self.search = Load::Failed(e);
@@ -6058,7 +6072,8 @@ impl App {
                     self.palette.act = (self.palette.act + 1).min(n.saturating_sub(1));
                     Task::none()
                 } else {
-                    self.update(Message::PaletteSelect((self.palette.sel + 1).min(n_items.saturating_sub(1))))
+                    let t = self.update(Message::PaletteSelect((self.palette.sel + 1).min(n_items.saturating_sub(1))));
+                    Task::batch([t, self.show_selected()])
                 }
             }
             K::Named(Named::ArrowUp) => {
@@ -6066,7 +6081,8 @@ impl App {
                     self.palette.act = self.palette.act.saturating_sub(1);
                     Task::none()
                 } else {
-                    self.update(Message::PaletteSelect(self.palette.sel.saturating_sub(1)))
+                    let t = self.update(Message::PaletteSelect(self.palette.sel.saturating_sub(1)));
+                    Task::batch([t, self.show_selected()])
                 }
             }
             K::Named(Named::ArrowRight) if !self.palette.in_actions && n_items > 0 => {

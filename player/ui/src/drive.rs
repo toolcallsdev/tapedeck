@@ -2,7 +2,7 @@
 // into the real view, frame by frame, and what the widgets send back goes into `App::update`. No window is opened.
 // (Included into `app::tests`.)
 
-use iced::advanced::widget::{Id as WId, Operation};
+use iced::advanced::widget::{Id as WId, Operation, operation::Scrollable};
 use iced::advanced::{clipboard, mouse};
 use iced_runtime::user_interface::{Cache, State as UiState, UserInterface};
 
@@ -24,6 +24,28 @@ impl Operation for Find<'_> {
         if state.downcast_ref::<&'static str>().is_some_and(|n| *n == self.what) {
             self.seen.push(bounds);
         }
+    }
+}
+
+/// Whether a text is in what a scrolled list shows (`Find` gives its place in the whole list).
+struct InSight<'a> {
+    list: WId,
+    what: &'a str,
+    /// Where the list is on screen, and how far it is scrolled.
+    view: Option<(iced::Rectangle, iced::Vector)>,
+    seen: bool,
+}
+impl Operation for InSight<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn scrollable(&mut self, id: Option<&WId>, at: iced::Rectangle, _: iced::Rectangle, by: iced::Vector, _: &mut dyn Scrollable) {
+        if id == Some(&self.list) {
+            self.view = Some((at, by));
+        }
+    }
+    fn text(&mut self, _: Option<&WId>, bounds: iced::Rectangle, text: &str) {
+        self.seen |= text == self.what && bounds.height > 0.0 && self.view.is_some_and(|(list, by)| (bounds - by).is_within(&list));
     }
 }
 
@@ -114,6 +136,30 @@ impl Drive {
     }
     fn at_text(&mut self, what: &str) -> Point {
         self.find(what).first().unwrap_or_else(|| panic!("{what:?} is not on {:?}", self.app.route)).center()
+    }
+    fn in_sight(&mut self, list: &'static str, what: &str) -> bool {
+        let mut op = InSight { list: WId::new(list), what, view: None, seen: false };
+        let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
+        ui.operate(&self.r, &mut op);
+        self.cache = ui.into_cache();
+        op.seen
+    }
+    /// Gives the app a message, and does what it asks of the interface at once: scroll there, focus that.
+    fn tell(&mut self, m: Message) {
+        use iced::futures::{FutureExt, StreamExt};
+        let Some(asked) = iced_runtime::task::into_stream(self.app.update(m)) else { return };
+        let mut ui = UserInterface::build(self.app.view(), self.size, std::mem::take(&mut self.cache), &mut self.r);
+        let r = &self.r;
+        iced::executor::Default::new().unwrap().block_on(async {
+            let mut asked = asked;
+            // Answers and timers, which take time, are not waited for.
+            while let Some(Some(action)) = asked.next().now_or_never() {
+                if let iced_runtime::Action::Widget(mut op) = action {
+                    ui.operate(r, &mut *op);
+                }
+            }
+        });
+        self.cache = ui.into_cache();
     }
     /// A picture of what is on screen now, for looking at a hover or an open menu (`TAPEDECK_DRIVE_SHOTS=<folder>`).
     fn shot(&mut self, name: &str) {
@@ -920,6 +966,35 @@ fn return_in_the_pane_waits_for_the_search_that_is_typed() {
     let _ = d.app.update(Message::SearchDone(d.app.search_seq, Ok(search_result())));
     d.send(&enter);
     assert!(d.app.queue.current().is_some() && !d.app.palette.open);
+}
+
+/// Every row of the command pane can be reached, also when it lists more than fits: the wheel goes on to the last ones, and
+/// the arrow keys take the list along.
+#[test]
+fn every_row_of_the_command_pane_can_be_reached() {
+    let mut d = Drive::new(Size::new(1440.0, 900.0));
+    let of = |kind: Kind, n: usize| -> Vec<Track> { (0..n).map(|i| Track { title: format!("{kind:?} {i}"), kind, ..song("x", "c") }).collect() };
+    let found = || SearchAll { songs: of(Kind::Song, 4), albums: of(Kind::Album, 2), artists: of(Kind::Artist, 1), playlists: of(Kind::Playlist, 2) };
+    d.tell(Message::CommandPalette(true));
+    d.tell(Message::SearchInput("abba".into()));
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found())));
+    d.settle();
+    d.move_to(Point::new((d.size.width - th::PANE_W) / 2.0 + 150.0, th::PANE_TOP + 300.0));
+    d.wheel(0.0, -600.0);
+    let all = "Show all results for \u{201c}abba\u{201d}";
+    let last = "Paste a playlist link";
+    assert_eq!([all, last].map(|row| d.in_sight("pane-list", row)), [true, true], "by the wheel");
+    // New results: the list starts at its top again, as the selection does.
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found())));
+    let mut missed = Vec::new();
+    d.tell(named_key(Named::ArrowUp, false));
+    for row in ["Artist 0", "Song 0", "Song 1", "Song 2", "Song 3", "Album 0", "Album 1", "Playlist 0", "Playlist 1", all, last] {
+        if !d.in_sight("pane-list", row) {
+            missed.push(row);
+        }
+        d.tell(named_key(Named::ArrowDown, false));
+    }
+    assert!(missed.is_empty(), "selected and not to be seen: {missed:?}");
 }
 
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has

@@ -10,7 +10,7 @@ struct PrivacyPage: View {
     /// Owner scope (any person, not an agent): changes to one's own data are offered.
     @State private var owner = true
     /// The server's owner, who alone changes what agents may do.
-    @State private var serverOwner = true
+    @State private var serverOwner = false
     /// Counts pulls to refresh: the agent permissions read the server again on each.
     @State private var reloads = 0
     @State private var rules: [PrivateRule]?
@@ -248,6 +248,7 @@ struct PrivacyPage: View {
     private func load() async {
         #if DEBUG
         if let feed = session.demoFeed {
+            serverOwner = true
             rules = ProfileDemo.rules(from: feed)
             return
         }

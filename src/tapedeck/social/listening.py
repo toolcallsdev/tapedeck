@@ -69,6 +69,12 @@ class Listening:
                 del self._playing[account]
         return {"shared": playing is not None and self._shares(account)}
 
+    def plays_another(self, account: str, now) -> bool:
+        """After `report(now)`: whether another device still plays a different song. Then `now` is a paused one."""
+        with self._lock:
+            p = self._playing.get(account)
+        return bool(p and now and now["video_id"] != p["track"]["video_id"] and self._position(p) is not None)
+
     def friends(self, account: str) -> list[dict]:
         rows = [row for other in people.others(account) if (row := self._row(other))]
         return sorted(rows, key=lambda r: (not r["playing"], -r["at"]))
@@ -98,13 +104,18 @@ class Listening:
             p = self._playing.get(account)
         if not p or p["at"] < since:
             return None
-        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
-        if position >= (p["duration_ms"] or UNKNOWN_LENGTH_MS) or self._private(account, p["track"]["video_id"]):
+        position = self._position(p)
+        if position is None or self._private(account, p["track"]["video_id"]):
             return None
         # The history knows the song better (every artist, album id) than the one line a device reports.
         track = next((_song(s) for s in recent if s["video_id"] == p["track"]["video_id"]), p["track"])
         return {"playing": True, "track": track, "position_ms": position, "duration_ms": p["duration_ms"],
                 "at": self._now() - position / 1000}
+
+    def _position(self, p: dict) -> int | None:
+        """Where a playing song is now, or None past its end."""
+        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
+        return position if position < (p["duration_ms"] or UNKNOWN_LENGTH_MS) else None
 
     def _last(self, account: str, recent: list[dict]) -> dict | None:
         song = next((s for s in recent if not self._private(account, s["video_id"])), None)

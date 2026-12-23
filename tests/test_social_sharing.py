@@ -97,6 +97,15 @@ def test_an_edit_invite_lasts_seven_days_and_the_people_in_stay(world, mix):
     world.omar.ok("POST", f"/api/playlists/{mix}/items", {"track": C, "slot": 9})
 
 
+def test_an_invite_copied_again_works_for_seven_days_from_then(world, mix):
+    first = link(world.sara, mix, "editor")
+    world.clock.tick(6 * 86400)
+    again = link(world.sara, mix, "editor")  # for another friend, who opens it two days later
+    assert again["code"] == first["code"], "the one sent to the first friend stays good"
+    world.clock.tick(2 * 86400)
+    assert world.omar.ok("POST", f"/api/social/shared/{again['code']}/join")["role"] == "editor"
+
+
 def test_sharing_with_a_person_changing_their_role_and_removing_them(world, mix):
     path = f"/api/social/playlists/{mix}/people/omar"
     got = world.sara.ok("PUT", path, {"role": "editor"})

@@ -39,7 +39,8 @@ def clean(raw: bytes) -> bytes:
     with _one_at_a_time:
         try:
             im = Image.open(io.BytesIO(raw), formats=FORMATS)
-            if im.width * im.height > (MAX_PIXELS if im.format == "JPEG" else min(MAX_PIXELS, MAX_PIXELS_WHOLE)):  # known from the header, before anything is unpacked
+            jpeg = im.format in ("JPEG", "MPO")  # Pillow's name for a JPEG with a second picture inside, a camera's preview
+            if im.width * im.height > (MAX_PIXELS if jpeg else min(MAX_PIXELS, MAX_PIXELS_WHOLE)):  # known from the header, before anything is unpacked
                 raise Refused("That picture has too many pixels, it is too large to use")
             im.draft("RGB", (SIZE * 2, SIZE * 2))  # a JPEG can be unpacked at a smaller size straight away
             im = ImageOps.exif_transpose(im)

@@ -162,6 +162,23 @@ def test_removing_a_guest(world):
     assert world.omar.ok("GET", "/api/jams")["jam"] is None
 
 
+def test_only_the_host_can_invite_back_someone_they_removed(world):
+    path = together(world, A)
+    code = world.sara.ok("GET", path)["invite"]["code"]
+    world.owner.ok("POST", "/api/jams/join", {"code": code})
+
+    def remove_omar():
+        act(world.sara, path, "kick", person=world.omar.ok("GET", path)["me"])
+        assert world.omar.refused("POST", "/api/jams/join", {"code": code}) == (403, "The host removed you from this jam")
+    remove_omar()
+    assert world.owner.refused("POST", f"{path}/invite", {"people": ["omar"]}) == (403, "The host removed them from this jam")
+    assert world.omar.ok("GET", "/api/jams")["invites"] == []
+    world.sara.ok("POST", f"{path}/invite", {"people": ["omar"]})
+    [i] = world.omar.ok("GET", "/api/jams")["invites"]
+    assert world.omar.ok("POST", "/api/jams/join", {"code": i["code"]})["role"] == "guest"
+    remove_omar()
+
+
 def test_a_guest_leaves_alone_and_the_host_ends_it_for_all(world):
     path = together(world, A)
     assert world.omar.ok("POST", f"{path}/leave") == {"ended": False}
@@ -202,6 +219,19 @@ def test_the_host_dropping_out(world):
         world.clock.tick(38)
         got = world.omar.ok("GET", path)
     assert (got["state"], got["reason"]) == ("ended", "host_lost")
+
+
+def test_asking_which_jam_you_are_in_does_not_keep_it_going(world):
+    """The phone that hosted is gone; the app on the host's computer goes on asking for invites all day."""
+    path = together(world, A, B, C)
+    for _ in range(31):
+        world.clock.tick(10)
+        world.sara.ok("GET", "/api/jams")
+        got = world.omar.ok("GET", path)
+    assert (got["state"], got["reason"]) == ("ended", "host_lost")
+    start(world.sara, D)
+    world.clock.tick(6 * 3600)
+    start(world.sara, E)  # a jam nobody looked at for hours is not in the way either
 
 
 def test_a_server_restart_loses_nothing(world):
@@ -274,6 +304,14 @@ def test_an_empty_jam_waits_for_its_first_song(world):
     assert (jam["index"], jam["queue"], jam["position_ms"]) == (-1, [], 0)
     got = act(world.sara, f"/api/jams/{jam['id']}", "add", tracks=[A])
     assert (playing(got), got["paused"]) == ("Song A", False)
+
+
+def test_a_seek_that_comes_after_the_last_song_was_removed_changes_nothing(world):
+    path = together(world, A)
+    act(world.sara, path, "remove", item=world.sara.ok("GET", path)["queue"][0]["id"])
+    act(world.omar, path, "seek", position_ms=60000)  # he let go of the bar before he saw that the song is gone
+    got = act(world.sara, path, "add", tracks=[B, C])
+    assert (playing(got), got["paused"], got["position_ms"]) == ("Song B", False, 0)
 
 
 def test_strangers_agents_and_bad_input(world):

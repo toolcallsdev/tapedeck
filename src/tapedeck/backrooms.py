@@ -7,6 +7,7 @@ checks the account's privacy rules, sends Backrooms only changes, and keeps a pl
 (Backrooms forgets activity 3 minutes after the last update), because a phone's page can sleep while
 its audio plays on. The token never leaves this server: no route returns it.
 """
+import hashlib
 import logging
 import math
 import os
@@ -125,8 +126,25 @@ def adopt(account: str, data: dict) -> dict:
         raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
     link = {"base": base, "token": token, "username": username, "paused": paused}
     with _acct_lock(account):
+        old = Store(account=account).backrooms()
+        if not old or old["token"] != token:
+            if _over(link):  # an app that hasn't noticed must not replace the link that took its place
+                if old and paused and not old["paused"]:  # its Pause still counts: it tells the person that sharing is paused
+                    _keep(account, {**old, "paused": True, "held": True})
+                raise Conflict("This Backrooms link has ended. Connect again")
+        elif old["paused"] and old.get("held") and not paused:
+            link = {**link, "paused": True, "held": True}  # the Mac app starting with its saved link is nobody's Resume
         _keep(account, link)
     return status(account)
+
+
+def _over(link: dict) -> bool:
+    """Whether the Backrooms says this link has ended: it was disconnected, or another device connected since. Without an
+    answer it counts as good."""
+    try:
+        return _send(link, "GET", path="friends") == 401
+    except requests.RequestException:
+        return False
 
 
 def _keep(account: str, link: dict) -> None:
@@ -137,15 +155,20 @@ def _keep(account: str, link: dict) -> None:
     _pop_seen(account)
 
 
-def pause(account: str, data: dict) -> dict:
-    """Pause or resume the link this server already holds, for an app that doesn't have its token."""
+def pause(account: str, data: dict, linked: str | None = None) -> dict:
+    """Pause or resume the link this server already holds, without its token. A pause made here is `held`: the app that
+    has the token doesn't know of it, unless it is the one that asks. `linked` is the SHA-256 of the token an app has: one
+    whose own link has ended asks too."""
     if set(data) != {"paused"} or not isinstance(data["paused"], bool):
         raise BadRequest("paused must be true or false")
     with _acct_lock(account):
         link = Store(account=account).backrooms()
         if not link:
             raise Conflict("This server is not connected to the Backrooms")
-        _keep(account, {**link, "paused": data["paused"]})
+        own = linked == hashlib.sha256(link["token"].encode()).hexdigest()
+        # Saying "paused" again changes nothing: an old app does so at every start.
+        held = data["paused"] and not own and (not link["paused"] or bool(link.get("held")))
+        _keep(account, {**link, "paused": data["paused"], "held": held})
     return status(account)
 
 
@@ -163,11 +186,25 @@ def drop_person_links() -> int:
     return removed
 
 
-def forget(account: str) -> dict:
+def forget(account: str, end: bool = False) -> dict:
+    """Drop this server's copy of the link. `end` also ends the link itself, so the Mac app's own copy stops working
+    too; `ended` in the answer says whether the Backrooms did that."""
     with _acct_lock(account):
+        link = Store(account=account).backrooms()
+        if link:  # while the server still can: the song a phone plays would stay up for minutes
+            _clear(account, link)
+        ended = not (end and link) or _end(link)
         Store(account=account).set_backrooms(None)
         _pop_seen(account)
-    return status(account)
+    return {**status(account), "ended": ended} if end else status(account)
+
+
+def _end(link: dict) -> bool:
+    try:
+        code = _send(link, "DELETE", path="pair")
+    except requests.RequestException:
+        return False
+    return 200 <= code < 300 or code == 401  # 401: it was over already
 
 
 def _private(account: str, video_id: str) -> bool:
@@ -178,9 +215,9 @@ def _private(account: str, video_id: str) -> bool:
         return True
 
 
-def _send(link: dict, method: str, body: dict | None = None) -> int:
+def _send(link: dict, method: str, body: dict | None = None, path: str = "activity") -> int:
     req = requests.request if requests.request is not _ORIG_REQUESTS_REQUEST else http_pool.thread_session("backrooms").request
-    response = req(method, f"{link['base']}/api/integrations/activity", json=body, timeout=4,
+    response = req(method, f"{link['base']}/api/integrations/{path}", json=body, timeout=4,
                    allow_redirects=False, headers={"Authorization": f"Bearer {link['token']}"})
     if hasattr(response, "__enter__") and hasattr(response, "__exit__"):
         with response:

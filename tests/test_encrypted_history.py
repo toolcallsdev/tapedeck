@@ -882,6 +882,57 @@ def test_a_jam_with_them_in_it_stays_off_the_disk(client, tmp_path):
     assert get(client, f"/api/jams/{jam['id']}", sara)["queue"][1]["track"]["title"] == B["title"]  # it goes on
 
 
+def test_their_jam_stays_off_the_disk_when_their_account_is_deleted(client, tmp_path):
+    person()
+    person("omar")
+    sara, omar = sign_in(client), sign_in(client, "omar")
+    lock(client, sara)
+    jam = client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post("/api/jams/join", headers=h(omar), json={"code": jam["invite"]["code"]})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    client.post(f"/api/jams/{jam['id']}/act", headers=h(omar), json={"type": "next"})
+    get(client, f"/api/jams/{jam['id']}", omar)
+    assert on_disk(tmp_path) == {}
+
+
+def test_a_jam_stays_off_the_disk_when_its_host_turns_encryption_on_and_is_deleted_during_one_song(client, tmp_path):
+    """Nothing in the jam changes in between, so it is not written either: it has to notice by itself."""
+    person()
+    person("omar")
+    sara, omar = sign_in(client), sign_in(client, "omar")
+    jam = client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post("/api/jams/join", headers=h(omar), json={"code": jam["invite"]["code"]})
+    lock(client, sara)
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    assert on_disk(tmp_path) == {}
+
+
+def test_a_new_person_with_the_name_of_a_deleted_one_is_not_in_their_jam(client):
+    """Nothing on the disk says that the name is still in a jam, so the new account gets the very same one."""
+    person()
+    sara = sign_in(client)
+    lock(client, sara)
+    client.post("/api/jams", headers=h(sara), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False})
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    r = client.post("/api/admin/users", headers=h(OWNER), json={"username": "sara", "password": PW})
+    assert r.json()["account"] == "sara"
+    assert get(client, "/api/jams", sign_in(client))["jam"] is None
+
+
+def test_a_new_person_does_not_get_the_jam_invitation_of_a_deleted_one(client):
+    person()
+    person("omar")
+    omar = sign_in(client, "omar")
+    lock(client, omar)
+    jam = client.post("/api/jams", headers=h(omar), json={"queue": [A, B, C], "index": 0, "position_ms": 0, "paused": False}).json()
+    client.post(f"/api/jams/{jam['id']}/invite", headers=h(omar), json={"people": ["sara"]})
+    assert len(get(client, "/api/jams", sign_in(client))["invites"]) == 1
+    assert client.delete("/api/admin/users/sara", headers=h(OWNER)).status_code == 200
+    r = client.post("/api/admin/users", headers=h(OWNER), json={"username": "sara", "password": PW})
+    assert r.json()["account"] == "sara"
+    assert get(client, "/api/jams", sign_in(client))["invites"] == []
+
+
 def test_the_log_names_no_song_once_someone_here_is_encrypted(client, deck_env, monkeypatch, tmp_path):
     """What a container or launchd keeps of the server's output is a file like any other."""
     import logging

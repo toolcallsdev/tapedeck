@@ -1,7 +1,10 @@
 """The account's Backrooms link: the Mac app hands it to the server, and any device on the account shows."""
+import hashlib
+import time
 from types import SimpleNamespace
 
 import pytest
+import requests
 from starlette.testclient import TestClient
 
 from tapedeck import backrooms
@@ -18,11 +21,16 @@ H = {"Authorization": f"Bearer {OWNER}"}
 @pytest.fixture
 def wire(deck_env, monkeypatch):
     """Every request the server would send Backrooms, and a privacy rule hiding one song."""
-    w = SimpleNamespace(calls=[], code=200)
+    w = SimpleNamespace(calls=[], code=200, asked=[], ended=(), down=False)
 
-    def send(link, method, body=None):
-        w.calls.append((link["base"], link["token"], method, body))
-        return w.code
+    def send(link, method, body=None, path="activity"):
+        if path != "activity":  # about the link itself, not about a song
+            w.asked.append((method, path, link["token"]))
+        else:
+            w.calls.append((link["base"], link["token"], method, body))
+        if w.down:
+            raise requests.ConnectionError
+        return 401 if link["token"] in w.ended else w.code
 
     monkeypatch.setattr(backrooms, "_send", send)
     monkeypatch.setattr(backrooms, "_private", lambda account, vid: vid == "privateSong")
@@ -40,6 +48,12 @@ def client(wire):
 
 def now(c, song):
     return c.post("/api/backrooms/now", headers=H, json={"now": song})
+
+
+def app_pauses(c, link, paused=True):
+    """The desktop app on a server that is on another computer: it says which link it has, and never sends the token."""
+    r = c.patch(f"/api/backrooms?linked={hashlib.sha256(link['token'].encode()).hexdigest()}", headers=H, json={"paused": paused})
+    return r.json()["paused"]
 
 
 def test_link_is_owner_only_and_the_token_never_comes_back(client, wire):
@@ -197,6 +211,13 @@ def test_pausing_sharing_on_the_mac_takes_down_the_phone_song(client, wire):
     assert [m for _, _, m, _ in wire.calls] == ["PUT", "DELETE"]
 
 
+def test_disconnecting_takes_down_the_phone_song(client, wire):
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    client.delete("/api/backrooms", headers=H)
+    assert [(token, m) for _, token, m, _ in wire.calls] == [(TOKEN, "PUT"), (TOKEN, "DELETE")]
+
+
 def test_removing_an_account_drops_its_link(wire):
     from tapedeck.store import Store
     store = Store()
@@ -235,3 +256,128 @@ def test_only_the_owner_pauses_and_only_with_true_or_false(client, wire):
     for bad in ({}, {"paused": "yes"}, {"paused": None}, {"paused": True, "token": TOKEN}):
         assert client.patch("/api/backrooms", headers=H, json=bad).status_code == 400
     assert client.get("/api/backrooms", headers=H).json()["paused"] is False
+
+
+def test_a_pause_made_in_the_web_page_holds_when_the_mac_app_starts_again(client, wire, deck_env):
+    """The Mac app hands over its saved link, `paused` as that app last had it, at every start. That is nobody's Resume."""
+    deck_env.song_row = lambda vid: {"videoId": vid, "title": "Never Gonna", "artists": [{"name": "Rick", "id": "UCrick"}], "album": None}
+
+    def hidden():  # what the Mac app asks before it tells the Backrooms about a song by itself
+        return client.get(f"/api/private/check?video_id={SONG['video_id']}", headers=H).json()["private"]
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert hidden() is False
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert hidden() is True, "a Mac app that is running stops too"
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert wire.calls == [] and hidden() is True
+    assert client.patch("/api/backrooms", headers=H, json={"paused": False}).json()["paused"] is False
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+    assert hidden() is False
+    # Pause and Resume in the Mac app itself: a resume there counts, also after a pause in the web page.
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert client.put("/api/backrooms", headers=H, json={**LINK, "paused": True}).json()["paused"] is True
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+
+
+def test_a_resume_in_the_mac_app_that_never_arrived_counts_at_its_next_start(client, wire):
+    """It pauses a server on another computer without the token (PATCH). That server didn't answer when Resume was pressed."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    assert app_pauses(client, LINK) is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert client.put("/api/backrooms", headers=H, json=LINK).json()["paused"] is False
+    assert now(client, SONG).json() == {"shared": True}
+
+
+def test_disconnecting_in_the_web_page_ends_the_link_for_every_app(client, wire):
+    """The Mac app has its own copy: only the Backrooms can end that one."""
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.asked.clear()
+    assert client.delete("/api/backrooms", headers=H).json()["connected"] is False
+    assert wire.asked == [], "a Mac app that pauses on someone else's server takes only the copy there down"
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.asked.clear()
+    got = client.delete("/api/backrooms?end=1", headers=H).json()
+    assert (got["connected"], got["ended"]) == (False, True)
+    assert wire.asked == [("DELETE", "pair", TOKEN)]
+    client.put("/api/backrooms", headers=H, json=LINK)
+    wire.ended = {TOKEN}
+    assert client.delete("/api/backrooms?end=1", headers=H).json()["ended"] is True, "it was over already"
+    wire.ended = ()
+    for no_answer in ({"code": 503}, {"down": True}):
+        client.put("/api/backrooms", headers=H, json=LINK)
+        vars(wire).update(no_answer)
+        got = client.delete("/api/backrooms?end=1", headers=H).json()
+        assert (got["connected"], got["ended"]) == (False, False), "the page can say that one step is left"
+
+
+def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client, wire):
+    """A laptop's tab reports its paused song when it comes to the front, while the phone plays on."""
+    other = {**SONG, "video_id": "M7lc1UVf-VE", "title": "Other", "paused": True}
+    client.put("/api/backrooms", headers=H, json=LINK)
+    now(client, SONG)
+    assert now(client, other).json() == {"shared": False}
+    assert [b["title"] for _, _, _, b in wire.calls] == ["Never Gonna"]
+    assert backrooms.tick(clock=time.monotonic() + 101) == 1 and wire.calls[-1][3]["title"] == "Never Gonna", "and it is kept alive"
+    now(client, {**SONG, "paused": True})
+    now(client, other)
+    assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"
+    now(client, {**SONG, "position_ms": 200000})
+    assert now(client, other).json() == {"shared": True}, "nor after the song has ended"
+
+
+def test_a_link_that_has_ended_is_not_taken(client, wire):
+    """The Backrooms keeps one link per person. A first computer whose link ended when a second one connected doesn't
+    know that, and hands its old one over at its next start."""
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+    client.put("/api/backrooms", headers=H, json=old)
+    wire.ended = {TOKEN}
+    assert client.put("/api/backrooms", headers=H, json=new).status_code == 200
+    assert now(client, SONG).json() == {"shared": True}
+    refused = client.put("/api/backrooms", headers=H, json=old)
+    assert (refused.status_code, "ended" in refused.json()["error"]) == (409, True)
+    assert now(client, {**SONG, "position_ms": 90000}).json() == {"shared": True}, "the link that works stays"
+    client.delete("/api/backrooms", headers=H)
+    client.put("/api/backrooms", headers=H, json=old)
+    assert client.get("/api/backrooms", headers=H).json()["connected"] is False, "nor does it show as connected"
+    for no_answer in ({"code": 503}, {"down": True}):
+        vars(wire).update(no_answer)
+        assert client.put("/api/backrooms", headers=H, json=new).status_code == 200, "no answer is no reason to refuse one"
+        client.delete("/api/backrooms", headers=H)
+
+
+def test_pause_in_an_app_whose_own_link_has_ended_still_stops_the_sharing(client, wire):
+    """That app still says "Connected", and "Sharing is paused" after the press: the link that took its place has to stop."""
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+    client.put("/api/backrooms", headers=H, json=old)
+    client.put("/api/backrooms", headers=H, json=new)
+    wire.ended = {TOKEN}
+    now(client, SONG)
+    assert client.put("/api/backrooms", headers=H, json={**old, "paused": True}).status_code == 409
+    assert client.get("/api/backrooms", headers=H).json()["paused"] is True
+    assert now(client, SONG).json() == {"shared": False}
+    assert [(token, m) for _, token, m, _ in wire.calls] == [(new["token"], "PUT"), (new["token"], "DELETE")]
+    assert client.put("/api/backrooms", headers=H, json=new).json()["paused"] is True, "the other app starting is nobody's Resume"
+    # Paused in the app with the good link: the old one saying so again does not take that app's Resume away.
+    client.put("/api/backrooms", headers=H, json={**new, "paused": True})
+    client.put("/api/backrooms", headers=H, json={**old, "paused": True})
+    assert client.put("/api/backrooms", headers=H, json=new).json()["paused"] is False
+
+
+def test_the_same_pause_on_a_server_on_another_computer_holds_too(client, wire):
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+
+    def new_app_starts():
+        return client.put("/api/backrooms", headers=H, json=new).json()["paused"]
+    client.put("/api/backrooms", headers=H, json=new)
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is True, "the other app starting is nobody's Resume"
+    assert app_pauses(client, new, False) is False
+    # Paused in the web page: the old app starting, left paused earlier, says so again and that does not end the hold.
+    client.patch("/api/backrooms", headers=H, json={"paused": True})
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is True
+    # Paused in the app with the good link: the old one saying so again does not take that app's Resume away.
+    assert app_pauses(client, new) is True
+    assert app_pauses(client, old) is True
+    assert new_app_starts() is False

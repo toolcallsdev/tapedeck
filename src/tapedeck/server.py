@@ -642,8 +642,8 @@ def _owner_scope(request) -> str:
 
 
 async def r_backrooms(request):
-    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}); nothing
-    ever returns the token."""
+    """The account's Backrooms link: the Mac app hands it over (PUT), any app may pause it (PATCH {paused}) or end it
+    (DELETE ?end=1; a plain DELETE only removes the copy here); nothing ever returns the token."""
     account = _owner_scope(request)
     if request.method == "GET":
         return ok(await _thread(lambda: backrooms.status(account)))
@@ -651,16 +651,17 @@ async def r_backrooms(request):
         def forget():
             if backrooms.status(account)["paused"]:  # without a link there is no pause
                 request.app.state.social.listening.restart(account)
-            return backrooms.forget(account)
+            return backrooms.forget(account, end=request.query_params.get("end") == "1")
         return ok(await _thread(forget))
     # The server's owner can read what is stored here: a person must not leave their Backrooms token with it.
     if account != OWNER:
         raise PermissionError("only the owner account can link Backrooms on this server")
-    data, change = await body(request), backrooms.pause if request.method == "PATCH" else backrooms.adopt
+    data = await body(request)
 
     def apply():
         paused = backrooms.status(account)["paused"]
-        out = change(account, data)
+        out = (backrooms.pause(account, data, linked=request.query_params.get("linked")) if request.method == "PATCH"
+               else backrooms.adopt(account, data))
         if paused and not out["paused"]:
             request.app.state.social.listening.restart(account)
         return out
@@ -673,13 +674,18 @@ async def r_backrooms_now(request):
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        request.app.state.social.listening.report(account, data.get("now"))
+        listening = request.app.state.social.listening
+        listening.report(account, data.get("now"))
+        if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+            return {"shared": False}
         return backrooms.report(account, data.get("now"))
     return ok(await _thread(report))
 
 
 def r_private_check(request):
     private = deck(request).private_check(request.query_params.get("video_id", ""))
+    # The Mac app tells the Backrooms what it plays by itself, and asks here first: a pause made in another app counts there too.
+    private = private or backrooms.status(request.state.account)["paused"]
     return JSONResponse({"private": private}, headers={"Cache-Control": "no-store"})
 
 
@@ -821,7 +827,11 @@ async def r_admin_user(request):
     if request.method == "GET":
         return _private(await _thread(lambda: _admin(request).user(account)))
     if request.method == "DELETE":
-        return _private(await _thread(lambda: _admin(request).delete(account)))
+        def delete():
+            done = _admin(request).delete(account)
+            request.app.state.social.jams.settle()  # now, before someone new gets the same name
+            return done
+        return _private(await _thread(delete))
     await _thread(lambda: _admin(request))
     data = await body(request)
     after = request.app.state.social.listening.after
@@ -1045,6 +1055,7 @@ async def r_encryption(request):
         signed_out = 0
         if on:
             signed_out = sealed.turn_on(store, password, stamp, keep=token)
+            request.app.state.social.jams.settle()  # a jam they are in stays off the disk from now on, whatever happens to the account
         else:
             sealed.turn_off(store, password, stamp)
         if on and store.account == OWNER:

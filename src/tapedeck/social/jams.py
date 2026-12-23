@@ -80,6 +80,11 @@ class Jams:
         with self._lock:
             return {p["who"]: j.data["code"] for j in self._live() if _who(account) in j.data["invited"] for p in j.here().values()}
 
+    def settle(self) -> None:
+        """Bring every jam up to now, without waiting for someone to look: whoever may not take part any more is out."""
+        with self._lock:
+            self._live()
+
     def start(self, account: str, data: dict) -> dict:
         people.check(account)
         who, now = _who(account), self._now()
@@ -176,12 +181,14 @@ class Jams:
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise ValueError("people must be a list of ids")
         with self._lock:
-            jam, _ = self._in(who, jam_id)
+            jam, pid = self._in(who, jam_id)
             here = set(people.others(account))
             for name in names:
                 if name not in here:
                     raise LookupError("There is nobody by that name on this server")
                 if not jam.find(_who(name)) and _who(name) not in jam.data["invited"]:
+                    if jam.was_removed(_who(name)) and pid != jam.host:
+                        raise PermissionError("The host removed them from this jam")
                     jam.invite(_who(name))
             return self._done(jam, who)
 
@@ -318,11 +325,13 @@ class Jams:
     def _settle(self, jam: Jam, now: float) -> None:
         """Bring the jam up to now. Someone who may not take part any more is out of it: they can't leave by themselves.
         A rule its person adds while it plays takes their songs out again; only the owner account has rules."""
+        self._secret(jam)  # noted at every look: a jam is written only when it changes, and by then an account can be gone
         jam.settle(now)
         for pid, p in list(jam.here().items()):
             source, _, account = p["who"].partition(":")
             if source == "server" and not jam.ended and not people.takes_part(account):
                 jam.leave(pid, now)
+        jam.data["invited"] = [w for w in jam.data["invited"] if people.takes_part(w.partition(":")[2])]  # the name can be used again
         pid = next((pid for pid, p in jam.data["people"].items() if p["who"] == _who(OWNER)), None)
         if pid and not jam.ended:
             hidden = people.hides(open_store(OWNER))
@@ -346,11 +355,8 @@ class Jams:
         return jam, pid
 
     def _jam_of(self, who: str) -> Jam | None:
-        jam = next((j for j in self._all().values() if not j.ended and j.find(who)), None)
-        if jam:
-            jam.touch(jam.find(who), self._now())
-            self._settle(jam, self._now())
-        return None if jam is None or jam.ended else jam
+        """Asking this is no sign of life: a person's other devices ask it too, all day long."""
+        return next((j for j in self._live() if j.find(who)), None)
 
     def _done(self, jam: Jam, who: str, looks: bool = False, key: Key | None = None) -> dict:
         """Bring the jam up to now, keep it, and answer with this person's view. `looks`: it is the host's app that asks
@@ -385,9 +391,10 @@ class Jams:
 
     def _secret(self, jam: Jam) -> bool:
         """Someone in it keeps their listening encrypted, and this queue is what they listen to: then the jam lives in
-        memory only, and a restart ends it."""
+        memory only, and a restart ends it. Once so, it stays so: a deleted account can't be asked any more."""
         here = (p["who"].partition(":") for p in jam.data["people"].values())
-        return any(open_store(name).encrypted for source, _, name in here if source == "server")
+        jam.data["secret"] = jam.data.get("secret") or any(open_store(name).encrypted for source, _, name in here if source == "server")
+        return jam.data["secret"]
 
     def _forget(self, jam: Jam) -> None:
         self._jams.pop(jam.data["id"], None)

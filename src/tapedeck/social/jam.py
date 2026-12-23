@@ -109,7 +109,7 @@ class Jam:
         if pid := self.find(who):
             self.touch(pid, now)
             return pid
-        if self.was_removed(who):
+        if self.was_removed(who) and who not in self.data["invited"]:  # the host can ask them back
             raise PermissionError("The host removed you from this jam")
         if len(self.here()) >= PEOPLE_MAX:
             raise Conflict(f"This jam is full ({PEOPLE_MAX} people)")
@@ -334,8 +334,10 @@ class Jam:
 
     def _seek(self, pid, action, now):
         self._need_control(pid)
-        self._anchor(_ms(action.get("position_ms"), "position_ms"), now)
-        self.data["done"] = False
+        position = _ms(action.get("position_ms"), "position_ms")
+        if self.current():  # without a song the jam still waits for its first one
+            self._anchor(position, now)
+            self.data["done"] = False
 
     def _next(self, pid, action, now):
         self._need_control(pid)

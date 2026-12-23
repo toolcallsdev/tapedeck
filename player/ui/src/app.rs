@@ -3427,8 +3427,8 @@ impl App {
                         // Start on the first song (↵ plays it), as in the design; otherwise the first row.
                         let items = palette::items(self);
                         self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
-                        let page = if self.route == Route::Search { Task::batch([self.list_top(), self.want_search_covers()]) } else { Task::none() };
-                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page, self.show_selected()])
+                        let page = if self.route == Route::Search { self.want_search_covers() } else { Task::none() };
+                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page])
                     }
                     Err(e) => {
                         self.search = Load::Failed(e);
@@ -3829,7 +3829,7 @@ impl App {
             Message::QueueClear => {
                 self.queue.clear_upcoming();
                 self.queue_focus = None;
-                self.list_top()
+                if false { self.list_top() } else { Task::none() }
             }
             Message::Autoplay(on) => {
                 self.store.save_autoplay(on);

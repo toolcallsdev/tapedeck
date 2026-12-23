@@ -1,4 +1,8 @@
 """What friends are listening to: people on this server who allow it."""
+import json
+import threading
+import time
+
 import pytest
 from social_kit import World, now, song
 
@@ -31,6 +35,21 @@ def test_a_friend_who_shares_shows_the_song_playing_now(world):
     assert (f["position_ms"], f["duration_ms"]) == (65000, 200000), "the server counts the position on by itself"
     assert f["at"] == world.clock.at - 65
     assert friends(world.sara) == [], "you are not in your own list"
+
+
+def test_half_an_emoji_in_what_someone_plays_does_not_break_the_list(world):
+    """A request can carry half a character as an escape, no answer can: nobody who may see them would get the list."""
+    share(world.sara)
+    half = "\ud83d"
+
+    def play(**odd):
+        body = now({**A, "title": f"Song {half}", "artists": [f"Artist {half}"], "album": f"Album {half}", "cover": A["cover"] + half, **odd})
+        return world.client.post("/api/social/now", headers={**world.sara.headers, "Content-Type": "application/json"},
+                                 content=json.dumps(body)).status_code
+    assert play() == 200
+    [f] = friends(world.omar)
+    assert [f["track"][k] for k in ("title", "artists", "album", "cover")] == ["Song", ["Artist"], "Album", A["cover"]]
+    assert play(title=half) == 400, "no title is left"
 
 
 def played(world, account, s, ago):
@@ -110,6 +129,28 @@ def test_a_song_that_cannot_be_checked_is_private(world, deck_env):
     world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Someone else", "label": "x"})
     world.owner.ok("POST", "/api/social/now", now(A))  # FakeYTM has no song_row: the lookup fails
     assert friends(world.sara) == []
+
+
+def test_the_list_does_not_wait_for_a_youtube_music_that_gives_no_answer(world, catalog, deck_env):
+    answers, asked, song_row = threading.Event(), [], deck_env.song_row
+
+    def silent(vid):
+        asked.append(vid)
+        answers.wait(15)  # half the client's own time limit
+        return song_row(vid)
+    deck_env.song_row = silent
+    share(world.owner)
+    world.clock.tick(100)
+    played(world, "owner", B, 50)
+    played(world, "owner", A, 1)
+    world.owner.ok("POST", "/api/private", {"kind": "artist", "key": "Someone else", "label": "x"})
+    began = time.monotonic()
+    seen = friends(world.sara)
+    assert time.monotonic() - began < 10
+    assert seen == friends(world.sara) == [], "a song that is still being checked is private"
+    assert sorted(asked) == [A["video_id"], B["video_id"]], "the next poll waits for the same lookups and starts none"
+    answers.set()
+    assert friends(world.sara)[0]["track"]["title"] == "Song A"
 
 
 def _pause(world, link, how, on):

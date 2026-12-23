@@ -33,9 +33,9 @@ const ROUTES = {
   "GET /api/profile": () => ({ playlists: [], top_artists: [{ name: "Night Drive", artist_id: "UC1", cover: "https://img.example/1" }] }), "GET /api/album/MPRE1": () => ({ title: "One", artists: ["Band 1"], year: "2026", cover: "https://img.example/1", tracks: SONGS.slice(0, 5) }),
   "GET /api/artist/UC1": () => ({ title: "Night Drive", cover: "https://img.example/1", songs: SONGS.slice(0, 6), albums: [{ kind: "album", title: "One", album_id: "MPRE1", artists: ["Night Drive"] }] }),
   "GET /api/social/settings": () => ({ share_listening: W.share }), "PUT /api/social/settings": (b) => { W.share = b.share_listening; return { share_listening: W.share }; },
-  "GET /api/backrooms": () => W.link, "PATCH /api/backrooms": (b) => (W.link = { ...W.link, paused: b.paused }), "DELETE /api/backrooms": () => (W.link = { connected: false, username: null, paused: false, can_pause: true }),
+  "GET /api/backrooms": () => W.link, "PATCH /api/backrooms": (b) => (W.link = { ...W.link, paused: b.paused }), "DELETE /api/backrooms": () => { W.link = { connected: false, username: null, paused: false, can_pause: true }; return { ...W.link, ended: true }; },
   "GET /api/private": () => (W.me.role === "owner" ? W.rules : ERR(403, "owner only")), "GET /api/permissions": () => W.perms, "PUT /api/permissions": (b) => Object.assign(W.perms, b),
-  "GET /api/privacy/settings": () => W.taste, "PUT /api/privacy/settings": (b) => Object.assign(W.taste, b), "GET /api/proxy": () => (W.me.role === "owner" ? { configured: false, url: null } : ERR(403, "owner only")),
+  "GET /api/privacy/settings": () => W.taste, "PUT /api/privacy/settings": (b) => Object.assign(W.taste, b), "GET /api/proxy": () => (W.me.role === "owner" ? { configured: false, url: null, ...W.proxy } : ERR(403, "owner only")),
   "PUT /api/privacy/encryption": (b) => { if (b.password !== "right") return ERR(403, "That password isn't right"); W.me.history_encrypted = b.on; return { history_encrypted: b.on, signed_out: b.on ? 2 : 0 }; },
   "POST /api/events": (b) => { if (b.event === "dislike") { W.disliked.unshift({ at: Date.now() / 1000, track: b.track }); W.likes = W.likes.filter((t) => t.video_id !== b.track.video_id); } if (b.event === "like") W.likes.push(b.track); return { ok: true }; },
   "GET /api/dislikes": () => (W.old ? ERR(404, "Not Found") : W.disliked),
@@ -125,7 +125,10 @@ const sent = (what) => W.seen.filter(([k]) => k === what).map(([, b]) => b);
     await until("and Resume", () => W.link.paused === false);
     await row("The Backrooms").getByRole("button", { name: "Disconnect" }).click();
     ok(W.link.connected, "one press does not disconnect");
+    const ending = page.waitForRequest((r) => r.method() === "DELETE" && r.url().endsWith("/api/backrooms?end=1"));
     await row("The Backrooms").getByRole("button", { name: /again/ }).click();
+    await ending;
+    await toast(page, "Disconnected from the Backrooms");
     await row("The Backrooms").getByText("Connect it in the Tapedeck app").waitFor();
     ok(!W.link.connected, "two do, and the row says how to connect");
 
@@ -288,6 +291,12 @@ const sent = (what) => W.seen.filter(([k]) => k === what).map(([, b]) => b);
     await page.locator(".pref-form").getByRole("button", { name: "Test" }).click();
     await page.locator(".pref-said.bad", { hasText: "Nothing answers" }).waitFor();
     same(sent("POST /api/admin/settings/navidrome/test"), [{ url: "http://nowhere", user: "t" }], "Test leaves the saved password to the server");
+    W.proxy = { configured: true, url: "http://10.0.0.1:8080", locked: true };
+    await go(page, "#/admin/users");
+    await go(page, "#/admin/settings");
+    const outside = page.locator("form.pref", { has: page.getByLabel("Outbound proxy") });
+    await outside.getByText("Set where the server starts").waitFor();
+    ok(await page.getByLabel("Outbound proxy").isDisabled() && await outside.getByRole("button", { name: "Save" }).count() === 0, "a proxy set where the server starts can't be changed here");
 
     // A person: like everyone, or an exception; one who listens privately.
     await go(page, "#/admin/users/sara");

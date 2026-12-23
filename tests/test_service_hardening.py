@@ -623,7 +623,7 @@ def test_download_worker_survives_sqlite_error_and_processes_next_job(deck_env, 
 
     real_expand = service.expand
 
-    def fake_expand(items, ytm, say=lambda msg: None):
+    def fake_expand(items, ytm, say=lambda msg: None, lost=None):
         if items[0]["video_id"] == "fail0000001":
             raise RuntimeError("boom")
         return real_expand(items, ytm, say)
@@ -817,6 +817,58 @@ def test_undo_job_is_async_scan_toctou_safe_and_never_rmdirs_library_root(deck_e
     finally:
         scan_release.set()
         log.close()
+
+
+@pytest.mark.parametrize("away", ["the folder is gone", "an empty mount point stays", "the settings name another folder now"])
+def test_undo_while_the_music_drive_is_away_changes_nothing(deck_env, monkeypatch, tmp_path, away):
+    from tapedeck import config, service
+    from tapedeck.library import Log
+
+    drive = config.library()
+    songs = [drive / "Artist" / "Album" / f"0{i} Song.m4a" for i in (1, 2)]
+    songs[0].parent.mkdir(parents=True)
+    log = Log()
+    job = log.new_job(label="Album", status="done")
+    for vid, song in zip(("aaaaaaaaaaa", "bbbbbbbbbbb"), songs, strict=True):
+        song.write_bytes(b"audio")
+        log.add(job, vid, None, song, {"title": "Song", "artist": "Artist", "album": "Album"})
+
+    drive.rename(tmp_path / "in a drawer")
+    if away == "an empty mount point stays":
+        drive.mkdir()
+    elif away == "the settings name another folder now":
+        (tmp_path / "other" / "Someone").mkdir(parents=True)
+        monkeypatch.setenv("TAPEDECK_LIBRARY", str(tmp_path / "other"))
+    with pytest.raises(ValueError, match="Connect its drive"):
+        service.Deck("owner").undo(job)
+    assert log.job_files(job) == songs and log.job(job)["status"] == "done"
+
+    if drive.exists():
+        drive.rmdir()
+    (tmp_path / "in a drawer").rename(drive)
+    songs[0].unlink()  # by hand: that one is really gone, and doesn't keep the rest from being undone
+    assert service.Deck("owner").undo(job) == 1
+    assert not songs[1].exists() and log.job_files(job) == [] and log.job(job)["status"] == "undone"
+
+
+def test_undo_takes_the_songs_that_are_there_and_keeps_those_on_a_drive_that_is_away(deck_env, tmp_path):
+    from tapedeck import config, service
+    from tapedeck.library import Log
+
+    drive, now = config.library(), tmp_path / "new folder"  # changed while it was downloading, or since
+    away, here = (root / "Artist" / "Album" / f"0{i} Song.m4a" for i, root in enumerate((drive, now), 1))
+    log = Log()
+    job = log.new_job(label="Album", status="done")
+    for vid, song in (("aaaaaaaaaaa", away), ("bbbbbbbbbbb", here)):
+        song.parent.mkdir(parents=True)
+        song.write_bytes(b"audio")
+        log.add(job, vid, None, song, {"title": "Song", "artist": "Artist", "album": "Album"})
+    drive.rename(tmp_path / "in a drawer")
+    assert service.Deck("owner").undo(job) == 1
+    assert not here.exists() and log.job_files(job) == [away] and log.job(job)["status"] == "done"
+    (tmp_path / "in a drawer").rename(drive)
+    assert service.Deck("owner").undo(job) == 1
+    assert not away.exists() and log.job_files(job) == [] and log.job(job)["status"] == "undone"
 
 
 # ---- Slice 6: privacy/data bugs, visitor/imports locks, smoothness wins ------------------------

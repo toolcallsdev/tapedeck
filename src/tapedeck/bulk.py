@@ -33,8 +33,8 @@ class NotThere(Exception):
 
 def _transient(e: BaseException | None) -> bool:
     """A failure that says nothing about the song: no connection, a timeout, a rate limit or server error (429, 5xx),
-    or an HTML error page where JSON was expected (ytmusicapi parses the body before it checks the status, so those
-    arrive as JSONDecodeError). ytmusicapi raises YTMusicServerError for every status from 400; 400 and 404 mean the
+    or a web page where JSON was expected (sent as a refusal it arrives as requests.HTTPError, see ytm.py; sent with a
+    200, as JSONDecodeError). ytmusicapi raises YTMusicServerError for every status from 400; 400 and 404 mean the
     thing isn't there."""
     import json
 
@@ -50,7 +50,8 @@ def _transient(e: BaseException | None) -> bool:
 
 
 def _video_lookup(ytm, store, want: dict) -> tuple[dict | None, bool]:
-    """A Takeout row is only a video id: fetch its title and artist once (cached a week). Returns (hit, fresh)."""
+    """A Takeout row is a video id, at most with a title, artists and album: fetch the song once (cached a week).
+    Returns (hit, fresh)."""
     k = f"vid:{want['video_id']}"
     known, hit = store.xmatch_get(k)
     if known:
@@ -64,6 +65,11 @@ def _video_lookup(ytm, store, want: dict) -> tuple[dict | None, bool]:
     hit = t.to_dict() if t and t.title else None
     store.xmatch_put(k, hit)  # an answer YouTube Music gave, so it can be cached
     return hit, True
+
+
+def _own_row(want: dict) -> dict | None:
+    """What the export itself says about a YouTube Music song: Takeout's library file has its title, artists and album."""
+    return Track.from_dict(want).to_dict() if want.get("video_id") and want.get("title") else None
 
 
 def _video(ytm, store, want: dict) -> dict | None:
@@ -101,16 +107,14 @@ def _artist(ytm, store, want: dict) -> dict | None:
     return _artist_lookup(ytm, store, want)[0]
 
 
-def _lookup_key(item: dict) -> tuple[str, str] | None:
-    """In-batch deduplication key for an import item, or None when no external lookup is needed."""
+def _lookup_key(item: dict) -> tuple[str, str]:
+    """In-batch deduplication key for an import item."""
     want = item["want"]
     if item["what"] == "artist":
         cid = want.get("artist_id")
         return ("artist", f"channel:{cid}" if cid else f"artist:{key(want['name'])}")
-    if want.get("video_id") and not want.get("title"):
-        return ("vid", f"vid:{want['video_id']}")
     if want.get("video_id"):
-        return None
+        return ("vid", f"vid:{want['video_id']}")
     sid = want.get("spotify_id")
     return ("song", f"spotify:{sid}") if sid else ("song", f"song:{song_key(want)}")
 
@@ -153,11 +157,11 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             if item["what"] == "artist":
                 hit, fresh = _artist_lookup(ytm, thread_store(), want)
                 return "ok", hit, fresh
-            if want.get("video_id") and not want.get("title"):
+            if want.get("video_id"):
                 hit, fresh = _video_lookup(ytm, thread_store(), want)
+                if own := _own_row(want):
+                    hit = {**own, **{k: v for k, v in (hit or {}).items() if v}}
                 return "ok", hit, fresh
-            if want.get("video_id"):  # already a YouTube Music song
-                return "ok", Track.from_dict(want).to_dict(), False
             st = thread_store()
             if match_fresh is not None:
                 hit, fresh = match_fresh(ytm, st, want)
@@ -165,7 +169,7 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
             fresh = not (cached and cached(st, want))
             return "ok", match_song(ytm, st, want), fresh
         except NotThere:
-            return "ok", None, True
+            return "ok", _own_row(want), True
         except Exception as e:
             kind = "outage" if _transient(e) else "broken"
             logger.warning("lookup for import %s item %s failed (%s); will retry", iid, item["seq"], kind, exc_info=True)
@@ -189,12 +193,11 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                 map_back: list[tuple[int, bool]] = []
                 for item in items:
                     dk = _lookup_key(item)
-                    if dk is not None and dk in leader_idx:
+                    if dk in leader_idx:
                         map_back.append((leader_idx[dk], False))
                     else:
                         idx = len(work)
-                        if dk is not None:
-                            leader_idx[dk] = idx
+                        leader_idx[dk] = idx
                         work.append(item)
                         map_back.append((idx, True))
                 work_results = list(ex.map(resolve, work))
@@ -218,7 +221,7 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                     seq = item["seq"]
                     broken_tries[seq] = broken_tries.get(seq, 0) + 1
                     if broken_tries[seq] >= ITEM_TRIES:
-                        settled.append((item, None))
+                        settled.append((item, _own_row(item["want"])))
                 # Outage errors on one song while YouTube Music answers others (or a lone failing tail item after YTM
                 # already answered earlier in this run): after OUTAGE_TRIES it is set aside as "unchecked", never a miss
                 # and never cached, so importing again retries it.
@@ -229,7 +232,7 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
                     seq = item["seq"]
                     outage_tries[seq] = outage_tries.get(seq, 0) + 1
                     if outage_tries[seq] >= OUTAGE_TRIES:
-                        settled.append(({**item, "unchecked": True}, None))
+                        settled.append(({**item, "unchecked": True}, _own_row(item["want"])))
                     elif fresh_ok <= since[seq]:
                         unproven_tail_outage = True
                 attributed = stubborn + stuck
@@ -253,6 +256,8 @@ def run(iid: int, account: str, ytm, open_store: Callable, match_song: Callable,
         store.finish_import(iid)
         return "done"
     except Exception as e:
+        if stop and stop.is_set():  # Python takes no new work while it exits
+            return "matching"
         logger.exception("import %s failed", iid)
         try:
             _open().finish_import(iid, "failed", f"Import stopped: {type(e).__name__}. Import again to finish.")

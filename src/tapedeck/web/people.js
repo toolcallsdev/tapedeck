@@ -15,7 +15,7 @@ async function loadMe() {
     ME = me;
     drawMe();
     if (me.may && Object.values(me.may).includes(false)) route();  // drawn before it was known what they may do
-  } catch { /* the server is away: the next start asks again */ }
+  } catch { /* the server is away: asked again once it answers */ }
 }
 // The account button, in the top bar and at the head of the phone's pages.
 function drawMe() {
@@ -400,7 +400,7 @@ function vAdminDownloads() {
     const busy = j.status === "running" || j.status === "queued", done = j.total || j.done ? `${j.done}${j.total ? ` of ${j.total}` : ""} songs${j.failed ? `, ${j.failed} failed` : ""}` : "";
     const row = setRow({ failed: "warning", undone: "arrow-counter-clockwise", done: "check-circle" }[j.status] || "download-simple", j.label || "Private download", [j.by, done, ago(j.created), j.error].filter(Boolean).join(" · "),
       busy && j.total ? meter(j.done / j.total) : chip(j.status, { done: "ok", failed: "bad" }[j.status] || ""),
-      j.can_undo ? twoClickButton("Undo", `Delete ${plural(j.done, "file")}`, "pill small danger", "arrow-counter-clockwise", async () => {
+      j.can_undo ? twoClickButton("Undo", `Delete ${plural(j.added, "file")}`, "pill small danger", "arrow-counter-clockwise", async () => {
         try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${plural(r.removed, "file")}`); refresh(); } catch (err) { toast(plainError(err), true); }
       }) : null);
     row.classList.add(j.status);

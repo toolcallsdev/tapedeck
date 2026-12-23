@@ -207,6 +207,9 @@ pub struct Job {
     pub total: u32,
     #[serde(default)]
     pub done: u32,
+    /// Files the job made, which are what Undo deletes. None: an older server, which doesn't say.
+    #[serde(default)]
+    pub added: Option<u32>,
     #[serde(default)]
     pub failed: u32,
     #[serde(default)]
@@ -584,8 +587,12 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub video_id: Option<String>,
     pub title: String,
+    /// Every name in one line.
     #[serde(default)]
     pub artist: Option<String>,
+    /// Each name; empty from a server that sends only the line.
+    #[serde(default)]
+    pub artists: Vec<String>,
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
@@ -885,6 +892,8 @@ pub struct AdminPerson {
     pub account: String,
     pub display_name: String,
     pub avatar: Option<String>,
+    /// Said of someone who is playing: nobody else sees what.
+    pub history_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -893,7 +902,7 @@ pub struct AdminPlaying {
     pub user: AdminPerson,
     pub device: String,
     pub started: f64,
-    /// The owner has hidden this song from other admins (`track` is then `None`).
+    /// The owner has hidden this song from other admins, or `user` encrypts their history (`track` is then `None`).
     pub private: bool,
     pub track: Option<Track>,
 }

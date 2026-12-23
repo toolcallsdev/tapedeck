@@ -39,7 +39,7 @@ async function vAllSettings() {
     prefs("Account", who,
       pref("Signed in as", null, value([me.username ? `@${me.username}` : null, ROLE[me.role]].filter(Boolean).join(" · ") || "Owner")),
       pref(me.server_name || "Server", null, value(location.origin, "mono")),
-      pref("Sign out of this browser", null, pillButton("Sign out", signOut, "ghost"))),
+      pref("Sign out of this browser", null, pillButton("Sign out", signOutHere, "ghost"))),
     prefs("Playback",
       pref("Autoplay", "When your music ends, keep playing songs like it", toggle(autoplayOn(), "Autoplay", setAutoplay)),
       pref("Show video songs in search", "Uploads and unreleased songs from YouTube, next to official ones", toggle(includeVideos(), "Show video songs in search", setIncludeVideos))),
@@ -102,7 +102,7 @@ function backroomsRow() {
     if (!b.connected) return pillOut("Open", BACKROOMS);
     const again = (next) => row.querySelector(".pref-e").replaceChildren(...[draw(next)].flat());
     return [b.can_pause ? act("", b.paused ? "Resume" : "Pause", async () => again(await api("/api/backrooms", { method: "PATCH", body: { paused: !b.paused } })), "ghost") : null,
-      twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { await api("/api/backrooms", { method: "DELETE" }); toast("Disconnected from the Backrooms"); again(await loadBackrooms()); } catch (err) { toast(plainError(err), true); } })].filter(Boolean);
+      twoClickButton("Disconnect", "Click again to disconnect", "pill small danger", "x", async () => { try { const { ended } = await api("/api/backrooms?end=1", { method: "DELETE" }); toast(ended ? "Disconnected from the Backrooms" : "Sharing stopped here. Check Connected Apps in the Backrooms to finish disconnecting"); again(await loadBackrooms()); } catch (err) { toast(plainError(err), true); } })].filter(Boolean);
   };
   return later(row, loadBackrooms(), draw);
 }
@@ -277,7 +277,7 @@ function navidromeSection(n, change) {
 function proxySection(p) {
   const state = (x) => (x.configured ? "In use for the catalog, covers and audio" : "Not set. A VPN that runs on the server is used by itself");
   const put = async (url) => { const r = await api("/api/proxy", { method: "PUT", body: { url } }); dropFeedCache(); toast(r.configured ? "Proxy saved and in use" : "Proxy cleared"); say(row, state(r)); };
-  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
+  const row = typed("Outbound proxy", state(p), p.url, (v) => put(v || null), { locked: p.locked, mono: true, placeholder: "socks5://127.0.0.1:1080 or http://host:8080" });
   const said = h("p", { class: "pref-said", role: "status", hidden: true }), input = row.querySelector("input");
   row.querySelector(".pref-e").append(act("", "Test", async () => { said.hidden = true; const r = await api("/api/proxy/test", { method: "POST", body: { url: input.value.trim() || null } }); said.textContent = r.detail; said.className = `pref-said ${r.ok ? "ok" : "bad"}`; said.hidden = false; }, "ghost"));
   return prefs("Proxy and VPN", row, said);

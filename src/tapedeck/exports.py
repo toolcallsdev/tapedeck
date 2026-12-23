@@ -384,6 +384,7 @@ def _spotify_id(uri) -> str | None:
 # A row missing what it needs (a podcast has no track name) is skipped, never guessed.
 _SPOTIFY_HISTORY = re.compile(r"^(streaming_?history|endsong)", re.IGNORECASE)
 MIN_PLAY_MS = 30_000  # Spotify itself doesn't count a play under 30 seconds as a stream
+MAX_PLAY_MS = 2**31 - 1  # 24 days: a longer one is no play, and could be a number the database can't hold
 
 
 def _play_time(v) -> float | None:
@@ -405,7 +406,7 @@ def _plays(data) -> list[Play]:
         ts = _play_time(r.get("ts") or r.get("endTime"))
         if not (title and artist) or ts is None or isinstance(ms, bool) or not isinstance(ms, (int, float)):
             continue
-        if ms < MIN_PLAY_MS:
+        if not MIN_PLAY_MS <= ms <= MAX_PLAY_MS:
             continue
         out.append(Play(ts, title, artist, _str(r.get("master_metadata_album_album_name")) or None, int(ms),
                         _spotify_id(r.get("spotify_track_uri"))))

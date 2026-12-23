@@ -5,16 +5,16 @@ artist or album the owner marked private in anything *personal*: library, feed, 
 It never sees file paths or timestamped history, and can't read or change the rules themselves.
 
 The rules also hold on the admin pages: an admin who isn't the owner doesn't see which hidden songs the owner plays or
-downloads (admin.py, with this module's Filter).
+downloads (admin.py, with this module's Filter). The library is shared, without those downloads (service.Deck).
 
 Public catalog results (search, album, artist, radio pages) are NOT filtered: they are the same for everyone,
 and an empty search for an artist would itself reveal that the artist is hidden. Instead, catalog items never
 carry personal marks (owned/liked) for private things in agent scope. Every read in service.Deck goes through
 Filter, so no route or tool can forget it.
 
-Two more rules close probing tricks: a song an agent itself asked to download is never hidden from that agent
-(it already knows it, and hiding it would reveal the privacy rule), and what agents may do at all is set by the
-owner's permissions (PERMISSIONS below), enforced in service.Deck.
+Two more rules close probing tricks: a song an agent itself asked to download is never hidden from that agent as a
+download (it already knows it, and hiding it would reveal the privacy rule), though what the owner plays and likes is, and
+what agents may do at all is set by the owner's permissions (PERMISSIONS below), enforced in service.Deck.
 """
 import re
 
@@ -86,13 +86,14 @@ class Filter:
         if scope not in SCOPES:
             raise ValueError(f"unknown scope {scope!r}")
         self.scope = scope
-        self.exempt = set(exempt)  # songs this agent asked for itself
+        self.exempt = set(exempt)  # songs this agent asked for itself: never hidden as downloads (hidden_file)
         self.songs = {r["key"] for r in rules if r["kind"] == "song"}
+        self.songs.update(v for r in rules for v in (r.get("songs") or "").split())  # on a hidden album
         self.artist_keys = {r["key"] for r in rules if r["kind"] == "artist"}
         self.artist_ids = {r["ref"] for r in rules if r["kind"] == "artist" and r.get("ref")}
         self.album_ids = {r["key"] for r in rules if r["kind"] == "album"}
         self.album_keys = {r["ref"] for r in rules if r["kind"] == "album" and r.get("ref")}
-        self._rule_tuples = tuple(sorted((r["kind"], r["key"], r.get("ref") or "") for r in rules))
+        self._rule_tuples = tuple(sorted((r["kind"], r["key"], r.get("ref") or "", r.get("songs") or "") for r in rules))
 
     @property
     def owner(self) -> bool:
@@ -107,7 +108,7 @@ class Filter:
 
     def hidden(self, t: dict) -> bool:
         """t is a Track dict (song/album/artist/playlist card) or a library row."""
-        if self.owner or (t.get("video_id") and t["video_id"] in self.exempt):
+        if self.owner:
             return False
         if t.get("video_id") and t["video_id"] in self.songs:
             return True
@@ -122,6 +123,17 @@ class Filter:
             return True
         album = t.get("album") or (t.get("title") if t.get("kind") == "album" else None)
         return bool(album and key(album) in self.album_keys)
+
+    def hidden_file(self, t: dict) -> bool:
+        """The same for a song in the library, as a file that is there."""
+        return t.get("video_id") not in self.exempt and self.hidden(t)
+
+    def hides_download(self, job: dict, rows: list[dict]) -> bool:
+        """`rows` are the library rows this download added. A song without one (it failed, or was there before) may be a
+        hidden one, and the download may be named after it, so only a download with all its songs there is shown."""
+        if job["status"] != "done" or job["failed"] or len(rows) < max(job["total"] or 0, job["done"] or 0, 1):
+            return True
+        return any(self.hidden(r) for r in rows)
 
     def is_private_meta(
         self,
@@ -165,7 +177,7 @@ class Filter:
             t = dict(t)
             if t.get("video_id"):
                 visible = not self.hidden(t)  # private items look exactly like ones you don't own: no tell
-                t["owned"] = visible and t["video_id"] in owned
+                t["owned"] = (visible or t["video_id"] in self.exempt) and t["video_id"] in owned
                 t["liked"] = visible and t["video_id"] in liked
             out.append(t)
         return out

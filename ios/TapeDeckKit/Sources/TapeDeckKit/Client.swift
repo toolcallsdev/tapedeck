@@ -186,8 +186,11 @@ public struct Client: Sendable {
         return try await send(request("GET", "api/feed", query: refresh ? [("refresh", "1"), tz] : [tz]))
     }
 
-    /// End this device's session on the server.
-    public func logout() async throws(ClientError) {
+    /// End this device's session on the server. `playing`: what it last said it plays (`reportNow`). A song that still plays
+    /// there is taken down first, while the token works. One that is paused, or was never put up, is not: the server keeps one
+    /// song for the whole account, so "nothing plays" would take down what another device plays by now.
+    public func logout(playing: NowPlaying?) async throws(ClientError) {
+        if playing?.paused == false { _ = try? await reportNow(nil) }
         let _: [String: Bool]? = try? await send(request("POST", "api/logout", body: [:]))
     }
 }

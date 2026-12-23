@@ -112,6 +112,7 @@ final class BackroomsLink {
             status = nil
             refused = false
             active = false
+            session?.told = nil
             queued = nil
             publisher = ActivityPublisher()
             return
@@ -395,6 +396,7 @@ final class BackroomsLink {
                 queued = nil
                 // Another sign-in since this loop began: its songs go with its own client, not this one.
                 guard current(client) else { queued = nil; return }
+                session?.told = next
                 do {
                     _ = try await client.reportNow(next)
                     retryAt = 0

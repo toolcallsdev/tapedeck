@@ -320,6 +320,24 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(try sentBody(), ["now": NSNull()])
     }
 
+    func testSigningOutTakesBackOnlyASongThatStillPlaysHere() async throws {
+        StubProtocol.answer = (200, #"{"shared": false}"#)
+        func asked(_ playing: NowPlaying?) async throws -> [String?] {
+            StubProtocol.seen = []
+            try await client.logout(playing: playing)
+            return StubProtocol.seen.map { $0.url?.path }
+        }
+        var song = NowPlaying(videoId: "dQw4w9WgXcQ", title: "Song", positionMs: 42000, paused: false)
+        let playing = try await asked(song)
+        XCTAssertEqual(playing, ["/api/backrooms/now", "/api/logout"])
+        // Another device may be playing by now: "nothing plays" would take its song down.
+        let idle = try await asked(nil)
+        XCTAssertEqual(idle, ["/api/logout"])
+        song.paused = true
+        let paused = try await asked(song)
+        XCTAssertEqual(paused, ["/api/logout"])
+    }
+
     func testListenAlongLooksASongUpById() async throws {
         StubProtocol.answer = (200, #"{"title": "Song", "artists": ["Artist"], "video_id": "dQw4w9WgXcQ", "kind": "song", "duration": 212}"#)
         let t = try await client.listenAlongTrack("dQw4w9WgXcQ")

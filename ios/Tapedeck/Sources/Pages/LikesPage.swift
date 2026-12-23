@@ -139,7 +139,10 @@ struct LikesPage: View {
         #endif
         guard let client = session.client else { return }
         do {
-            rows = try await client.likes()
+            let asked = session.hearts.sent(waiting: Outbox.app.pending)
+            let liked = try await client.likes()
+            session.hearts.hear(liked, asked: asked)
+            rows = liked
             failure = nil
         } catch ClientError.unauthorized {
             session.signedOut()
@@ -154,6 +157,7 @@ struct LikesPage: View {
     private func unlike(_ t: Track) {
         guard let client = session.client, let id = t.videoId, !id.isEmpty, !leaving.contains(id) else { return }
         withAnimation(.easeOut(duration: Th.motionRowOut)) { _ = leaving.insert(id) }
+        session.hearts.set(t, false)
         toast = "Removed from Liked Songs: \(t.title)"
         Task {
             try? await Task.sleep(for: .seconds(Th.motionRowOut))
@@ -162,11 +166,12 @@ struct LikesPage: View {
         }
         Task {
             do {
-                try await client.event(t, .unlike)
+                try await Outbox.app.send(t, .unlike, through: client)
             } catch ClientError.unauthorized {
                 session.signedOut()
             } catch {
                 // The server still has the like: read the list again so the page shows what is true.
+                if session.client?.token == client.token { session.hearts.set(t, true) }   // or someone else is signed in now
                 await load()
             }
         }

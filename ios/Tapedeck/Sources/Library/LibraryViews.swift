@@ -185,10 +185,11 @@ struct LibraryCreateSheet: View {
     }
 }
 
-/// The sort row (`library-1`): the sort glyph and the current sort (a menu), and the list or grid toggle at the right.
+/// The sort row (`library-1`): the sort glyph and the current sort (a menu), and the list or grid toggle at the right
+/// (none for the songs, which are always a list: `grid` is nil).
 struct LibrarySortRow: View {
     @Binding var sort: LibrarySort
-    @Binding var grid: Bool
+    let grid: Binding<Bool>?
 
     var body: some View {
         HStack {
@@ -206,14 +207,16 @@ struct LibrarySortRow: View {
             }
             .accessibilityIdentifier("library-sort")
             Spacer()
-            Button { Haptic.selection(); withAnimation(.snappy(duration: 0.2)) { grid.toggle() } } label: {
-                Image(systemName: grid ? "list.bullet" : "square.grid.2x2").font(.system(size: 18))
-                    .foregroundStyle(DS.text)
-                    .frame(width: DS.minTap, height: DS.minTap, alignment: .trailing).contentShape(Rectangle())
+            if let grid {
+                Button { Haptic.selection(); withAnimation(.snappy(duration: 0.2)) { grid.wrappedValue.toggle() } } label: {
+                    Image(systemName: grid.wrappedValue ? "list.bullet" : "square.grid.2x2").font(.system(size: 18))
+                        .foregroundStyle(DS.text)
+                        .frame(width: DS.minTap, height: DS.minTap, alignment: .trailing).contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale())
+                .accessibilityLabel(grid.wrappedValue ? "Show as list" : "Show as grid")
+                .accessibilityIdentifier("library-grid-toggle")
             }
-            .buttonStyle(PressScale())
-            .accessibilityLabel(grid ? "Show as list" : "Show as grid")
-            .accessibilityIdentifier("library-grid-toggle")
         }
         .padding(.horizontal, DS.inset)
     }

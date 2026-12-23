@@ -24,7 +24,10 @@ struct DownloadsPage: View {
         let entries = store.index.entries
         Group {
             if entries.isEmpty {
-                empty.frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if let problem = store.problem { banner(problem).padding(.top, 8) }
+                    empty.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 list(entries)
             }
@@ -51,12 +54,7 @@ struct DownloadsPage: View {
     private func list(_ entries: [OfflineEntry]) -> some View {
         List {
             title(store.index).downloadsRow()
-            if let problem = store.problem {
-                Banner(message: problem)
-                    .accessibilityIdentifier("downloads-problem")
-                    .padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s12)
-                    .downloadsRow()
-            }
+            if let problem = store.problem { banner(problem).downloadsRow() }
             ForEach(entries, id: \.id) { e in
                 DownloadRow(entry: e, received: store.received[e.id], expected: store.expected[e.id])
                     .contentShape(Rectangle())
@@ -82,6 +80,13 @@ struct DownloadsPage: View {
         } message: {
             Text("This frees \(OfflineSize.text(store.index.doneBytes)) on this iPhone. The songs stay on your server.")
         }
+    }
+
+    /// Why the last album or playlist couldn't be downloaded.
+    private func banner(_ problem: String) -> some View {
+        Banner(message: problem)
+            .accessibilityIdentifier("downloads-problem")
+            .padding(.horizontal, Th.pageInset390).padding(.bottom, Th.s12)
     }
 
     /// With downloads: the count line and the mint play button. (The page's title is the navigation bar's.)

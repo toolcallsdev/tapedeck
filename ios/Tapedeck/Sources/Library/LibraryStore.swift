@@ -39,6 +39,7 @@ struct LibraryEntry: Identifiable {
 final class LibraryStore {
     private(set) var songs: [Track]?
     private(set) var likes: [Track]?
+    /// Why there are no songs to show.
     private(set) var failure: ClientError?
     private(set) var albums: [LibraryEntry] = []
     private(set) var artists: [LibraryEntry] = []
@@ -59,7 +60,7 @@ final class LibraryStore {
         var firstError: ClientError?
         do { songs = try await client.library() } catch ClientError.unauthorized { signedOut(); return } catch { firstError = libraryError(error) }
         do { likes = try await client.likes() } catch ClientError.unauthorized { signedOut(); return } catch { firstError = firstError ?? libraryError(error) }
-        failure = songs == nil && likes == nil ? firstError : nil
+        failure = songs == nil ? firstError : nil   // the songs were asked for first
         derive()
     }
 

@@ -15,6 +15,8 @@ public struct Profile: Decodable, Sendable {
     public var topArtists: [TopArtist]
     public var topSongs: [PlayedTrack]
     public var playlists: [PlaylistCard]
+    /// How many there are. The server may send fewer cards (0.6.0 stops at 12).
+    public var playlistCount: Int
     public var recent: [PlayedTrack]
 
     public init(account: String, username: String? = nil, displayName: String, owner: Bool = false, devices: Int = 0,
@@ -22,11 +24,11 @@ public struct Profile: Decodable, Sendable {
                 playlists: [PlaylistCard] = [], recent: [PlayedTrack] = []) {
         self.account = account; self.username = username; self.displayName = displayName; self.owner = owner
         self.devices = devices; self.stats = stats; self.topArtists = topArtists; self.topSongs = topSongs
-        self.playlists = playlists; self.recent = recent
+        self.playlists = playlists; self.playlistCount = playlists.count; self.recent = recent
     }
 
     enum CodingKeys: String, CodingKey {
-        case account, username, displayName, owner, devices, stats, topArtists, topSongs, playlists, recent
+        case account, username, displayName, owner, devices, stats, topArtists, topSongs, playlists, playlistCount, recent
     }
 
     public init(from d: Decoder) throws {
@@ -39,7 +41,9 @@ public struct Profile: Decodable, Sendable {
         stats = try c.decode(ProfileStats.self, forKey: .stats)
         topArtists = try c.decodeIfPresent([TopArtist].self, forKey: .topArtists) ?? []
         topSongs = try c.decodeIfPresent([PlayedTrack].self, forKey: .topSongs) ?? []
-        playlists = try c.decodeIfPresent([PlaylistCard].self, forKey: .playlists) ?? []
+        let cards = try c.decodeIfPresent([PlaylistCard].self, forKey: .playlists) ?? []
+        playlists = cards
+        playlistCount = try c.decodeIfPresent(Int.self, forKey: .playlistCount) ?? cards.count
         recent = try c.decodeIfPresent([PlayedTrack].self, forKey: .recent) ?? []
     }
 }
@@ -186,6 +190,12 @@ public struct HistoryEntry: Decodable, Hashable, Identifiable, Sendable {
             out.append(.entry(k))
         }
         return out
+    }
+
+    /// The list with entries that were taken out of it back in their places (the server's order: the newest first).
+    public static func putBack(_ gone: [HistoryEntry], in list: [HistoryEntry]) -> [HistoryEntry] {
+        let there = Set(list.map(\.id))
+        return (list + gone.filter { !there.contains($0.id) }).sorted { ($0.ts, $0.id) > ($1.ts, $1.id) }
     }
 }
 

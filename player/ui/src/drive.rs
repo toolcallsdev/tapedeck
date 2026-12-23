@@ -1128,7 +1128,7 @@ fn every_row_of_the_command_pane_can_be_reached() {
     let all = "Show all results for \u{201c}abba\u{201d}";
     let last = "Paste a playlist link";
     assert_eq!([all, last].map(|row| d.in_sight("pane-list", row)), [true, true], "by the wheel");
-    // New results: the list starts at its top again, as the selection does.
+    // New results: the list starts at its top again.
     d.tell(Message::SearchDone(d.app.search_seq, Ok(found())));
     assert!(d.in_sight("pane-list", "Artist 0"), "new results");
     let mut missed = Vec::new();
@@ -1140,6 +1140,14 @@ fn every_row_of_the_command_pane_can_be_reached() {
         d.tell(named_key(Named::ArrowDown, false));
     }
     assert!(missed.is_empty(), "selected and not to be seen: {missed:?}");
+    // Their own playlists stand above the first song, which is selected: both are in sight for new results, and as they type on.
+    d.app.my_playlists = Load::Ready(["abba 1", "abba 2", "abba 3"].map(|name| my_row(name, name, "ready", 3)).into());
+    d.tell(Message::SearchDone(d.app.search_seq, Ok(found())));
+    let new = ["abba 1", "Song 0"].map(|row| d.in_sight("pane-list", row));
+    d.wheel(0.0, -600.0);
+    let scrolled = !d.in_sight("pane-list", "abba 1");
+    d.tell(Message::SearchInput("abb".into()));
+    assert_eq!((new, scrolled, d.in_sight("pane-list", "abba 1")), ([true; 2], true, true), "(new results, by the wheel, typing on)");
 }
 
 /// A link pasted on the Search page opens the pane and asks for no search. The page behind it, seen once the pane has

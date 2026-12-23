@@ -2378,7 +2378,8 @@ function drawArtist(d, id) {
     controls: [shuffleButton(), list.length ? roundButton("radio", "Start radio", () => startRadio(list[0])) : null,
       moreButton(title, (a) => openMenu(a, { kind: "artist", title, artist_id: id, artists: [] }, [], list))] }),
   ...(list.length ? [h("section", { class: "popular" }, sectionHead("Popular"), popular)] : []),
-  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })));
+  ...[["Albums", d.albums], ["Singles and EPs", d.singles], ["Fans also like", d.related]].filter(([, l]) => l && l.length).map(([label, items]) => shelf({ title: label, items })),
+  ...([list, d.albums, d.singles, d.related].some((l) => l && l.length) ? [] : [empty("music-notes", "No songs here")]));
 }
 
 // The menu of one of your playlists, or one shared with you. b: the page's three dots, when that page is open.

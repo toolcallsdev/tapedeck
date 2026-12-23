@@ -288,3 +288,14 @@ def test_a_spotify_playlist_with_more_songs_than_spotify_shows_says_so(more, say
     console.log(JSON.stringify(view.textContent));
     """)
     assert got == says
+
+
+@pytest.mark.parametrize(("albums", "says"), [([], "No songs here"), ([{"title": "LP"}], "")], ids=["nothing", "albums"])
+def test_an_artist_page_with_nothing_on_it_says_so(albums, says):
+    beside = """const band = () => [], songs = el, art = el, shuffleButton = el, roundButton = el, moreButton = el, shelf = el,
+      empty = (_, words) => h("p", { text: words });"""
+    got = page([fn("drawArtist"), beside], f"""
+    drawArtist({{ name: "Somebody", songs: [], albums: {json.dumps(albums)} }}, "spotify:artist:1");
+    console.log(JSON.stringify(view.textContent));
+    """)
+    assert got == says

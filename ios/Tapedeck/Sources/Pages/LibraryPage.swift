@@ -376,6 +376,8 @@ struct LibraryPage: View {
         case .playlists: path = []; filter = .playlists
         case .library: return
         }
+        // An open playlist, the import page and the create card are drawn over the stack: close them, or they hide the place.
+        model.close(); bringing = false; creating = false
         router.section = .library
     }
 

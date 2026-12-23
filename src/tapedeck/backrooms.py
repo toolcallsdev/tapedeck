@@ -125,11 +125,23 @@ def adopt(account: str, data: dict) -> dict:
         raise ValueError("paused must be true or false")  # noqa: TRY004  (400 to the client)
     link = {"base": base, "token": token, "username": username, "paused": paused}
     with _acct_lock(account):
-        held = Store(account=account).backrooms()
-        if held and held["token"] == token and held["paused"] and held.get("held") and not paused:
+        old = Store(account=account).backrooms()
+        if not old or old["token"] != token:
+            if _over(link):  # an app that hasn't noticed must not replace the link that took its place
+                raise Conflict("This Backrooms link has ended. Connect again")
+        elif old["paused"] and old.get("held") and not paused:
             link = {**link, "paused": True, "held": True}  # the Mac app starting with its saved link is nobody's Resume
         _keep(account, link)
     return status(account)
+
+
+def _over(link: dict) -> bool:
+    """Whether the Backrooms says this link has ended: it was disconnected, or another device connected since. Without an
+    answer it counts as good."""
+    try:
+        return _send(link, "GET", path="friends") == 401
+    except requests.RequestException:
+        return False
 
 
 def _keep(account: str, link: dict) -> None:

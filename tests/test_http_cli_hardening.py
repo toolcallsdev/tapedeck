@@ -335,6 +335,7 @@ def test_backrooms_per_account_locking_does_not_block_other_accounts(deck_env, m
     Store().add_account("sara")
     backrooms._seen.clear()
     monkeypatch.setattr(backrooms, "_private", lambda *a, **k: False)
+    monkeypatch.setattr(backrooms, "_send", lambda *a, **k: 200)
     backrooms.adopt("owner", {"base": "https://thebackrooms.app", "token": tok_a, "username": "alice", "paused": False})
     backrooms.adopt("sara", {"base": "https://thebackrooms.app", "token": tok_b, "username": "sara_u", "paused": False})
 

@@ -19,14 +19,14 @@ H = {"Authorization": f"Bearer {OWNER}"}
 @pytest.fixture
 def wire(deck_env, monkeypatch):
     """Every request the server would send Backrooms, and a privacy rule hiding one song."""
-    w = SimpleNamespace(calls=[], code=200, asked=[])
+    w = SimpleNamespace(calls=[], code=200, asked=[], ended=())
 
     def send(link, method, body=None, path="activity"):
         if path != "activity":  # about the link itself, not about a song
             w.asked.append((method, path, link["token"]))
         else:
             w.calls.append((link["base"], link["token"], method, body))
-        return w.code
+        return 401 if link["token"] in w.ended else w.code
 
     monkeypatch.setattr(backrooms, "_send", send)
     monkeypatch.setattr(backrooms, "_private", lambda account, vid: vid == "privateSong")
@@ -274,3 +274,21 @@ def test_a_paused_song_on_another_device_does_not_replace_the_playing_one(client
     assert [(b["title"], b["paused"]) for _, _, _, b in wire.calls[2:]] == [("Never Gonna", True), ("Other", True)], "nothing plays now"
     now(client, {**SONG, "position_ms": 200000})
     assert now(client, other).json() == {"shared": True}, "nor after the song has ended"
+
+
+def test_a_link_that_has_ended_is_not_taken(client, wire):
+    """The Backrooms keeps one link per person. A first computer whose link ended when a second one connected doesn't
+    know that, and hands its old one over at its next start."""
+    old, new = LINK, {**LINK, "token": TOKEN[:-1] + "b"}
+    client.put("/api/backrooms", headers=H, json=old)
+    wire.ended = {TOKEN}
+    assert client.put("/api/backrooms", headers=H, json=new).status_code == 200
+    assert now(client, SONG).json() == {"shared": True}
+    refused = client.put("/api/backrooms", headers=H, json=old)
+    assert (refused.status_code, "ended" in refused.json()["error"]) == (409, True)
+    assert now(client, {**SONG, "position_ms": 90000}).json() == {"shared": True}, "the link that works stays"
+    client.delete("/api/backrooms", headers=H)
+    client.put("/api/backrooms", headers=H, json=old)
+    assert client.get("/api/backrooms", headers=H).json()["connected"] is False, "nor does it show as connected"
+    wire.code = 503
+    assert client.put("/api/backrooms", headers=H, json=new).status_code == 200, "no answer is no reason to refuse one"

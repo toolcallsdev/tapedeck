@@ -89,6 +89,8 @@ pub struct Social {
     waved: HashSet<String>,
     /// The jam that was just left: an answer that was on its way must not bring it back.
     left: Option<String>,
+    /// The server has not answered yet that it was left.
+    leaving: bool,
     /// The first answer about jams after a start or a sign-in has come.
     looked: bool,
     /// Id and name of a jam this account is in that does not play here, such as one begun on another device.
@@ -494,6 +496,9 @@ impl App {
             Msg::For(session, m) => if session == s_ { self.social_update(*m) } else { Task::none() },
             Msg::Poll => {
                 self.social.polls = self.social.polls.wrapping_add(1);
+                if !self.social.leaving {
+                    self.social.left = None; // asked from here on, an answer with that jam means it was joined again elsewhere
+                }
                 if self.social.polls % REST_EVERY == 0 { self.social_load() } else { self.jams_load() }
             }
             Msg::Friends(Ok(f)) => {
@@ -746,6 +751,7 @@ impl App {
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
                 self.social.left = Some(id.clone());
+                self.social.leaving = true;
                 let leave = async move {
                     match c.leave_jam(&id).await {
                         // 404: it is over, or this person is out of it, already.
@@ -755,8 +761,12 @@ impl App {
                 };
                 Task::perform(leave, move |r| back(s_, Msg::Left(host, r)))
             }
-            Msg::Left(host, Ok(())) => self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into()),
+            Msg::Left(host, Ok(())) => {
+                self.social.leaving = false;
+                self.toast(if host { "You ended the jam for everyone." } else { "You left the jam." }.into())
+            }
             Msg::Left(_, Err(e)) => {
+                self.social.leaving = false;
                 self.social.left = None; // so the next poll leads back to it
                 self.toast(format!("You are still in the jam: {e}"))
             }

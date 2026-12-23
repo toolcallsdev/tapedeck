@@ -363,14 +363,15 @@ function vJam(code) {
 
 // ---------- once a session ----------
 async function loadJams(first = false) {
-  const asked = TOKEN;
+  const asked = TOKEN, news = () => JSON.stringify([SOCIAL.invites, SOCIAL.elsewhere && [SOCIAL.elsewhere.id, SOCIAL.elsewhere.name]]);  // not the jam's clock
   try {
     const got = await api("/api/jams");
     if (TOKEN !== asked) return;
+    const was = news();
     SOCIAL.invites = got.invites || [];
     // Back after a reload: straight in. With something else on, or a jam begun on another device: ask first.
     if (!jam.on) { if (got.jam && first && P.i < 0) enterJam(got.jam); else SOCIAL.elsewhere = got.jam; }
-    jamChanged();
+    if (first || news() !== was) jamChanged();  // asked every 10 s: with nothing new, the page is left alone
   } catch { /* an older server: no jams */ }
 }
 function startSocial() {

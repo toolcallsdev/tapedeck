@@ -919,6 +919,7 @@ function queueParts() {
 // The redraw replaces the button that was pressed (Remove): focus moves to the same button on the row now in its place
 // (or the row above), so the keyboard never drops back to the top of the page.
 function drawQueue(host) {
+  if (host.querySelector(".dragging")) return;  // a row taken out of the page while it is held would never land: dragRow draws after the drop
   const was = host.contains(document.activeElement) && document.activeElement.closest("li") ? document.activeElement : null;
   const at = was ? [...was.closest("ol").children].indexOf(was.closest("li")) : -1;
   host.replaceChildren(...queueParts());
@@ -958,7 +959,7 @@ function clearQueue() {
 function dragRow(e, grip, qk, list, base = 0) {
   if (e.button) return;
   e.preventDefault();
-  const k = qk - base;
+  const k = qk - base, t = P.queue[qk];
   const rows = [...list.children], rects = rows.map((r) => r.getBoundingClientRect());
   const row = rows[k], startY = e.clientY, ht = rects[k].height;
   let to = k;
@@ -979,7 +980,10 @@ function dragRow(e, grip, qk, list, base = 0) {
     grip.removeEventListener("pointercancel", done);
     rows.forEach((r) => (r.style.transform = ""));
     row.classList.remove("dragging");
-    if (ev.type === "pointerup") moveInQueue(qk, to + base);
+    // The queue may have changed under the held row: only the same song, still to come, moves, and never above the one that plays.
+    const now = P.queue[qk];
+    if (ev.type === "pointerup" && qk > P.i && now && now.video_id === t.video_id) moveInQueue(qk, Math.max(to + base, P.i + 1));
+    renderQueue();  // what waited for the drop
   };
   grip.addEventListener("pointermove", move);
   grip.addEventListener("pointerup", done);

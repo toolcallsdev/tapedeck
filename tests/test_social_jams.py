@@ -202,6 +202,19 @@ def test_the_host_dropping_out(world):
     assert (got["state"], got["reason"]) == ("ended", "host_lost")
 
 
+def test_asking_which_jam_you_are_in_does_not_keep_it_going(world):
+    """The phone that hosted is gone; the app on the host's computer goes on asking for invites all day."""
+    path = together(world, A, B, C)
+    for _ in range(31):
+        world.clock.tick(10)
+        world.sara.ok("GET", "/api/jams")
+        got = world.omar.ok("GET", path)
+    assert (got["state"], got["reason"]) == ("ended", "host_lost")
+    start(world.sara, D)
+    world.clock.tick(6 * 3600)
+    start(world.sara, E)  # a jam nobody looked at for hours is not in the way either
+
+
 def test_a_server_restart_loses_nothing(world):
     path = together(world, A, B)
     world.clock.tick(30)

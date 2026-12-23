@@ -344,11 +344,8 @@ class Jams:
         return jam, pid
 
     def _jam_of(self, who: str) -> Jam | None:
-        jam = next((j for j in self._all().values() if not j.ended and j.find(who)), None)
-        if jam:
-            jam.touch(jam.find(who), self._now())
-            self._settle(jam, self._now())
-        return None if jam is None or jam.ended else jam
+        """Asking this is no sign of life: a person's other devices ask it too, all day long."""
+        return next((j for j in self._live() if j.find(who)), None)
 
     def _done(self, jam: Jam, who: str) -> dict:
         """Bring the jam up to now, keep it, and answer with this person's view."""

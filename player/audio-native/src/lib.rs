@@ -36,6 +36,8 @@ use symphonia::core::units::Time;
 use tapedeck_core::AudioBackend;
 
 const CHANNELS: usize = 2;
+/// Left and right on most outputs: the first two channels.
+const FRONT: [usize; CHANNELS] = [0, 1];
 /// About 4 s of audio at 48 kHz: generous headroom over decode bursts or brief network blips.
 const RING_SAMPLES: usize = 48_000 * CHANNELS * 4;
 /// Gain ramp length in output frames (~6 ms): long enough to avoid clicks, short enough to feel instant.
@@ -424,13 +426,13 @@ impl NativePlayer {
                         default.as_ref().map(|d| d.name.as_str()),
                         &mut stream,
                         |target| {
-                            let (device, config) = watch.device(&host, target, want.is_none())?;
+                            let (device, config, pair) = watch.device(&host, target, want.is_none())?;
                             let on = sp.spatial.load(Ordering::Relaxed);
                             let may = |o: &&outputs::Output| on && sp.no_spatial.lock().unwrap().as_ref() != Some(&o.key);
                             let spatial = watch.opened().filter(may).and_then(|o| Some((o.key.clone(), spatial_uid(o)?)));
-                            Some((device, config, spatial))
+                            Some((device, config, pair, spatial))
                         },
-                        |(device, config, spatial)| switch_to(&device, config, spatial, &consumer, &out_shared, &sp, &me),
+                        |(device, config, pair, spatial)| switch_to(&device, config, pair, spatial, &consumer, &out_shared, &sp, &me),
                     );
                     if stream.is_none() {
                         sp.reopen.store(true, Ordering::Relaxed);
@@ -538,16 +540,18 @@ fn speaker_check<D, S>(
 
 /// Open `device` and start it. When its rate differs, the old-rate audio is dropped before the new stream
 /// plays a sample, and the decoder starts again from where the music is, resampled for the new rate.
+#[allow(clippy::too_many_arguments)]
 fn switch_to(
     device: &cpal::Device,
     config: cpal::SupportedStreamConfig,
+    pair: [usize; CHANNELS],
     spatial: Option<(String, String)>,
     cons: &Arc<Mutex<HeapCons<f32>>>,
     shared: &Arc<Shared>,
     sp: &Arc<Speakers>,
     out: &Thread,
 ) -> Result<OpenStream, String> {
-    let open = || open_stream(device, &config, cons.clone(), shared.clone(), sp.clone(), out.clone());
+    let open = || open_stream(device, &config, pair, cons.clone(), shared.clone(), sp.clone(), out.clone());
     let stream = at_its_rate(shared, cons, || match spatial {
         // Never silence for want of Spatial Audio: plain stereo when macOS refuses it.
         Some((key, uid)) => open_spatial(key, uid, &config, cons, shared, sp, out).or_else(|e| {
@@ -609,23 +613,26 @@ pub(crate) fn output_config(device: &cpal::Device) -> Result<cpal::SupportedStre
         .ok_or_else(|| "no usable output format".to_owned())
 }
 
-/// One stereo frame on an output with any number of channels: left and right on the first two and silence on the others
+/// One stereo frame on an output with any number of channels: left and right on its `pair` and silence on the others
 /// (centre, subwoofer, rears), or the mix of both on a single one.
 #[inline]
-fn write_frame(out: &mut [f32], [l, r]: [f32; CHANNELS]) {
-    match out {
-        [one] => *one = (l + r) / 2.0,
-        [left, right, others @ ..] => {
-            *left = l;
-            *right = r;
-            others.fill(0.0);
+fn write_frame(out: &mut [f32], pair: [usize; CHANNELS], [l, r]: [f32; CHANNELS]) {
+    if let [one] = out {
+        *one = (l + r) / 2.0;
+        return;
+    }
+    out.fill(0.0);
+    for (channel, sample) in pair.into_iter().zip([l, r]) {
+        if let Some(o) = out.get_mut(channel) {
+            *o = sample;
         }
-        [] => {}
     }
 }
 
 /// Real-time audio callback state: no locks, no allocations, smooth gain ramps and de-click tails.
 struct CallbackState {
+    /// The output's channels that are left and right.
+    pair: [usize; CHANNELS],
     gain: f32,
     /// Last stereo frame emitted, decayed smoothly to 0 on flush or underrun.
     last: [f32; CHANNELS],
@@ -635,7 +642,7 @@ struct CallbackState {
 
 impl CallbackState {
     fn new() -> Self {
-        Self { gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
+        Self { pair: FRONT, gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
     }
 
     #[inline]
@@ -644,7 +651,7 @@ impl CallbackState {
             let decay_step = 1.0 / DECLICK_FRAMES;
             self.declick = (self.declick - decay_step).max(0.0);
             let scale = self.declick;
-            write_frame(chunk, self.last.map(|s| s * scale));
+            write_frame(chunk, self.pair, self.last.map(|s| s * scale));
             if self.declick == 0.0 {
                 self.last = [0.0; CHANNELS];
             }
@@ -706,7 +713,7 @@ impl CallbackState {
                 let l = frame[0] * self.gain;
                 let r = frame[1] * self.gain;
                 self.last = [l, r];
-                write_frame(chunk, self.last);
+                write_frame(chunk, self.pair, self.last);
             } else {
                 // Mid-song underrun (not EOF): decay the last sample smoothly to zero and rebuffer
                 // ~250 ms before ramping back in, eliminating hard-zero click/stutter loops.
@@ -737,6 +744,7 @@ impl CallbackState {
 fn open_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
+    pair: [usize; CHANNELS],
     cons: Arc<Mutex<HeapCons<f32>>>,
     shared: Arc<Shared>,
     speakers: Arc<Speakers>,
@@ -746,7 +754,7 @@ fn open_stream(
     let rate = config.sample_rate().0;
     let s = shared.clone();
     let me = speakers.stream.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut state = CallbackState::new();
+    let mut state = CallbackState { pair, ..CallbackState::new() };
     let stream = device
         .build_output_stream(
             &config.config(),
@@ -1703,31 +1711,30 @@ mod tests {
         assert_eq!(cons.occupied_len(), 128, "paused playback must stop consuming samples");
     }
 
-    /// A 7.1 receiver or an audio interface plays stereo on its first two outputs only; a one-channel output (a
-    /// speakerphone) gets both sides.
+    /// A 7.1 receiver or an audio interface plays stereo on two of its outputs only, the first two unless its owner chose
+    /// others; a one-channel output (a speakerphone) gets both sides.
     #[test]
-    fn stereo_plays_on_the_front_pair_and_mono_gets_both_sides() {
+    fn stereo_plays_on_one_pair_and_mono_gets_both_sides() {
         // One frame of sound, then one of the decay after it.
-        let two_frames = |channels: usize| {
+        let two_frames = |channels: usize, pair: [usize; CHANNELS]| {
             let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
             let s = Shared::new(48_000);
             s.playing.store(true, Ordering::Relaxed);
-            let mut cb = CallbackState::new();
-            cb.gain = 1.0;
+            let mut cb = CallbackState { pair, gain: 1.0, ..CallbackState::new() };
             prod.push_slice(&[0.5, -0.25]);
             let mut out = vec![9.0f32; channels * 2];
             cb.render(&mut out, channels, &mut cons, &s);
             out
         };
-        let stereo = two_frames(2);
+        let stereo = two_frames(2, FRONT);
         assert_eq!(stereo[..2], [0.5, -0.25]);
-        for channels in [4, 6, 8] {
-            for (frame, pair) in two_frames(channels).chunks(channels).zip(stereo.chunks(2)) {
-                assert_eq!(&frame[..2], pair, "front pair of {channels}");
-                assert!(frame[2..].iter().all(|&v| v == 0.0), "the other speakers of {channels}: {frame:?}");
+        for (channels, at) in [(4, 0), (6, 0), (8, 0), (8, 2)] {
+            for (frame, pair) in two_frames(channels, [at, at + 1]).chunks(channels).zip(stereo.chunks(2)) {
+                assert_eq!(&frame[at..at + 2], pair, "the pair at {at} of {channels}: {frame:?}");
+                assert_eq!(frame.iter().filter(|&&v| v != 0.0).count(), 2, "the other speakers of {channels}: {frame:?}");
             }
         }
-        for (one, pair) in two_frames(1).iter().zip(stereo.chunks(2)) {
+        for (one, pair) in two_frames(1, FRONT).iter().zip(stereo.chunks(2)) {
             assert!((one - (pair[0] + pair[1]) / 2.0).abs() < 1e-6, "one channel got {one} of {pair:?}");
         }
     }

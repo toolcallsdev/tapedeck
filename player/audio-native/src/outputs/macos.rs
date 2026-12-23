@@ -7,13 +7,15 @@
 //! default device is an audio unit that macOS moves to the speakers by itself the moment headphones go, before the
 //! app hears of it.
 use super::{Look, Output};
+use crate::{CHANNELS, FRONT};
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use coreaudio_sys::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDataSource,
     kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    kAudioDevicePropertyPreferredChannelsForStereo, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
     kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyRunLoop,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
@@ -32,8 +34,8 @@ pub(crate) struct Watch {
     bell: &'static Bell,
     /// The device the stream was last opened on.
     opened: Option<Output>,
-    /// What it ran at then.
-    format: Option<cpal::SupportedStreamConfig>,
+    /// What it ran at then, and which of its channels were left and right.
+    format: Option<(cpal::SupportedStreamConfig, [usize; CHANNELS])>,
 }
 
 fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
@@ -130,11 +132,25 @@ pub(crate) fn any_uid() -> Option<String> {
 
 /// What the device runs at now, as float samples (its audio unit converts those to what the hardware takes). Asking for
 /// another rate fights the hardware: 44.1 kHz on 48 kHz speakers or AirPods stalled them (`StartIO` error 35).
-fn format(id: AudioObjectID) -> Option<cpal::SupportedStreamConfig> {
+/// With it the channels that are left and right.
+fn format(id: AudioObjectID) -> Option<(cpal::SupportedStreamConfig, [usize; CHANNELS])> {
     let a = address(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeOutput);
     let f = get(id, &a, AudioStreamBasicDescription::default()).filter(|f| f.mSampleRate > 0.0 && f.mChannelsPerFrame > 0)?;
     let rate = cpal::SampleRate(f.mSampleRate as u32);
-    Some(cpal::SupportedStreamConfig::new(f.mChannelsPerFrame as u16, rate, cpal::SupportedBufferSize::Unknown, cpal::SampleFormat::F32))
+    let config = cpal::SupportedStreamConfig::new(f.mChannelsPerFrame as u16, rate, cpal::SupportedBufferSize::Unknown, cpal::SampleFormat::F32);
+    let set = get(id, &address(kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput), [0; CHANNELS]);
+    Some((config, pair(set, f.mChannelsPerFrame)))
+}
+
+/// The two channels an interface with many plays stereo on (Audio MIDI Setup, "Configure Speakers"). macOS counts them from 1.
+/// The first two when it does not say, or names one that is not there. A device with only two is left as it is: whether macOS
+/// swaps those by itself was not tried.
+fn pair(set: Option<[u32; CHANNELS]>, channels: u32) -> [usize; CHANNELS] {
+    let there = |c: u32| (1..=channels).contains(&c);
+    match set {
+        Some([l, r]) if channels > 2 && l != r && there(l) && there(r) => [l as usize - 1, r as usize - 1],
+        _ => FRONT,
+    }
 }
 
 unsafe extern "C" fn changed(_: AudioObjectID, _: UInt32, _: *const AudioObjectPropertyAddress, bell: *mut c_void) -> OSStatus {
@@ -194,15 +210,16 @@ impl Watch {
     }
 
     /// The device takes more than the stream was made for: headphones run in telephone quality while a call uses their
-    /// microphone, and in full again after it, as the same device. (Less needs nothing: macOS converts for it.)
+    /// microphone, and in full again after it, as the same device. (Less needs nothing: macOS converts for it.) Or it plays
+    /// stereo on two other channels now.
     pub fn outgrown(&self) -> bool {
         let now = self.opened.as_ref().and_then(|o| format(o.key.parse().ok()?));
-        let Some((then, now)) = self.format.as_ref().zip(now) else { return false };
-        now.sample_rate() > then.sample_rate() || now.channels() > then.channels()
+        let Some(((then, was), (now, pair))) = self.format.as_ref().zip(now) else { return false };
+        now.sample_rate() > then.sample_rate() || now.channels() > then.channels() || pair != *was
     }
 
     /// The device to open for `name`; the default itself when `follow` (two outputs can have the same name).
-    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
+    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig, [usize; CHANNELS])> {
         let ids = devices();
         let (at, found) = ids
             .iter()
@@ -211,11 +228,11 @@ impl Watch {
             .find_map(|(i, id)| Some((i, output(*id).filter(|o| o.name == name)?)))?;
         // The same list again through cpal; the name check catches a device that came or went in between.
         let device = host.devices().ok()?.nth(at).filter(|d| d.name().is_ok_and(|n| n == name))?;
-        let config = format(ids[at])?;
+        let (config, pair) = format(ids[at])?;
         self.opened = Some(found);
-        self.format = Some(config.clone());
+        self.format = Some((config.clone(), pair));
         self.bell.changed.store(true, Ordering::Release);
-        Some((device, config))
+        Some((device, config, pair))
     }
 }
 
@@ -236,5 +253,14 @@ mod tests {
         // The plug going in keeps playing, and so does another output chosen while it is in.
         assert_eq!(t.step(look(true), now), None);
         assert_eq!(t.step(look_at(Some(&airpods), vec![(mac.clone(), true), (airpods.clone(), false)]), now), None);
+    }
+
+    /// Studio speakers on outputs 3 and 4 of an interface with 8. An answer that can't be used leaves the first two.
+    #[test]
+    fn stereo_goes_where_the_mac_is_set_to_play_it() {
+        assert_eq!(pair(Some([3, 4]), 8), [2, 3]);
+        for (unusable, channels) in [(None, 8), (Some([0, 0]), 8), (Some([3, 3]), 8), (Some([3, 4]), 2)] {
+            assert_eq!(pair(unusable, channels), FRONT, "{unusable:?}");
+        }
     }
 }

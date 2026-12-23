@@ -5,6 +5,7 @@
 //!
 //! Without `pactl`, or on a speaker picked straight from ALSA, only a device ALSA itself reports as lost is noticed.
 use super::{Look, Output};
+use crate::{CHANNELS, FRONT};
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
@@ -180,7 +181,7 @@ impl Watch {
         false
     }
 
-    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig)> {
+    pub fn device(&mut self, host: &cpal::Host, name: &str, follow: bool) -> Option<(cpal::Device, cpal::SupportedStreamConfig, [usize; CHANNELS])> {
         let is = |d: &cpal::Device| d.name().is_ok_and(|n| n == name);
         let default = || host.default_output_device().filter(is);
         let listed = || host.output_devices().ok()?.find(is);
@@ -188,7 +189,7 @@ impl Watch {
         let config = crate::output_config(&device).inspect_err(|e| eprintln!("can't open the speaker {name}: {e}")).ok()?;
         self.opened = Some(named(name.to_owned()));
         self.changed.store(true, Ordering::Release);
-        Some((device, config))
+        Some((device, config, FRONT))
     }
 }
 

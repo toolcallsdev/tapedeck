@@ -1574,7 +1574,7 @@ mod host {
     }
 
     /// Makes the task, or replaces it.
-    fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
+    pub(super) fn register(p: &Paths, keep_alive: bool) -> Result<(), LocalError> {
         fs::write(&p.service, utf16_with_bom(&task_xml(p, &runtime_dir(p), &user(), keep_alive)))?;
         let file = p.service.to_string_lossy().into_owned();
         let o = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"])?;
@@ -2455,6 +2455,9 @@ mod tests {
         // The library written with ~ is expanded too.
         fs::write(&p.env, "TAPEDECK_LIBRARY=~/Music/Tapedeck\nTAPEDECK_DATA=~/Music/Tapedeck/x\n").unwrap();
         assert!(data_to_trash(&p, &home).is_err(), "data inside a ~ library was accepted");
+        // Which folder a file in another encoding names, nobody can tell: the usual one isn't taken in its place.
+        fs::write(&p.env, b"TAPEDECK_LIBRARY=/m/M\xfasica\nTAPEDECK_DATA=/srv/tapedeck\n").unwrap();
+        assert!(data_to_trash(&p, &home).is_err(), "a settings file that can't be read was taken for an empty one");
     }
 
     /// Only the home clause can refuse these: the library is outside home, so no library check matches.
@@ -2640,6 +2643,18 @@ mod tests {
         assert_eq!(owner_token(env).as_deref(), Some("owner-token-abcdefgh"));
         assert_eq!(owner_token("# TAPEDECK_OWNER_TOKEN=x\n"), None);
         assert_eq!(owner_token("TAPEDECK_OWNER_TOKEN='quoted-owner-token'\n").as_deref(), Some("quoted-owner-token"));
+    }
+
+    /// Notepad and PowerShell can put a byte-order mark in front of a UTF-8 file. The server skips it, so the app has to as
+    /// well: otherwise it finds no owner token and setup never ends, or it takes a later one the server doesn't use.
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_setting() {
+        let env = "\u{feff}TAPEDECK_OWNER_TOKEN=owner-token-0123456789\nTAPEDECK_AGENT_TOKEN=agent-token-0123456789\n";
+        assert!(tokens_complete(env));
+        let twice = format!("{env}TAPEDECK_OWNER_TOKEN=a-later-token-0123456789\n");
+        assert_eq!(owner_token(&twice).as_deref(), Some("owner-token-0123456789"));
+        let library = "\u{feff}TAPEDECK_LIBRARY=/srv/music\nTAPEDECK_BEHIND_TAILSCALE_SERVE=1\n";
+        assert_eq!(merge_env(Some(library), Path::new("/m")), library, "the file stays as it is");
     }
 
     /// A JSON endpoint on a free loopback port. It hands every request it reads to the test.
@@ -3354,6 +3369,67 @@ mod tests {
         assert!(died.starts_with("101 "), "the stand-in ended with an error: {died}");
         assert_ne!(again, died, "nobody started the server again");
         assert_eq!(triggers.as_deref().map(str::trim), Some("1"), "only the next sign-in starts a server the app stopped");
+    }
+
+    /// All accounts of a computer share one list of tasks, and a standard account can neither see nor replace a task another
+    /// one made. The second person to set up Tapedeck gets a task with a name of their own. So does an administrator who
+    /// could replace the first person's (UAC is off, as on the CI machine): that one stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_account_on_the_computer_gets_a_task_of_its_own() {
+        const MARK: &str = "TAPEDECK_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            // One of the two accounts made below.
+            let p = paths(&home());
+            fs::create_dir_all(&p.support).unwrap();
+            assert_eq!(host::register(&p, false), Ok(()));
+            assert!(host::is_armed(), "the account finds its task");
+            if host::user().ends_with("second") {
+                assert_eq!(host::unregister(&p), Ok(()));
+                assert!(!host::is_armed(), "its task is gone");
+            }
+            return;
+        }
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return; // it makes accounts and registers real tasks
+        }
+        let _task = THE_TASK.lock().unwrap_or_else(|e| e.into_inner());
+        let ps = |script: &str| {
+            let o = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        };
+        // Every account can read this folder and make files in it.
+        let shared = PathBuf::from(std::env::var_os("PUBLIC").unwrap()).join("tapedeck-accounts");
+        fs::create_dir_all(&shared).unwrap();
+        let exe = shared.join("test.exe");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        // Makes a standard account that runs this test in a process of its own, and returns what it said.
+        let set_up = |name: &str| {
+            let home = shared.join(name);
+            fs::create_dir_all(&home).unwrap();
+            let (h, exe) = (home.display(), exe.display());
+            let run = format!(
+                "/c \"set USERNAME={name}&&set USERPROFILE={h}&&set TMP={h}&&set {MARK}=1&&{exe} --exact \
+                 local::tests::a_second_account_on_the_computer_gets_a_task_of_its_own --nocapture >{h}\\log.txt 2>&1\""
+            );
+            let said = ps(&format!(
+                "$pass = ConvertTo-SecureString 'Td-4540-accounts' -AsPlainText -Force; \
+                 New-LocalUser '{name}' -Password $pass | Out-Null; Add-LocalGroupMember -SID S-1-5-32-545 -Member '{name}'; \
+                 $who = [PSCredential]::new('{name}', $pass); \
+                 Start-Process cmd.exe '{run}' -Credential $who -LoadUserProfile -WorkingDirectory '{h}' -Wait"
+            ));
+            format!("{said}{}", fs::read_to_string(home.join("log.txt")).unwrap_or_default())
+        };
+        let (first, second) = (set_up("tapedeck-first"), set_up("tapedeck-second"));
+        let p = paths(&tmp("accounts"));
+        fs::create_dir_all(&p.support).unwrap();
+        let third = host::register(&p, false).and_then(|()| host::unregister(&p));
+        let left = ps("Get-ScheduledTask 'Tapedeck Server*' | ForEach-Object { $_.TaskName + '=' + $_.Principal.UserId }");
+        ps("Unregister-ScheduledTask 'Tapedeck Server*' -Confirm:$false; Remove-LocalUser 'tapedeck-first'; Remove-LocalUser 'tapedeck-second'");
+        assert!(first.contains("1 passed"), "the first account: {first}");
+        assert!(second.contains("1 passed"), "the second account: {second}");
+        assert_eq!(third, Ok(()));
+        assert_eq!(left.trim(), "Tapedeck Server=tapedeck-first", "the first account's task stays as it was");
     }
 
     /// An antivirus scan that still reads one of the new files doesn't fail the update: by then the old server is

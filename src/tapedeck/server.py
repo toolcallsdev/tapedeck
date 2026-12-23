@@ -5,6 +5,7 @@ Two bearer tokens from the env file also work: TAPEDECK_OWNER_TOKEN (you, script
 (agents). /mcp always runs in agent scope, whichever token is used. Media players can't set headers, so
 `?t=<token>` works too; access logging stays off so tokens never land in a log.
 """
+import asyncio
 import base64
 import contextlib
 import hmac
@@ -1845,9 +1846,21 @@ def _quiet(fn):
         logger.exception("feed prewarm failed")
 
 
+def _check_port(host: str, port: int) -> None:
+    """Stop here when the port is taken. uvicorn asks for it only after the app has started, and starting closes the
+    downloads and imports a stopped server left behind: a server that still runs would lose the ones it is busy with."""
+    async def bind():
+        (await asyncio.get_running_loop().create_server(asyncio.Protocol, host, port, start_serving=False)).close()
+    try:
+        asyncio.run(bind())
+    except OSError as e:
+        raise SystemExit(f"Tapedeck can't use port {port}: {e}") from None
+
+
 def serve(host: str = "0.0.0.0", port: int = 4540) -> None:
     import uvicorn
     config.library()  # fail at start, not inside the download worker, if TAPEDECK_LIBRARY is unset
+    _check_port(host, port)
     announce_setup_code()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # SIGTERM (systemd, launchd) waits at most this long for open streams; without it a playing song kept the

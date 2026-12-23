@@ -1783,6 +1783,11 @@ impl App {
         self.client.token().is_some() && self.offline.is_none() && self.onboarding.is_none()
     }
 
+    /// While this is true the jam's server says what plays here.
+    pub fn in_jam(&self) -> bool {
+        self.social.jam.is_some()
+    }
+
     /// Host commands use the normal queue and audio backend without being mistaken for manual input.
     pub fn handoff(&mut self, track: Option<Track>, seconds: Option<f64>, paused: bool) -> Task<Message> {
         let load = if let Some(track) = track {

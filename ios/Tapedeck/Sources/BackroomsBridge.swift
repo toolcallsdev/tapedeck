@@ -417,9 +417,13 @@ final class BackroomsLink {
                     queued = nil
                     if current(client) { session?.signedOut() }
                 } catch {
-                    // Not known to have arrived: send again, but not on every tick while offline.
+                    // Not known to have arrived: send again, but not on every tick while offline. Paused, nothing else would.
                     publisher = ActivityPublisher()
                     retryAt = ProcessInfo.processInfo.systemUptime + 15
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(15.5))
+                        self?.report()
+                    }
                 }
             }
         }

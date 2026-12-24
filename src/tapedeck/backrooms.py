@@ -362,10 +362,11 @@ def _offer(account: str, link: dict, seen: dict) -> bool:
     return False
 
 
-def still_on(account: str) -> None:
-    """The player of a book told the place in it: it is still there."""
+def still_on(account: str, player: int) -> None:
+    """This device told the place in a book: if the book here is the one it plays, that one is still on. Another device's word
+    says nothing about it."""
     with _lock:
-        if (seen := _seen.get(account)) and "heard" in seen:
+        if (seen := _seen.get(account)) and "heard" in seen and seen["player"] == player:
             seen["heard"] = time.time()
 
 
@@ -386,7 +387,7 @@ def report(account: str, now, clock: float | None = None, player: int | None = N
                 and abs(_expected(seen, at) - song["positionMs"]) <= DRIFT_MS \
                 and (song["paused"] or at - seen["at"] < KEEPALIVE):
             if book is not None:
-                seen["heard"] = at
+                seen.update(heard=at, player=player)  # maybe another device, which goes on with it
             return {"shared": True}
         if book is not None:
             return {"shared": _offer(account, link, {"id": what, "pos": song["positionMs"], "paused": song["paused"], "at": at, "body": song,
@@ -430,7 +431,7 @@ def tick(clock: float | None = None) -> int:
                 continue  # the song is over: Backrooms forgets it unless a device reports the next one
             book = "media" in body
             if book and at - seen["heard"] > QUIET:
-                _set_seen(account, {**seen, "id": None})  # Backrooms forgets it, until its player is heard again
+                _pop_seen(account)  # Backrooms forgets it, until a device reports it again: where it is by then, only that one knows
                 continue
             if at - seen["at"] < KEEPALIVE and not book:
                 continue

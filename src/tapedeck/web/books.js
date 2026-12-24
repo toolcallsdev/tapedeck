@@ -253,7 +253,7 @@ const UNSENT = { b: null, at: 0, listened: 0, n: 0, unsure: false, timer: null }
 let reports = 0, sends = 0, others = 0;  // sends: with those sent again; others: reports up to this one were another Audiobookshelf name's
 const TELLING = new Set();  // the reports under way: {id, n, done}
 const waits = (b) => !!UNSENT.b && UNSENT.b.id === b.id;
-const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened });
+const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened, page: PAGE_ID });  // the page as in reportNow: its book is still on
 // n: a report that is sent again keeps its number, for it is as old as it was.
 async function tellPlace(b, at, listened, again = 0) {
   const asked = TOKEN, n = again || ++reports, mine = { id: b.id, n };

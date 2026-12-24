@@ -780,7 +780,7 @@ async def r_book_place(request):
     data = await body(request)
 
     def keep(_):
-        backrooms.still_on(request.state.account)
+        backrooms.still_on(request.state.account, _player(request, data))
         return audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)
     return ok(await _shelf(request, keep))
 

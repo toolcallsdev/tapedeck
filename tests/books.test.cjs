@@ -158,7 +158,7 @@ function page() {
   const w = { calls: [], answers: {}, toasts: [], loads: [], timers: [] }, audio = { paused: true, error: null };
   const P = { queue: [], i: -1, movedOn: 0 }, B = { on: false, book: null, moves: 0, sought: [], held: [], hold(v) { this.held.push(v); }, seek(s) { this.sought.push(s); }, flush() { w.flushed = (w.flushed || 0) + 1; } };
   const api = (url, opts = {}) => { w.calls.push([opts.method || "GET", url, opts.body]); const a = w.answers[`${opts.method || "GET"} ${url}`]; return typeof a === "function" ? a() : a instanceof Error ? Promise.reject(a) : Promise.resolve(a || {}); };
-  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
+  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", PAGE_ID: 1, LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
     fetch: (url, o) => { w.calls.push(["CLOSE", url, JSON.parse(o.body)]); return Promise.resolve(); }, setTimeout: (fn) => (w.timers.push(fn), w.timers.length), clearTimeout() {} };
   vm.runInNewContext(`${code}\nObject.assign(this, { playBook, catchUp, keepPlace, sendAgain, tellPlace, forgetUnsent, closeBooks, UNSENT });`, box);
@@ -338,6 +338,7 @@ function deck() {
       if (s.slow) await s.slow;
       if (!s.takes) throw down();
       s.posts.push(opts.body.at);
+      s.page = opts.body.page;
       s.at = opts.body.at;
       return {};
     }
@@ -347,11 +348,11 @@ function deck() {
   const P = { queue: [], i: -1, movedOn: 0 };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, navigator: {}, console, queueMicrotask, audio, P, api, REPEAT: "off", TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast() {}, plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
-    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { s.at = JSON.parse(o.body).at; return {}; } };
+    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { ({ at: s.at, page: s.page } = JSON.parse(o.body)); return {}; } };
   const toggle = app.match(/^const togglePlay = .*$/m)[0];
-  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
+  vm.runInNewContext(`${code}\n${app.match(/^const PAGE_ID = .*$/m)[0]}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
     const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
-    Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, lastPlaces: typeof lastPlaces === "function" ? lastPlaces : () => books.leave(), load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
+    Object.assign(this, { PAGE_ID, books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, lastPlaces: typeof lastPlaces === "function" ? lastPlaces : () => books.leave(), load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
   const settle = async () => { for (let k = 0; k < 8; k++) await later(); };
   const listen = async (secs) => { for (let k = 0; k < secs * 4 && !audio.paused; k++) { audio.t += 0.25; fire("timeupdate"); } await settle(); };
   const wait = async () => { const all = s.timers.splice(0); all.forEach((fn) => fn()); await settle(); };  // the 20 seconds are over
@@ -597,6 +598,18 @@ test("signing out sends a place that waits, unless nobody could say whether anot
     await box.lastPlaces();
     assert.equal(s.at, known ? 105 : 5000);
   }
+});
+test("a place says which page it comes from, as reportNow does: only that page's word keeps its book up in the Backrooms", async () => {
+  const { s, box, audio, settle, listen } = await playing();
+  audio.pause();
+  await settle();
+  assert.equal(s.page, box.PAGE_ID);
+  s.page = null;
+  box.togglePlay();
+  await settle();
+  await listen(3);
+  box.closeBooks();
+  assert.equal(s.page, box.PAGE_ID);
 });
 
 // ---- what the server hears of a book for the Backrooms, from the real player and its listeners ----

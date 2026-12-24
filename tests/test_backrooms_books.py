@@ -20,6 +20,7 @@ SONG = {"video_id": "dQw4w9WgXcQ", "title": "Never Gonna", "artist": "Rick", "al
         "position_ms": 1000, "duration_ms": 200_000, "paused": False}
 BOOK = {"media": "book", "title": "The Time Machine", "author": "H. G. Wells", "chapter": "Chapter 2",
         "position_ms": 60_000, "duration_ms": 9_000_000, "rate": 1, "paused": False}
+LONG = {**BOOK, "duration_ms": 90_000_000}  # after hours of silence it is not simply over
 EPISODE = {"media": "podcast", "title": "Lighthouses", "author": "Night Signals", "chapter": "Intro",
            "position_ms": 5000, "duration_ms": 1_800_000, "paused": False}
 FIELDS = {"kind", "title", "subtitle", "detail", "positionMs", "durationMs", "paused"}
@@ -104,6 +105,7 @@ def clock(monkeypatch):
 @pytest.fixture
 def client(deck_env, room, clock, monkeypatch):
     monkeypatch.setattr(backrooms, "_private", lambda account, vid: False)
+    monkeypatch.setattr(audiobookshelf, "keep_place", lambda *a: {"ok": True})
     for kept in (backrooms._seen, backrooms._accepts):
         kept.clear()
     app = create_app({"owner": "owner-token-0123456789", "agent": "agent-token-0123456789"}, prewarm=False, social=Social(now=lambda: clock.at))
@@ -115,10 +117,15 @@ def client(deck_env, room, clock, monkeypatch):
         kept.clear()
 
 
-def plays(c, song=None, book=None, device=PHONE, path="/api/backrooms/now"):
-    r = c.post(path, headers=device, json={"now": song, **({"book": book} if book else {})})
+def plays(c, song=None, book=None, device=PHONE, path="/api/backrooms/now", page=1):
+    r = c.post(path, headers=device, json={"now": song, "page": page, **({"book": book} if book else {})})
     assert r.status_code == 200, r.text
     return r.json()["shared"]
+
+
+def place(c, device=PHONE, page=1, book="x"):
+    """What a player tells every 15 seconds, also while nothing about it is new to the Backrooms."""
+    assert c.post(f"/api/books/{book}/place", headers=device, json={"at": 1, "page": page}).status_code == 200
 
 
 def later(clock, seconds):
@@ -203,10 +210,11 @@ def test_a_switch_counts_within_a_minute_while_it_plays(client, room, clock, kin
     sent = len(room.heard)
     later(clock, 60)
     assert room.live is None and len(room.heard) == sent
-    later(clock, 600)
+    for _ in range(3):
+        later(clock, 300)
+        place(client)
     assert len(room.heard) == sent
     room.takes = {"music", kind["media"]}
-    backrooms.still_on("owner")
     later(clock, 60)
     assert room.shows == kind["title"], "and on again"
 
@@ -268,22 +276,60 @@ def test_a_book_ends_by_itself_like_a_song(client, room, clock):
     assert len(room.asked) == sent
 
 
-def test_a_player_that_died_does_not_read_on_for_hours(client, room, clock, monkeypatch):
-    monkeypatch.setattr(audiobookshelf, "keep_place", lambda *a: {"ok": True})
+def test_a_player_that_died_does_not_read_on_for_hours(client, room, clock):
     room.takes = {"music", "book"}
-    plays(client, book=BOOK)
+    plays(client, book=LONG)
     for _ in range(10):  # its page tells the place in the book, and nothing else
         later(clock, 300)
-        assert client.post("/api/books/x/place", headers=PHONE, json={"at": 1}).status_code == 200
+        place(client)
     sent = len(room.heard)
     assert sent > 20
     later(clock, 600)
     sent = len(room.heard)
-    later(clock, 3600)
+    later(clock, 5 * 3600)
     assert len(room.heard) == sent, "not a word for ten minutes"
-    client.post("/api/books/x/place", headers=PHONE, json={"at": 1})
+    place(client)
     later(clock, 40)
-    assert len(room.heard) == sent + 1, "it was only asleep"
+    assert len(room.heard) == sent, "where it is after those hours is not known"
+    assert plays(client, book={**LONG, "position_ms": 90_000}) is True
+    assert room.live["positionMs"] == 90_000, "until it says so"
+
+
+@pytest.mark.parametrize("other", [{"device": MAC_APP, "page": None}, {"device": LAPTOP}, {"page": 2}, {"device": MAC_APP, "page": None, "book": "another"}],
+                         ids=["the Mac app", "another browser", "another tab", "another book"])
+def test_another_player_is_no_word_from_the_one_that_died(client, room, clock, other):
+    room.takes = {"music", "book"}
+    plays(client, book=LONG)
+    for _ in range(40):
+        later(clock, 15)
+        backrooms.tick()
+        place(client, **other)
+    sent = len(room.heard)
+    assert sent > 1, "it could be asleep"
+    for _ in range(80):
+        later(clock, 15)
+        backrooms.tick()
+        place(client, **other)
+    assert len(room.heard) == sent
+    later(clock, 5 * 3600)
+    place(client, **other)
+    later(clock, 200)
+    assert len(room.heard) == sent
+
+
+def test_the_player_that_goes_on_with_a_book_keeps_it_alive(client, room, clock):
+    """At the same second, so there is nothing new to tell, and the first one is gone."""
+    room.takes = {"music", "book"}
+    plays(client, book=BOOK)
+    clock.at += 10
+    assert plays(client, book={**BOOK, "position_ms": 70_000}, device=LAPTOP) is True
+    assert len(room.heard) == 1
+    for _ in range(5):
+        later(clock, 300)
+        place(client, LAPTOP)
+    sent = len(room.heard)
+    later(clock, 200)
+    assert len(room.heard) > sent
 
 
 def test_pause_sharing_and_a_link_that_ends_cover_books(client, room, clock):

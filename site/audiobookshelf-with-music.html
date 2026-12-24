@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Audiobookshelf with your music, in one player | tapedeck</title>
-<meta name="description" content="Play audiobooks and podcasts from your own Audiobookshelf server beside your music, with your place kept in sync. How to connect it to tapedeck, and what is missing.">
+<title>Audiobookshelf desktop and web player, with music | tapedeck</title>
+<meta name="description" content="Play your Audiobookshelf audiobooks and podcasts on Mac, Windows, Linux and the web, beside your music. Your place stays the same in every app. Free, open source.">
 <link rel="canonical" href="https://gettapedeck.pages.dev/audiobookshelf-with-music">
-<meta property="og:title" content="Audiobookshelf with your music, in one player">
-<meta property="og:description" content="Play audiobooks and podcasts from your own Audiobookshelf server beside your music, with your place kept in sync. How to connect it to tapedeck, and what is missing.">
+<meta property="og:title" content="Audiobookshelf desktop and web player, with music">
+<meta property="og:description" content="Play your Audiobookshelf audiobooks and podcasts on Mac, Windows, Linux and the web, beside your music. Your place stays the same in every app. Free, open source.">
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://gettapedeck.pages.dev/audiobookshelf-with-music">
 <meta property="og:site_name" content="tapedeck">
@@ -25,7 +25,7 @@
 <body>
   <header>
     <div class="wrap">
-      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
       <nav class="nav" aria-label="Main">
         <a href="/#download">Download</a>
         <a class="hide-sm" href="/#first">Setup</a>
@@ -39,7 +39,7 @@
     <div class="top">
       <div class="wrap">
         <h1>Audiobookshelf, beside your music.</h1>
-        <p class="lead">Audiobookshelf keeps your audiobooks and podcasts. tapedeck plays them next to your songs, from where you stopped, and tells Audiobookshelf how far you got.</p>
+        <p class="lead">tapedeck is a free player for your own Audiobookshelf server, on Mac, Windows, Linux and in the browser. It plays your audiobooks and podcasts next to your songs, from where you stopped.</p>
         <div class="row"><a class="btn mint" href="#connect">Connect it</a><a class="btn line" href="/#download">Get tapedeck</a></div>
       </div>
       <div class="shot"><figure><img src="/assets/app/audiobook.webp" width="1440" height="740" fetchpriority="high" alt="An audiobook playing in tapedeck's web app: The Time Machine with its chapters, and more books in Your Library"></figure></div>
@@ -52,7 +52,7 @@
         <p>You need your own <a href="https://www.audiobookshelf.org/">Audiobookshelf</a> server, version 2.26 or newer, that your tapedeck server can reach.</p>
         <ol class="steps">
           <li>In tapedeck, open <kbd>Settings</kbd> and find <kbd>Audiobooks and podcasts</kbd>.</li>
-          <li>Press <kbd>Connect</kbd> and enter the address, such as <code>http://192.168.1.20:13378</code>. The owner or an admin does this once for everyone.</li>
+          <li>Press <kbd>Connect</kbd> and enter your Audiobookshelf's address, such as <code>http://192.168.1.20:13378</code>. The owner or an admin does this once for everyone.</li>
           <li>Sign in with your own Audiobookshelf username and password. tapedeck uses the password once and doesn't keep it.</li>
         </ol>
         <p>Your books and shows are now in Your Library, under <kbd>Audiobooks</kbd> and <kbd>Podcasts</kbd>. Other people on your server sign in with their own Audiobookshelf names, so each keeps their own place.</p>
@@ -75,6 +75,7 @@
           <li>It doesn't replace Audiobookshelf. You add, tag and organise books there, and it must be running.</li>
           <li>Podcasts show only the episodes you downloaded in Audiobookshelf.</li>
           <li>E-books don't show up. Only what has audio does.</li>
+          <li>The desktop app plays MP3 and AAC books. FLAC and Opus books show an error there.</li>
           <li>An Audiobookshelf that allows only single sign-on can't be connected. Turn on password sign-in there first.</li>
         </ul>
         <p>New to tapedeck? It is a free music player and server for your own computer: <a href="/self-hosted-spotify-alternative">what it does, and what it doesn't</a>. It is not affiliated with Audiobookshelf.</p>
@@ -86,10 +87,10 @@
     <div class="wrap">
       <h2 id="more">More guides</h2>
       <ul>
-        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>The server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-desktop-app"><b>YouTube Music desktop app</b><span>The app for Mac, Windows and Linux, and who it isn't for.</span></a></li>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>Run the server in Docker, from the first command to your phone.</span></a></li>
         <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
         <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
-        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
       </ul>
     </div>
   </section>
@@ -97,7 +98,7 @@
   <footer>
     <div class="wrap">
       <div>
-        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
         <p>tapedeck is free and open source.</p>
       </div>
       <nav aria-label="Get started">
@@ -106,11 +107,11 @@
       </nav>
       <nav aria-label="Guides">
         <h3>Guides</h3>
-        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-desktop-app">YouTube Music desktop app</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/youtube-music-mcp">YouTube Music MCP server</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/listen-together">Listen together</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
       </nav>
       <nav aria-label="Run a server">
         <h3>Run a server</h3>
-        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="/youtube-music-mcp">Connect an AI agent</a></li></ul>
       </nav>
       <nav aria-label="Project">
         <h3>Project</h3>

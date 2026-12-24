@@ -25,7 +25,7 @@
 <body>
   <header>
     <div class="wrap">
-      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
       <nav class="nav" aria-label="Main">
         <a href="/#download">Download</a>
         <a class="hide-sm" href="/#first">Setup</a>
@@ -39,7 +39,7 @@
     <div class="top">
       <div class="wrap">
         <h1>Self-hosted <span class="nb">YouTube Music</span>, in Docker.</h1>
-        <p class="lead">tapedeck is a free, open-source music server. It searches YouTube Music, plays songs without ads in your browser, and saves the ones you want to your own folder. You don't sign in to Google.</p>
+        <p class="lead">tapedeck is a free, open-source server that plays YouTube Music from your own machine. Search in your browser, listen without ads, and save the songs you want to your own folder. You don't sign in to Google.</p>
         <div class="row"><a class="btn mint" href="#setup">Set it up</a><a class="btn line" href="/#download">Or use the desktop app</a></div>
       </div>
       <div class="shot"><figure><img src="/assets/app/admin.webp" width="1440" height="900" fetchpriority="high" alt="The admin page: people, plays this week, recent activity, and the state of YouTube audio, Navidrome and the disk"></figure></div>
@@ -80,7 +80,7 @@
         <h2>On your phone, and away from home</h2>
         <p>Open the same address in Safari or Chrome on your phone and add it to the Home Screen. It then opens like an app.</p>
         <p>To listen away from home, put the server and the phone on a private network such as <a href="https://tailscale.com/">Tailscale</a>. Don't open port 4540 to the internet.</p>
-        <p>Everyone at home can have a login of their own, with their own likes, playlists and history. You choose who may download, import or share.</p>
+        <p>Everyone at home can have a login of their own, with their own likes, playlists and history. You choose who may download, import or share. People on the same server can <a href="/listen-together">listen to the same song together</a>.</p>
       </section>
 
       <section id="files">
@@ -104,6 +104,7 @@
           <li>Use it only for content you have the right to access. The <a href="https://github.com/toolcallsdev/tapedeck#legal">README</a> says more.</li>
           <li>tapedeck is not affiliated with Google, YouTube, Docker, Tailscale or Navidrome.</li>
         </ul>
+        <p>The server can also <a href="/youtube-music-mcp">let Claude or another AI agent search and save music</a>.</p>
         <p>Rather not use Docker? The <a href="https://github.com/toolcallsdev/tapedeck#quick-start">README</a> has the Python command line, and the <a href="/#download">desktop apps</a> bring their own server.</p>
       </section>
     </article>
@@ -114,9 +115,9 @@
       <h2 id="more">More guides</h2>
       <ul>
         <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
-        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
         <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
-        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+        <li><a href="/listen-together"><b>Listen together</b><span>Start a jam where everyone hears the same second of a song.</span></a></li>
+        <li><a href="/youtube-music-mcp"><b>YouTube Music MCP server</b><span>Let Claude or another AI agent search and save music for you.</span></a></li>
       </ul>
     </div>
   </section>
@@ -124,7 +125,7 @@
   <footer>
     <div class="wrap">
       <div>
-        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
         <p>tapedeck is free and open source.</p>
       </div>
       <nav aria-label="Get started">
@@ -133,11 +134,11 @@
       </nav>
       <nav aria-label="Guides">
         <h3>Guides</h3>
-        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-desktop-app">YouTube Music desktop app</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/youtube-music-mcp">YouTube Music MCP server</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/listen-together">Listen together</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
       </nav>
       <nav aria-label="Run a server">
         <h3>Run a server</h3>
-        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="/youtube-music-mcp">Connect an AI agent</a></li></ul>
       </nav>
       <nav aria-label="Project">
         <h3>Project</h3>

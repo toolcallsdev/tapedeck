@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Music desktop app, open source and ad-free | tapedeck</title>
+<meta name="description" content="A free, open-source desktop app that plays YouTube Music without ads on Mac, Windows and Linux. No Google account. What it does, and who it isn't for.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/youtube-music-desktop-app">
+<meta property="og:title" content="YouTube Music desktop app, open source and ad-free">
+<meta property="og:description" content="A free, open-source desktop app that plays YouTube Music without ads on Mac, Windows and Linux. No Google account. What it does, and who it isn't for.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/youtube-music-desktop-app">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>An open-source <span class="nb">YouTube Music</span> <span class="nb">desktop app</span>.</h1>
+        <p class="lead">tapedeck is a free app that plays YouTube Music without ads on Mac, Windows and Linux. You don't sign in to Google. It is an independent project, not an app from YouTube.</p>
+        <div class="row"><a class="btn mint" href="/#download">Download tapedeck</a><a class="btn line" href="#which">Is it for you?</a></div>
+      </div>
+      <div class="shot whole"><figure><img src="/assets/app/player.webp" width="1280" height="720" fetchpriority="high" alt="The full-screen player of the desktop app: a large album cover, the controls under it, and tabs for Lyrics and Up next"></figure></div>
+    </div>
+    <p class="caption">The full-screen player, in the colours of the album cover.</p>
+
+    <article class="text">
+      <section id="which">
+        <h2>Is it for you?</h2>
+        <p>Many desktop apps for YouTube Music show the YouTube Music website in a window of their own. tapedeck doesn't. It is a separate player with its own library, and it takes only the songs from YouTube Music.</p>
+        <h3>Take tapedeck if you want</h3>
+        <ul>
+          <li>music without ads and without a Google account</li>
+          <li>songs you can save as normal files on your own disk</li>
+          <li>playlists, likes and history that stay on your own computer</li>
+          <li>a login for each person at home, and <a href="/listen-together">jams</a> where everyone hears the same song</li>
+        </ul>
+        <h3>Take an app that shows the website if you want</h3>
+        <ul>
+          <li>your own YouTube Music account, with the library, playlists and likes you have there, always in step with your phone</li>
+          <li>what your Premium subscription gives you</li>
+          <li>music videos as videos, or songs you uploaded yourself</li>
+        </ul>
+        <p>tapedeck can <a href="/import-playlists">copy your playlists and likes</a> once. It doesn't keep them in step.</p>
+      </section>
+
+      <section id="do">
+        <h2>What the app does</h2>
+        <ul>
+          <li>Search for songs, albums and artists, and play them.</li>
+          <li>Lyrics that follow the song line by line when timings exist.</li>
+          <li>Media keys and headphone buttons on Mac, Windows and Linux, a sleep timer, and a choice of speakers.</li>
+          <li>Mixes and quick picks that learn from what you finish, like and skip.</li>
+          <li>Your <a href="/audiobookshelf-with-music">audiobooks and podcasts from Audiobookshelf</a>, if you run that.</li>
+          <li>Your week, month or year in story cards, whenever you want to look back.</li>
+        </ul>
+        <p>It is a program of its own, not a web page in a browser window. It offers updates itself.</p>
+      </section>
+
+      <section id="install">
+        <h2>Install it</h2>
+        <p>The app isn't signed by Apple or Microsoft yet, so the first launch shows a warning. You allow it once for each download.</p>
+        <h3>Mac</h3>
+        <p>macOS 13 or newer, Apple silicon or Intel. <a href="/download/mac">Download the .dmg</a> and drag tapedeck to Applications. macOS blocks the first launch. Open <kbd>System Settings</kbd>, then <kbd>Privacy &amp; Security</kbd>, and click <kbd>Open Anyway</kbd>.</p>
+        <h3>Windows, in preview</h3>
+        <p>64-bit Windows 10 or 11. <a href="/download/windows">Download the installer</a> and open it. When Windows says it protected your PC, click <kbd>More info</kbd>, then <kbd>Run anyway</kbd>. If Smart App Control is on, Windows 11 offers no such button and the app can't run there yet.</p>
+        <h3>Linux, in preview</h3>
+        <p>64-bit x86 with systemd. <a href="/download/linux">Download the .tar.gz</a>, extract it, and start the app:</p>
+        <div class="cmd"><pre tabindex="0"><code>tar -xzf Tapedeck-linux-x86_64.tar.gz &amp;&amp; ./Tapedeck/tapedeck-player</code></pre></div>
+        <p>On first launch, choose to use this computer. The app then sets up its own small server and asks for a username and password. If you already run <a href="/self-hosted-youtube-music">tapedeck on a home server</a>, connect to that instead. The home page has <a href="/#first">every step with more detail</a>, and a <a href="/#chromebook">guide for Chromebooks</a>.</p>
+      </section>
+
+      <section id="limits">
+        <h2>Good to know</h2>
+        <ul>
+          <li>The audio comes from YouTube Music through the open-source tool <a class="nb" href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a>. When YouTube changes something, playing can stop until an update.</li>
+          <li>YouTube refuses audio on some VPN and data-center networks. A home connection usually works.</li>
+          <li>Songs are AAC, as YouTube serves them. They are not lossless.</li>
+          <li>To fit YouTube Music's own rows to your taste, tapedeck reports what the owner plays to YouTube Music under one anonymous ID. You can turn that off under <kbd>Settings</kbd>, <kbd>Recommendations</kbd>.</li>
+          <li>Phones use the web app. Your computer must be on for that.</li>
+        </ul>
+        <p>Use it only for content you have the right to access. tapedeck is not affiliated with YouTube, Google, Apple, Microsoft or Audiobookshelf. The <a href="https://github.com/toolcallsdev/tapedeck">code is on GitHub</a> under the GPL.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+        <li><a href="/listen-together"><b>Listen together</b><span>Start a jam where everyone hears the same second of a song.</span></a></li>
+        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-desktop-app">YouTube Music desktop app</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/youtube-music-mcp">YouTube Music MCP server</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/listen-together">Listen together</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="/youtube-music-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

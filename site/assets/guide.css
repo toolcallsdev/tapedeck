@@ -71,7 +71,7 @@ header .wrap { display: flex; align-items: center; justify-content: space-betwee
 kbd, strong { font-family: inherit; font-weight: 500; color: var(--text); }
 code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: var(--panel-2); border-radius: 5px; padding: 2px 6px; overflow-wrap: anywhere; }
 .note { padding: 20px 24px; border-radius: 8px; background: var(--panel); }
-.cmd { position: relative; margin: 14px 0 4px; border-radius: 8px; background: var(--panel-2); }
+.cmd { margin: 14px 0 4px; border-radius: 8px; background: var(--panel-2); }
 .cmd pre { overflow-x: auto; padding: 16px 18px; }
 .cmd code { padding: 0; background: none; font-size: 13.5px; line-height: 1.65; overflow-wrap: normal; }
 .copy-btn {
@@ -81,7 +81,7 @@ code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--t
 .copy-btn:hover { background: #dcdcdc; }
 .copy-btn .ph { font-size: 16px; }
 .cmd .copy-btn { margin: 0 0 14px 18px; }
-@media (min-width: 641px) { .cmd:has(.copy-btn) pre { padding-right: 112px; } .cmd .copy-btn { position: absolute; top: 10px; right: 10px; margin: 0; } }
+@media (min-width: 641px) { .cmd { display: flex; align-items: flex-start; } .cmd pre { flex: 1; min-width: 0; } .cmd .copy-btn { flex-shrink: 0; margin: 10px 10px 0 0; } }
 
 /* The other guides */
 .more { padding: 0 0 clamp(72px, 8vw, 110px); }
@@ -107,5 +107,7 @@ footer li a:hover { color: var(--mint); }
   .nav .hide-sm { display: none; }
   .shot figure { width: calc(150vw); margin-left: var(--pad); }
   .shot img { border-radius: 12px 0 0 0; }
+  .shot.whole figure { width: calc(100% - 2 * var(--pad)); }
+  .shot.whole img { border-radius: 12px 12px 0 0; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; } }

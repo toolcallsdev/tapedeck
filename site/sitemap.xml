@@ -2,26 +2,38 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://gettapedeck.pages.dev/</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://gettapedeck.pages.dev/self-hosted-youtube-music</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
+  </url>
+  <url>
+    <loc>https://gettapedeck.pages.dev/youtube-music-desktop-app</loc>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://gettapedeck.pages.dev/youtube-music-to-navidrome</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
+  </url>
+  <url>
+    <loc>https://gettapedeck.pages.dev/youtube-music-mcp</loc>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://gettapedeck.pages.dev/self-hosted-spotify-alternative</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
+  </url>
+  <url>
+    <loc>https://gettapedeck.pages.dev/listen-together</loc>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://gettapedeck.pages.dev/import-playlists</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
   </url>
   <url>
     <loc>https://gettapedeck.pages.dev/audiobookshelf-with-music</loc>
-    <lastmod>2026-12-23</lastmod>
+    <lastmod>2026-12-24</lastmod>
   </url>
 </urlset>

@@ -40,8 +40,8 @@ def test_one_command_changes_them_all_and_one_left_behind_is_caught(tmp_path):
         f = repo / name
         text = f.read_text(encoding="utf-8")
         assert "9.8.7" in text, name
-        if name == "README.md":
-            continue  # names the last released image until the next release
+        if name in ("README.md", "site/self-hosted-youtube-music.html"):
+            continue  # they name the last released image until the next release
         f.write_text(text.replace("9.8.7", "9.8.6", 1), encoding="utf-8")
         r = tool("check", repo=repo)
         assert r.returncode == 1 and "9.8.6" in r.stderr, f"{name} fell behind and nothing said so"

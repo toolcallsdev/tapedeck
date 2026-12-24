@@ -106,6 +106,12 @@ pub enum Change {
     None,
 }
 
+/// What stands for a book in a [`Publisher`], with its chapter: another one is something new to tell. It stays here, while a
+/// song's id goes to the Backrooms.
+pub fn book_key(id: &str, chapter: Option<&str>) -> String {
+    format!("book {id} {}", chapter.unwrap_or_default())
+}
+
 #[derive(Default)]
 pub struct Publisher {
     cleared: Option<String>,
@@ -113,19 +119,18 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub fn observe(&mut self, id: &str, position: u64, paused: bool, private: Option<bool>, now: Duration) -> Change {
-        let hidden = !video_id(id) || private != Some(false);
-        if let Some((last, pos, stopped, at)) = &self.last {
-            let elapsed = now.saturating_sub(*at);
-            let expected = pos.saturating_add(if *stopped { 0 } else { elapsed.as_millis() as u64 });
-            if last == id
-                && !hidden
-                && paused == *stopped
-                && expected.abs_diff(position) <= 2000
-                && (paused || elapsed < Duration::from_secs(120))
-            {
-                return Change::None;
-            }
+    /// This is up already, just so. `rate`: seconds of it that go by in a second.
+    pub fn is_up(&self, id: &str, position: u64, paused: bool, rate: f64, now: Duration) -> bool {
+        let Some((last, pos, stopped, at)) = &self.last else { return false };
+        let elapsed = now.saturating_sub(*at);
+        let expected = pos.saturating_add(if *stopped { 0 } else { (elapsed.as_millis() as f64 * rate) as u64 });
+        last == id && paused == *stopped && expected.abs_diff(position) <= 2000 && (paused || elapsed < Duration::from_secs(120))
+    }
+
+    pub fn observe(&mut self, id: &str, position: u64, paused: bool, rate: f64, private: Option<bool>, now: Duration) -> Change {
+        let hidden = !(video_id(id) || id.starts_with("book ")) || private != Some(false);
+        if !hidden && self.is_up(id, position, paused, rate, now) {
+            return Change::None;
         }
         if hidden {
             if self.cleared.as_deref() == Some(id) {
@@ -238,7 +243,7 @@ mod tests {
     #[test]
     fn publish_only_transitions_and_playing_heartbeats_and_clear_on_unknown_privacy() {
         let mut state = Publisher::default();
-        let mut step = |sec: u64, pos: u64, paused, private| state.observe("dQw4w9WgXcQ", pos, paused, private, Duration::from_secs(sec));
+        let mut step = |sec: u64, pos: u64, paused, private| state.observe("dQw4w9WgXcQ", pos, paused, 1., private, Duration::from_secs(sec));
         assert_eq!(step(0, 0, false, Some(false)), Change::Publish);
         assert_eq!(step(1, 3000, false, Some(false)), Change::None);
         assert_eq!(step(2, 4001, false, Some(false)), Change::Publish);
@@ -250,7 +255,19 @@ mod tests {
         assert_eq!(step(251, 125001, true, Some(true)), Change::None);
         assert_eq!(step(252, 125001, false, Some(false)), Change::Publish);
         assert_eq!(step(253, 126001, false, None), Change::Clear);
-        assert_eq!(state.observe("M7lc1UVf-VE", 0, false, Some(true), Duration::from_secs(254)), Change::Clear);
+        assert_eq!(state.observe("M7lc1UVf-VE", 0, false, 1., Some(true), Duration::from_secs(254)), Change::Clear);
+    }
+
+    #[test]
+    fn a_book_is_told_again_at_another_chapter_and_not_for_its_speed() {
+        let mut state = Publisher::default();
+        let (one, two) = (book_key("b1", Some("One")), book_key("b1", Some("Two")));
+        let mut step = |sec: u64, id: &str, pos, rate| state.observe(id, pos, false, rate, Some(false), Duration::from_secs(sec));
+        assert_eq!(step(0, &one, 0, 2.), Change::Publish);
+        assert_eq!(step(60, &one, 120_000, 2.), Change::None);
+        assert_eq!(step(61, &two, 122_000, 2.), Change::Publish);
+        assert_eq!(step(100, &two, 200_000, 1.), Change::Publish, "the speed changed since");
+        assert_eq!(step(101, "../b1", 0, 1.), Change::Clear);
     }
 
     #[test]

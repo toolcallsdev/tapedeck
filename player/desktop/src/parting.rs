@@ -43,7 +43,7 @@ pub fn keep(app: &App) {
                 };
                 let stop = async {
                     if let Some(song) = last {
-                        let _ = client.social_now(Some(song)).await;
+                        let _ = client.social_now(song).await;
                     }
                 };
                 // Both at once: a slow answer to one doesn't use up the other's time.

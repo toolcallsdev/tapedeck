@@ -136,6 +136,9 @@ const bookPlays = (id) => books.on && books.book.id === id;
 const bookTrack = (b) => ({ kind: "book", id: b.id, title: b.title, artists: b.author ? [b.author] : [], cover: b.cover, duration: b.duration, book: b });
 // What stands under the title while a book plays: its chapter, then who wrote it.
 const bookLine = (t) => [books.on && books.book === t.book && books.chapter && books.chapter.title, artistsOf(t)].filter(Boolean).join(" · ");
+// What the server is told of it for the Backrooms (reportNow). Its id stays out.
+const bookNow = (b = books.book) => ({ media: b.show ? "podcast" : "book", title: b.title, author: b.author || null, chapter: (!b.show && books.chapter && books.chapter.title) || null,
+  position_ms: Math.round(books.at * 1000), duration_ms: Math.round(b.duration * 1000) || null, rate: books.rate, paused: audio.paused });
 let bookAsk = 0;
 // from: a second of the book, or null for where they stopped, in whichever app that was: so the place is asked for now.
 async function playBook(id, from = null) {
@@ -155,7 +158,7 @@ async function playBook(id, from = null) {
     if (waits(b) && Math.abs(b.told - UNSENT.b.told) < 2) {
       UNSENT.b = b;
       if (from == null) b.at = UNSENT.at < b.duration - 1 ? UNSENT.at : 0;
-    }
+    } else if (waits(b)) UNSENT.b = null;  // another app has: it is the older one now
     recordSkip();
     Object.assign(P, { endedAt: 0, queue: [bookTrack(b)], from: b.show ? b.show.title : b.title, auto: new Set(), order: null, playWhenFetched: false });
     load(0, true);
@@ -229,6 +232,7 @@ function setSpeed(r) {
   books.speed(r);
   try { localStorage.setItem(SPEED_KEY, String(r)); } catch { /* private mode */ }
   drawSpeed();
+  reportNow();
 }
 function drawSpeed() {
   for (const el of document.querySelectorAll("[data-speed]")) { el.textContent = `${books.rate}×`; el.title = `Speed: ${books.rate}×`; el.setAttribute("aria-label", el.title); }
@@ -249,7 +253,7 @@ const UNSENT = { b: null, at: 0, listened: 0, n: 0, unsure: false, timer: null }
 let reports = 0, sends = 0, others = 0;  // sends: with those sent again; others: reports up to this one were another Audiobookshelf name's
 const TELLING = new Set();  // the reports under way: {id, n, done}
 const waits = (b) => !!UNSENT.b && UNSENT.b.id === b.id;
-const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened });
+const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened, page: PAGE_ID });  // the page as in reportNow: its book is still on
 // n: a report that is sent again keeps its number, for it is as old as it was.
 async function tellPlace(b, at, listened, again = 0) {
   const asked = TOKEN, n = again || ++reports, mine = { id: b.id, n };

@@ -251,10 +251,14 @@ impl App {
         self.books.player.book()
     }
 
+    /// The chapter that plays, when this book does.
+    pub fn book_chapter(&self, b: &Book) -> Option<String> {
+        self.books.player.chapter().filter(|_| self.books.player.plays(&b.id)).map(|(_, c)| c.title.clone())
+    }
+
     /// What stands under the title while a book plays: its chapter, then who wrote it.
     pub fn book_line(&self, b: &Book) -> String {
-        let chapter = self.books.player.chapter().filter(|_| self.books.player.plays(&b.id)).map(|(_, c)| c.title.clone());
-        [chapter, b.author.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")
+        [self.book_chapter(b), b.author.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")
     }
 
     /// What "the end of this …" is for the sleep timer.
@@ -375,8 +379,11 @@ impl App {
     /// Ask it, once no report is under way: asked before one arrived, our own older place would look like another app's.
     fn book_check(&mut self) -> Task<Message> {
         let k = &mut self.books;
-        let Some(q) = k.check.as_mut().filter(|q| !k.telling.iter().any(|(of, _)| *of == q.id)) else { return Task::none() };
-        q.asked = Some(k.sends);
+        let Some(q) = k.check.as_mut() else { return Task::none() };
+        q.asked = (!k.telling.iter().any(|(of, _)| *of == q.id)).then_some(k.sends);
+        if q.asked.is_none() {
+            return Task::none();
+        }
         let (n, id) = (q.n, q.id.clone());
         let (s, c) = (self.session(), self.client().clone());
         Task::perform(async move { c.book(&id).await.map(Box::new).map_err(refused) }, move |r| back(s, Msg::Caught(n, r)))
@@ -692,8 +699,11 @@ impl App {
                 let k = self.books.known.entry(b.id.clone()).or_default();
                 let ours = (there - k.at).abs() < SAME;
                 (k.at, k.fresh) = (there, true);
-                // The last place here never reached the server, and no other app has gone on since: it is the newest one.
-                let unsent = self.books.unsent.as_ref().filter(|u| ours && u.id == b.id).map(|u| if u.at < b.duration - 1.0 { u.at } else { 0.0 });
+                if !ours {
+                    self.books.unsent.take_if(|u| u.id == b.id);
+                }
+                // The last place here never reached the server. Unless another app has gone on since, it is the newest one.
+                let unsent = self.books.unsent.as_ref().filter(|u| u.id == b.id).map(|u| if u.at < b.duration - 1.0 { u.at } else { 0.0 });
                 if let Some(at) = from.or(unsent) {
                     b.place = Some(Place { at, finished: false, updated: crate::when::now_secs() });
                 }

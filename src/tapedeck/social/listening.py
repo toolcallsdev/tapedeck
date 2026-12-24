@@ -28,7 +28,7 @@ class Listening:
     def __init__(self, now: Callable[[], float]):
         self._now = now
         self._lock = threading.Lock()
-        self._playing: dict[str, dict] = {}  # account -> {track, position_ms, duration_ms, at, player}
+        self._playing: dict[str, dict] = {}  # account -> {key, track, position_ms, duration_ms, rate, at, player}; a book has no track
         self._verdicts: OrderedDict[tuple, tuple[bool, float]] = OrderedDict()  # (account, song, rules) -> private?, when
         self._checks: dict[tuple, threading.Event] = {}  # the ones being looked up right now, by the same key
 
@@ -58,27 +58,28 @@ class Listening:
                 self.restart(account)
         return result
 
-    def report(self, account: str, now, player: int) -> dict:
-        """`player`: which device says so. One that pauses ends the song it said it plays, also when it has another one up by now."""
-        playing = None
-        if now is not None:
-            song = backrooms._song(now)  # the same checks as the Backrooms report, so both take one body
-            if not song["paused"]:
-                playing = {"track": _track(now, song), "position_ms": song["positionMs"],
-                           "duration_ms": song["durationMs"], "at": self._now(), "player": player}
+    def report(self, account: str, now, player: int, book=None) -> dict:
+        """`player`: which device says so. One that pauses ends the song it said it plays, also when it has another one up by now.
+        A book is never shown to anyone here. It only counts as what they play now, so `plays_another` knows."""
+        playing, rate = None, backrooms.pace(book)
+        song = backrooms.playing(now, book)  # the same checks as the Backrooms report, so both take one body
+        if song and not song["paused"]:
+            playing = {"key": backrooms.key(song), "track": None if book is not None else _track(now, song), "position_ms": song["positionMs"],
+                       "duration_ms": song["durationMs"], "rate": rate, "at": self._now(), "player": player}
         with self._lock:
             before = self._playing.get(account)
             if playing:
                 self._playing[account] = playing
-            elif before and (now is None or player == before["player"] or now["video_id"] == before["track"]["video_id"]):  # not another device's
+            elif before and (song is None or player == before["player"] or backrooms.key(song) == before["key"]):  # not another device's
                 del self._playing[account]
-        return {"shared": playing is not None and self._shares(account)}
+        return {"shared": playing is not None and book is None and self._shares(account)}
 
-    def plays_another(self, account: str, now) -> bool:
-        """After `report(now)`: whether another device still plays a different song. Then `now` is a paused one."""
+    def plays_another(self, account: str, now, book=None) -> bool:
+        """After `report(now)`: whether another device still plays a different song or book. Then `now` is a paused one."""
         with self._lock:
             p = self._playing.get(account)
-        return bool(p and now and now["video_id"] != p["track"]["video_id"] and self._position(p) is not None)
+        what = now["video_id"] if now else book and backrooms.key(backrooms.playing(None, book))
+        return bool(p and what and what != p["key"] and self._position(p) is not None)
 
     def friends(self, account: str) -> list[dict]:
         until = time.monotonic() + CHECK_WAIT
@@ -108,7 +109,7 @@ class Listening:
     def _current(self, account: str, since: float, recent: list[dict], until: float) -> dict | None:
         with self._lock:
             p = self._playing.get(account)
-        if not p or p["at"] < since:
+        if not p or not p["track"] or p["at"] < since:
             return None
         position = self._position(p)
         if position is None or self._private(account, p["track"]["video_id"], until):
@@ -120,7 +121,7 @@ class Listening:
 
     def _position(self, p: dict) -> int | None:
         """Where a playing song is now, or None past its end."""
-        position = p["position_ms"] + int((self._now() - p["at"]) * 1000)
+        position = p["position_ms"] + int((self._now() - p["at"]) * 1000 * p["rate"])
         return position if position < (p["duration_ms"] or UNKNOWN_LENGTH_MS) else None
 
     def _last(self, account: str, recent: list[dict], until: float) -> dict | None:

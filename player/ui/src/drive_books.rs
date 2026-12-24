@@ -756,11 +756,13 @@ fn a_question_asked_again_waits_for_the_report_under_way() {
     r.listen(16.0);
     r.say(Message::TogglePlay);
     r.answers();
+    r.mute(true);
     r.say(Message::TogglePlay);
     r.answers();
     let n = r.d.app.books.unsent.as_ref().expect("a place that waits").n;
     assert!(r.d.app.books.asking().is_some());
     r.away(false);
+    r.mute(false);
     // Nobody has gone on since: the place that waited is on its way when the question comes up again.
     let mut b = r.d.app.book_on().unwrap().clone();
     b.place = Some(tapedeck_core::books::Place { at: 300.0, finished: false, updated: 0.0 });

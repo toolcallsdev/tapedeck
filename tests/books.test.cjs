@@ -332,6 +332,41 @@ test("a place that never got through is over once the book is opened at another 
   box.closeBooks();
   assert.deepEqual(places().filter(([m, at]) => m === "CLOSE" && at === 150), []);
 });
+test("a report that fails after the book was opened at another app's newer place is over too", async () => {
+  for (const [there, waits] of [[200, null], [100, 150]]) {  // 100: nobody has gone on, so it is still the newest one
+    const { w, box, P, B, book, places } = page();
+    w.answers["GET /api/books/b1"] = book(100);
+    await box.playBook("b1");
+    let refuse;
+    w.answers["POST /api/books/b1/place"] = () => new Promise((_, no) => { refuse = () => no(down); });
+    const told = box.keepPlace(P.queue[0].book, 150, 15, false);
+    Object.assign(B, { on: false, book: null });
+    w.answers["GET /api/books/b1"] = book(there);
+    await box.playBook("b1");
+    refuse();
+    await told;
+    assert.equal(box.UNSENT.b ? box.UNSENT.at : null, waits);
+    box.closeBooks();
+    assert.deepEqual(places().filter(([m]) => m === "CLOSE").map((x) => x[1]), waits ? [waits] : []);
+  }
+});
+test("a place that waits is sent again also when the book is opened while the server is asked about it", async () => {
+  const { w, box, P, B, book, places } = page();
+  w.answers["GET /api/books/b1"] = () => Promise.resolve(book(100));
+  await box.playBook("b1");
+  w.answers["POST /api/books/b1/place"] = down;
+  await box.keepPlace(P.queue[0].book, 150, 15, false);
+  let answer;
+  w.answers["GET /api/books/b1"] = () => new Promise((yes) => { answer = () => yes(book(100)); });
+  const again = box.sendAgain();
+  w.answers["GET /api/books/b1"] = () => Promise.resolve(book(100));
+  Object.assign(B, { on: false, book: null });
+  await box.playBook("b1");
+  w.answers["POST /api/books/b1/place"] = {};
+  answer();
+  await again;
+  assert.deepEqual([places().at(-1), box.UNSENT.b], [["POST", 150, 15], null]);
+});
 
 // ---- the real player, queue and place reports together, and another app that goes on with the book meanwhile ----
 const app = readFileSync(path.join(__dirname, "../src/tapedeck/web/app.js"), "utf8");

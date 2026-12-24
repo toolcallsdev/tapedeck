@@ -76,6 +76,8 @@ struct Known {
     fresh: bool,
     /// The last report it took.
     taken: u64,
+    /// Reports up to this one are older than a place another app made: one that fails is not sent again.
+    over: u64,
 }
 
 /// Which list of chapters is on a surface: the page or the panel it is in, whether that is the phone layout's, and the book.
@@ -700,6 +702,7 @@ impl App {
                 let ours = (there - k.at).abs() < SAME;
                 (k.at, k.fresh) = (there, true);
                 if !ours {
+                    k.over = self.books.reports;
                     self.books.unsent.take_if(|u| u.id == b.id);
                 }
                 // The last place here never reached the server. Unless another app has gone on since, it is the newest one.
@@ -780,7 +783,7 @@ impl App {
                     return self.session_over(SIGNED_OUT);
                 }
                 // The book is gone, or a newer place was taken.
-                if code == 404 || self.books.known.get(&r.id).is_some_and(|k| k.taken > r.n) {
+                if code == 404 || self.books.known.get(&r.id).is_some_and(|k| k.taken > r.n || k.over >= r.n) {
                     return Task::none();
                 }
                 // Of two that were not taken the newer one waits, with the listening of both.

@@ -599,6 +599,19 @@ fn a_place_that_was_not_taken_is_sent_again() {
     r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
     r.answers();
     assert_eq!((r.d.app.position(), r.d.app.untold_places()), (500.0, Vec::new()));
+    // The same for a report that was still under way then, and fails only now.
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.listen(4.0);
+    let report = r.asks(|r| r.say(Message::TogglePlay));
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    *r.at.lock().unwrap() = 500.0;
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.away(true);
+    r.answer(report);
+    assert_eq!((r.d.app.position(), r.d.app.untold_places()), (500.0, Vec::new()));
     // Signing out tells it while the token still works, and it is never told for the next person.
     let mut r = paused_at_316_while_away();
     r.away(false);

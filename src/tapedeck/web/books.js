@@ -153,6 +153,7 @@ async function playBook(id, from = null) {
     if (!b.files.length) return toast(`${b.title} has no audio`, true);
     b.told = b.place ? b.place.at : 0;
     b.fresh = true;  // the server was asked just now (openBook)
+    OPENED.set(b.id, b);
     b.at = from ?? (started(b) ? b.place.at : 0);
     // The last place here never reached the server, and no other app has gone on since: it is the newest one.
     if (waits(b) && Math.abs(b.told - UNSENT.b.told) < 2) {
@@ -252,7 +253,10 @@ function keepPlace(b, at, listened, last, unsure) {
 const UNSENT = { b: null, at: 0, listened: 0, n: 0, unsure: false, timer: null };  // n: which report it was, of all
 let reports = 0, sends = 0, others = 0;  // sends: with those sent again; others: reports up to this one were another Audiobookshelf name's
 const TELLING = new Set();  // the reports under way: {id, n, done}
+const OPENED = new Map();  // each book as the server last gave it to play
 const waits = (b) => !!UNSENT.b && UNSENT.b.id === b.id;
+// The book was opened anew since this report of it was made, and at another place than was known then: that one is newer.
+const outdated = (b) => { const now = OPENED.get(b.id); return !!now && now !== b && Math.abs(now.told - b.told) >= 2; };
 const placeBody = (at, listened) => ({ at: Math.round(at * 10) / 10, listened, page: PAGE_ID });  // the page as in reportNow: its book is still on
 // n: a report that is sent again keeps its number, for it is as old as it was.
 async function tellPlace(b, at, listened, again = 0) {
@@ -268,7 +272,7 @@ async function tellPlace(b, at, listened, again = 0) {
     if (bookPlays(b.id)) books.book.told = at;  // it may have been fetched anew since
     if (waits(b) && UNSENT.n < n) UNSENT.b = null;  // two were under way, and the older one was refused
   } catch (err) {
-    if (TOKEN !== asked || n <= others || err.status === 404 || b.taken > n || (waits(b) && UNSENT.n > n)) return;  // the book is gone, or a newer place was taken or waits
+    if (TOKEN !== asked || n <= others || err.status === 404 || b.taken > n || outdated(b) || (waits(b) && UNSENT.n > n)) return;  // the book is gone, or a newer place was taken or waits
     if (err.status === 409 && !again) toast(err.message, true);
     Object.assign(UNSENT, { b, at, n, unsure: false, listened: listened + (waits(b) ? UNSENT.listened : 0) });
     sendLater();
@@ -281,7 +285,7 @@ async function sendAgain() {
   if ([...TELLING].some((x) => x.id === b.id)) return sendLater();  // sent now, it could get there after a newer one
   let gone = false;
   const d = await api(`/api/books/${b.id}`).catch((err) => { gone = err.status === 404; return null; });
-  if (TOKEN !== asked || UNSENT.b !== b || UNSENT.n !== n) return;
+  if (TOKEN !== asked || !UNSENT.b || UNSENT.n !== n) return;
   if (!d && !gone) { UNSENT.unsure = true; return sendLater(); }  // whether another app has gone on is not known
   UNSENT.b = null;
   if (gone || d.place && Math.abs(d.place.at - b.told) > 2) return;  // another app has gone on since: its place is the newer one

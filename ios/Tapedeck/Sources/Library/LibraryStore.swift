@@ -2,8 +2,9 @@ import SwiftUI
 import TapeDeckKit
 
 /// The filters of Your Library's chip row (Spotify: Playlists, Podcasts, Albums, Artists; ours follow our data).
+/// Audiobooks and Podcasts show only when there are any.
 enum LibraryFilter: String, CaseIterable, Hashable {
-    case playlists = "Playlists", albums = "Albums", artists = "Artists", songs = "Songs", downloaded = "Downloaded"
+    case playlists = "Playlists", books = "Audiobooks", podcasts = "Podcasts", albums = "Albums", artists = "Artists", songs = "Songs", downloaded = "Downloaded"
 }
 
 /// The sort menu of the sort row.
@@ -17,9 +18,9 @@ enum LibraryRoute: Hashable {
     case page(Track.Page)
 }
 
-/// One playlist, album or artist in the list.
+/// One playlist, album, artist, audiobook or podcast in the list.
 struct LibraryEntry: Identifiable {
-    enum Kind { case playlist, album, artist }
+    enum Kind { case playlist, album, artist, book, podcast }
     let id: String
     let kind: Kind
     let title: String
@@ -31,6 +32,22 @@ struct LibraryEntry: Identifiable {
     var covers: [String] = []
     var playlist: MyPlaylistRow?
     var page: Track.Page?
+    var book: Book?
+}
+
+extension LibraryEntry {
+    /// `place`: where the server lists it, which keeps the ones in the middle of being heard first.
+    init(_ b: Book, at place: Int) {
+        self.init(id: "book-\(b.id)", kind: .book, title: b.title,
+                  subtitle: "\(b.show == nil ? "Audiobook" : "Episode") \u{2022} \(b.started ? b.facts : b.author ?? b.facts)",
+                  recent: -Double(place), added: -Double(place), creator: b.author ?? "", covers: b.cover.map { [$0] } ?? [], page: b.page, book: b)
+    }
+
+    init(_ p: Podcast, at place: Int) {
+        self.init(id: "podcast-\(p.id)", kind: .podcast, title: p.title,
+                  subtitle: ["Podcast", p.author ?? ""].filter { !$0.isEmpty }.joined(separator: " \u{2022} "),
+                  recent: -Double(place), added: -Double(place), creator: p.author ?? "", covers: p.cover.map { [$0] } ?? [], page: .podcast(p.id))
+    }
 }
 
 /// What Your Library shows beyond the playlists model: the downloaded songs, the liked songs, and the albums and

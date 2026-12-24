@@ -22,5 +22,6 @@ final class SleepTimerTests: XCTestCase {
         let t = SleepTimer.start(.endOfSong, now: t0)
         XCTAssertEqual(t.step(now: t0 + 36_000), .gain(1))
         XCTAssertEqual(t.label(now: t0), "Stopping when this song ends")
+        XCTAssertEqual(t.label(now: t0, unit: "chapter"), "Stopping when this chapter ends")
     }
 }

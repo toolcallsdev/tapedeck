@@ -44,11 +44,11 @@ public enum SleepTimer: Equatable, Sendable {
         }
     }
 
-    /// The menu's label for a running timer.
-    public func label(now: Date) -> String {
+    /// The menu's label for a running timer. `unit`: what ends, "chapter" in a book (`BookPlaces.unit`).
+    public func label(now: Date, unit: String = "song") -> String {
         switch self {
         case .endOfSong:
-            return "Stopping when this song ends"
+            return "Stopping when this \(unit) ends"
         case .at(let at):
             let seconds = Int(max(0, at.timeIntervalSince(now)))
             return "Stopping in \(max(1, (seconds + 59) / 60)) min"

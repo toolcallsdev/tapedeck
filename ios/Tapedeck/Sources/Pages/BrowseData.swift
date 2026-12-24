@@ -58,6 +58,15 @@ struct Browse {
         return try await client().playlist(id)
     }
 
+    func book(_ id: String) async throws -> Book { try await books { try await $0.book(id) } }
+    func podcast(_ id: String) async throws -> Podcast { try await books { try await $0.podcast(id) } }
+
+    private func books<T>(_ ask: (Client) async throws -> T) async throws -> T {
+        do { return try await ask(client()) } catch ClientError.unauthorized { throw ClientError.unauthorized } catch {
+            throw ClientError.rejected(libraryError(error).aboutBooks)
+        }
+    }
+
     func radio(_ videoId: String) async throws -> [Track] {
         #if DEBUG
         if demo {

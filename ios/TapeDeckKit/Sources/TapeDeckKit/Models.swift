@@ -27,6 +27,8 @@ public struct Track: Codable, Hashable, Sendable {
     public var liked: Bool
     /// Owner library rows: the download job that wrote the file.
     public var job: Int?
+    /// A book in the queue (`init(book:)`). It has no `videoId`, and nothing encodes it: no report of a song can hold one.
+    public private(set) var book: Book?
 
     public init(title: String, artists: [String] = [], duration: Int? = nil, album: String? = nil, videoId: String? = nil,
                 albumId: String? = nil, artistId: String? = nil, artistIds: [String?] = [], playlistId: String? = nil,
@@ -37,6 +39,15 @@ public struct Track: Codable, Hashable, Sendable {
         self.spotifyId = spotifyId; self.kind = kind; self.cover = cover; self.owned = owned; self.liked = liked
         self.job = job
     }
+
+    /// A book as a row of the queue, so it plays in the one player.
+    public init(book: Book) {
+        self.init(title: book.title, artists: book.author.map { [$0] } ?? [], duration: Int(book.duration), cover: book.cover)
+        self.book = book
+    }
+
+    /// Tells the row that plays apart from another one: a song's video id, or a book's id.
+    public var playID: String? { videoId ?? book?.id }
 
     enum CodingKeys: String, CodingKey {
         case title, artists, duration, album, videoId, albumId, artistId, artistIds, playlistId, spotifyId, kind, cover, owned, liked, job
@@ -87,6 +98,17 @@ public struct Track: Codable, Hashable, Sendable {
     }
 
     public var artistLine: String { artists.joined(separator: ", ") }
+
+    /// A row's second line: never empty (design rule: every row has two lines).
+    public var rowSubtitle: String {
+        if !artistLine.isEmpty { return artistLine }
+        switch kind {
+        case .artist: return "Artist"
+        case .album: return "Album"
+        case .playlist: return "Playlist"
+        default: return book.map { $0.show == nil ? "Audiobook" : "Episode" } ?? "Song"
+        }
+    }
 }
 
 public struct Feed: Codable, Sendable {

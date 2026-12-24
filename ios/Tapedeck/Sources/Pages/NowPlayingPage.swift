@@ -56,14 +56,14 @@ struct NowPlayingPage: View {
             NPVolume()
                 .padding(.horizontal, NP.inset - 4)
                 .padding(.top, 43)
-            NPBottomRow(tab: model.tab) { which in
+            NPBottomRow(book: track?.book != nil, tab: model.tab) { which in
                 withAnimation(NP.tabSpring) { model.tab = model.tab == which ? .cover : which }
             }
             .padding(.top, 11)
         }
         .background { NPBackground() }
         .preferredColorScheme(.dark)
-        .task(id: track?.videoId) { model.show(track, session: session, player: player) }
+        .task(id: track?.playID) { model.show(track, session: session, player: player) }
         .sheet(item: $opened) { opened in
             NavigationStack { BrowsePage(page: opened.page) }
                 .environment(session).environment(player)
@@ -135,7 +135,7 @@ struct NowPlayingPage: View {
                 subtitle(track, parts.sub, font: NP.headArtist)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let track { moreMenu(track) }
+            if let book = track?.book { bookMenu(book) } else if let track { moreMenu(track) }
         }
     }
 
@@ -144,12 +144,15 @@ struct NowPlayingPage: View {
         let parts = Self.parts(track)
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(parts.title).font(NP.title).foregroundStyle(.white).lineLimit(1)
+                Text(parts.title).font(NP.title).foregroundStyle(.white).lineLimit(track?.book == nil ? 1 : 2)
                     .accessibilityIdentifier("now-playing-title")
                 subtitle(track, parts.sub, font: NP.artist)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let track {
+            if let book = track?.book {
+                speedMenu
+                bookMenu(book)
+            } else if let track {
                 likeButton(track)
                 moreMenu(track)
             }
@@ -159,7 +162,15 @@ struct NowPlayingPage: View {
     /// The artist (or album) line. Multi-artist songs give each artist its own tap target so tapping a featured
     /// artist opens that artist instead of always opening the first one.
     @ViewBuilder private func subtitle(_ track: Track?, _ text: String, font: Font) -> some View {
-        if let track, track.artists.count > 1 {
+        if let book = track?.book {
+            // The chapter, then who wrote it: a long name of a chapter gets a second line.
+            Button { opened = OpenedPage(page: book.page) } label: {
+                Text(player.line).font(font).foregroundStyle(NP.secondary).lineLimit(2).multilineTextAlignment(.leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(book.show == nil ? "Opens the book" : "Opens the podcast")
+            .accessibilityIdentifier("now-playing-artist")
+        } else if let track, track.artists.count > 1 {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
                     ForEach(Array(track.artists.enumerated()), id: \.offset) { index, name in
@@ -249,6 +260,48 @@ struct NowPlayingPage: View {
         .accessibilityIdentifier("now-playing-like")
     }
 
+    /// How fast books play, in the heart's place: a book is not liked.
+    private var speedMenu: some View {
+        Menu {
+            Picker("Speed", selection: Binding(get: { player.speed }, set: { Haptic.selection(); player.setSpeed($0) })) {
+                ForEach(BookPlaces.speeds, id: \.self) { Text(Self.times($0)).tag($0) }
+            }
+        } label: {
+            Text(Self.times(player.speed)).font(.system(size: 14, weight: .bold)).monospacedDigit().foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 44, minHeight: NP.round)
+                .background(Capsule().fill(NP.roundFill))
+                .frame(height: DS.minTap)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Speed")
+        .accessibilityValue(Self.times(player.speed))
+        .accessibilityIdentifier("now-playing-speed")
+    }
+
+    /// "1.5×".
+    private static func times(_ speed: Double) -> String { "\(speed.formatted())\u{00D7}" }
+
+    private func bookMenu(_ book: Book) -> some View {
+        Menu {
+            Button(book.show == nil ? "Go to Book" : "Go to Podcast", systemImage: book.show == nil ? "book" : "dot.radiowaves.left.and.right") {
+                opened = OpenedPage(page: book.page)
+            }
+        } label: { moreCircle }
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("now-playing-more")
+    }
+
+    private var moreCircle: some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: NP.round, height: NP.round)
+            .background(Circle().fill(NP.roundFill))
+            .frame(width: 38, height: DS.minTap)
+            .contentShape(Rectangle())
+    }
+
     /// "…": Like, add to a playlist, download, Start radio, the album and artist pages, and Copy link.
     private func moreMenu(_ track: Track) -> some View {
         Menu {
@@ -260,15 +313,7 @@ struct NowPlayingPage: View {
             AddToPlaylistMenu(track: track)
             downloadItem(track)
             moreItems(track)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: NP.round, height: NP.round)
-                .background(Circle().fill(NP.roundFill))
-                .frame(width: 38, height: DS.minTap)
-                .contentShape(Rectangle())
-        }
+        } label: { moreCircle }
         .accessibilityLabel("More")
         .accessibilityIdentifier("now-playing-more")
     }

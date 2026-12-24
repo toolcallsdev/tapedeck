@@ -33,6 +33,14 @@ protocol PlayQueue: AnyObject {
     var choice: Int { get }
     /// A new queue from `client`'s server: these songs, playing the one at `index`.
     func replace(with tracks: [Track], startAt index: Int, client: Client)
+    /// A book in place of the queue. What is queued from here on plays after it.
+    func play(_ book: Book, client: Client)
+    /// The book ended, in place of `finished`. False when nothing was queued after it: it waits at its start.
+    func bookOver() -> Bool
+    /// Where the listener is in a queued book, for when it is opened again.
+    func keepPlace(_ id: String, _ place: BookPlace)
+    /// Takes the book out of the queue: it was another Audiobookshelf name's.
+    func removeBook()
     /// The listener pressed Next. False when nothing new is current yet (the queue ended, or Autoplay is still fetching).
     @discardableResult func skipForward() -> Bool
     /// The listener pressed Previous early in a song. False when nothing new is current.

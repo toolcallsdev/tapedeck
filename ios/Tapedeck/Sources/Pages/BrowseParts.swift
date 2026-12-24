@@ -37,6 +37,8 @@ struct BrowsePage: View {
         case .album(let id): AlbumPage(id: id)
         case .artist(let id): ArtistPage(id: id)
         case .playlist(let id): PlaylistDetailPage(id: id)
+        case .book(let id): BookPage(id: id)
+        case .podcast(let id): PodcastPage(id: id)
         }
     }
 }

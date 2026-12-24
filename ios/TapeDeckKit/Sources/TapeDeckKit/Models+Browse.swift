@@ -179,7 +179,7 @@ public struct SpotifyImport: Codable, Equatable, Sendable {
 extension Track {
     /// The page a tap opens (the Mac app's `open_route`); nil for a song, which plays.
     public enum Page: Hashable, Sendable {
-        case album(String), artist(String), playlist(String)
+        case album(String), artist(String), playlist(String), book(String), podcast(String)
     }
 
     public var page: Page? {
@@ -187,7 +187,7 @@ extension Track {
         case .album: albumId.map(Page.album)
         case .artist: artistId.map(Page.artist)
         case .playlist: playlistId.map(Page.playlist)
-        case .song: nil
+        case .song: book?.page
         }
     }
 

@@ -27,6 +27,7 @@ struct NPScrubber: View {
 
     var body: some View {
         let position = NowPlayingModel.shared.clock(session: session, player: player)
+        let clock = player.current?.book == nil ? NowPlayingPage.clock : BookText.clock   // a book has hours
         let length = max(duration, 1)
         let fill = min(max((dragged ?? shown) / length, 0), 1)
         let active = touching || dragged != nil
@@ -45,9 +46,9 @@ struct NPScrubber: View {
             }
             .frame(height: 24)
             HStack(spacing: 0) {
-                Text(NowPlayingPage.clock(dragged ?? position))
+                Text(clock(dragged ?? position))
                 Spacer(minLength: 0)
-                Text(enabled ? "-" + NowPlayingPage.clock(max(0, duration - (dragged ?? position))) : "")
+                Text(enabled ? "-" + clock(max(0, duration - (dragged ?? position))) : "")
             }
             .font(NP.time)
             .foregroundStyle(active ? NP.timeInkActive : NP.timeInk)
@@ -69,7 +70,7 @@ struct NPScrubber: View {
         }
         .accessibilityElement()
         .accessibilityLabel("Position")
-        .accessibilityValue("\(NowPlayingPage.clock(position)) of \(NowPlayingPage.clock(duration))")
+        .accessibilityValue("\(clock(position)) of \(clock(duration))")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: player.seek(to: min(position + 10, length))
@@ -106,7 +107,7 @@ struct NPScrubber: View {
 // MARK: Transport
 
 /// Previous, Play/Pause and Next: bare white SF Symbols on Apple's 106 pt pitch. The play glyph morphs into pause;
-/// every button shrinks under the finger and gives a tap you can feel.
+/// every button shrinks under the finger and gives a tap you can feel. In a book the outer two jump 15 seconds back and 30 on.
 struct NPTransport: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -114,14 +115,15 @@ struct NPTransport: View {
     var body: some View {
         let now = NowPlayingModel.shared.now(session: session, player: player)
         // Under Repeat All the last song's Next goes back to the first.
-        let canNext = !now.upcoming.isEmpty || (player.editableQueue?.repeatMode == .all && now.track != nil)
+        let book = now.track?.book != nil
+        let canNext = book || !now.upcoming.isEmpty || (player.editableQueue?.repeatMode == .all && now.track != nil)
         HStack(spacing: 0) {
             Button { Haptic.light(); player.previous() } label: {
-                Image(systemName: "backward.fill").font(.system(size: NP.skipSize, weight: .regular))
+                Image(systemName: book ? "gobackward.15" : "backward.fill").font(.system(size: NP.skipSize, weight: .regular))
             }
             .buttonStyle(NPPress())
             .frame(width: NP.transportGap)
-            .accessibilityLabel("Previous")
+            .accessibilityLabel(book ? "Back 15 seconds" : "Previous")
             .accessibilityIdentifier("now-playing-previous")
             Button { Haptic.soft(); player.toggle() } label: {
                 Image(systemName: now.isPlaying ? "pause.fill" : "play.fill")
@@ -133,13 +135,13 @@ struct NPTransport: View {
             .accessibilityLabel(now.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("now-playing-play")
             Button { Haptic.light(); player.next() } label: {
-                Image(systemName: "forward.fill").font(.system(size: NP.skipSize, weight: .regular))
+                Image(systemName: book ? "goforward.30" : "forward.fill").font(.system(size: NP.skipSize, weight: .regular))
             }
             .buttonStyle(NPPress())
             .frame(width: NP.transportGap)
             .disabled(!canNext)
             .opacity(canNext ? 1 : 0.35)
-            .accessibilityLabel("Next")
+            .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
             .accessibilityIdentifier("now-playing-next")
         }
         .foregroundStyle(.white)
@@ -246,18 +248,29 @@ struct SystemVolume: UIViewRepresentable {
 // MARK: Bottom row
 
 /// Lyrics, the output picker and Up Next on Apple's 114 pt pitch, with where the sound goes written under them. The
-/// open one is a light circle with a dark glyph.
+/// open one is a light circle with a dark glyph. A book has no lyrics: the sleep timer is there instead, and its chapters are Up Next.
 struct NPBottomRow: View {
+    let book: Bool
     let tab: NowPlayingModel.Tab
     let toggle: (NowPlayingModel.Tab) -> Void
 
     var body: some View {
         VStack(spacing: 2) {
             HStack(spacing: NP.barGap - NP.toggle - 6) {
-                toggleButton(.lyrics, on: "quote.bubble.fill", off: "quote.bubble", label: "Lyrics",
-                             id: "now-playing-tab-lyrics")
+                if book {
+                    NPSleepMenu { on in
+                        Image(systemName: on ? "moon.zzz.fill" : "moon.zzz")
+                            .font(.system(size: NP.barIcon, weight: .semibold))
+                            .foregroundStyle(on ? DS.accent : NP.barInk)
+                            .frame(width: NP.toggle + 6, height: DS.minTap)
+                            .contentShape(Rectangle())
+                    }
+                } else {
+                    toggleButton(.lyrics, on: "quote.bubble.fill", off: "quote.bubble", label: "Lyrics",
+                                 id: "now-playing-tab-lyrics")
+                }
                 NPRouteButton()
-                toggleButton(.upNext, on: "list.bullet", off: "list.bullet", label: "Up Next",
+                toggleButton(.upNext, on: "list.bullet", off: "list.bullet", label: book ? "Chapters" : "Up Next",
                              id: "now-playing-tab-up-next")
             }
             NPRouteName()

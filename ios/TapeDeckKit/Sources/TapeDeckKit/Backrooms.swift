@@ -175,23 +175,25 @@ public struct FollowStream: Sendable {
 }
 
 /// Decides when a change in playback is worth telling Backrooms: a new song, play or pause, a seek, and a
-/// heartbeat every two minutes while a song plays. Anything not known to be public clears instead.
+/// heartbeat every two minutes while a song plays. Anything not known to be public clears instead. A book is told the same
+/// way, and at each chapter and speed (`NowPlaying.key`).
 public struct ActivityPublisher: Sendable {
     public enum Change: Equatable, Sendable { case publish, clear, none }
 
     private var cleared: String?
-    private var last: (id: String, position: UInt64, paused: Bool, at: TimeInterval)?
+    private var last: (id: String, position: UInt64, paused: Bool, rate: Double, at: TimeInterval)?
 
     public init() {}
 
-    /// `now` is seconds on a clock that never goes back.
-    public mutating func observe(id: String, positionMs: UInt64, paused: Bool, isPrivate: Bool?, now: TimeInterval) -> Change {
-        let hidden = !DeepLink.videoId(id) || isPrivate != false
+    /// `now` is seconds on a clock that never goes back. `rate`: seconds of it that go by in a second.
+    public mutating func observe(id: String, positionMs: UInt64, paused: Bool, rate: Double = 1, isPrivate: Bool?,
+                                 now: TimeInterval) -> Change {
+        let hidden = !(DeepLink.videoId(id) || id.hasPrefix("book ")) || isPrivate != false
         if let l = last {
             let elapsed = max(0, now - l.at)
-            let expected = l.position &+ (l.paused ? 0 : UInt64(min(elapsed, 1e9) * 1000))
+            let expected = l.position &+ (l.paused ? 0 : UInt64(min(elapsed, 1e9) * 1000 * l.rate))
             let apart = expected > positionMs ? expected - positionMs : positionMs - expected
-            if l.id == id, !hidden, paused == l.paused, apart <= 2000, paused || elapsed < 120 { return .none }
+            if l.id == id, !hidden, paused == l.paused, rate == l.rate, apart <= 2000, paused || elapsed < 120 { return .none }
         }
         if hidden {
             if cleared == id { return .none }
@@ -200,7 +202,7 @@ public struct ActivityPublisher: Sendable {
             return .clear
         }
         cleared = nil
-        last = (id, positionMs, paused, now)
+        last = (id, positionMs, paused, rate, now)
         return .publish
     }
 }

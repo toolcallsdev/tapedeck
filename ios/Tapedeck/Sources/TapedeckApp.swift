@@ -9,6 +9,7 @@ struct TapedeckApp: App {
 
     init() {
         let session = Session(), player = Player()
+        session.lastPlaces = { [weak player] in player?.lastPlaces() ?? [] }
         _session = State(initialValue: session)
         _player = State(initialValue: player)
         #if TAPEDECK_CARPLAY

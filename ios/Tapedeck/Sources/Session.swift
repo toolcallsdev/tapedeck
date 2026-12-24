@@ -22,6 +22,8 @@ final class Session {
     }
     /// What this phone last told the server it plays; nil: nothing (`BackroomsLink`). Signing out takes back only that.
     @ObservationIgnored var told: NowPlaying?
+    /// Where they are in a book, for the server's last word from this sign-in (`Player.lastPlaces`).
+    @ObservationIgnored var lastPlaces: () -> [BookReport] = { [] }
 
     static let addressKey = "server-address"
     static let accountKey = "account"
@@ -118,9 +120,20 @@ final class Session {
     func signOut() async {
         guard let old = client else { return }
         let playing = told   // `BackroomsLink` forgets it once nobody is signed in
+        let places = lastPlaces()
+        // The phone may be locked right after this, and iOS would stop the app before the server has heard of it.
+        let app = UIApplication.shared
+        var background = UIBackgroundTaskIdentifier.invalid
+        let end = { @MainActor in
+            if background != .invalid { app.endBackgroundTask(background) }
+            background = .invalid
+        }
+        background = app.beginBackgroundTask { MainActor.assumeIsolated { end() } }
+        defer { end() }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
         _ = RecentSearches.clear()         // nor what they searched for and heard
+        BookStore.shared.clear()
         HomeFeedCache.clear()
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
@@ -128,6 +141,7 @@ final class Session {
         turnedDown = [:]
         hearts = Hearts()
         await Outbox.app.flush()   // what this account played, while its token still works
+        for place in places { try? await old.keepPlace(place, timeout: 5) }   // a slow Audiobookshelf may not hold up the logout
         try? await old.logout(playing: playing)   // friends stop seeing this phone's song
         if client == nil { Outbox.app.setAccount(nil, sender: nil) }   // unless someone signed in meanwhile
     }
@@ -135,6 +149,7 @@ final class Session {
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
     func signedOut() {
         HomeFeedCache.clear()
+        BookStore.shared.clear()
         Keychain.delete()
         client = nil
         turnedDown = [:]

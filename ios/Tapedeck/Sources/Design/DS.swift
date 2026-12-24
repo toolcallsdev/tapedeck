@@ -454,19 +454,6 @@ struct MoreDots: View {
     }
 }
 
-extension Track {
-    /// A row's second line: never empty (design rule: every row has two lines).
-    var rowSubtitle: String {
-        if !artistLine.isEmpty { return artistLine }
-        switch kind {
-        case .artist: return "Artist"
-        case .album: return "Album"
-        case .playlist: return "Playlist"
-        default: return "Song"
-        }
-    }
-}
-
 // MARK: - Toast (Spotify: white rounded bar, black text, over the controls)
 
 struct DSToast: View {

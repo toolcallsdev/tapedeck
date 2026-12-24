@@ -100,6 +100,7 @@ final class NowPlayingModel {
             retried = []
         }
         songID = track?.videoId
+        if track?.book != nil, tab == .lyrics { tab = .upNext }   // a book has chapters and no lyrics
         retint(track?.cover)
         loadLyrics()
         prefetchNext(player)

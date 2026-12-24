@@ -12,12 +12,16 @@ struct DeckSong: Equatable {
     var gain: Float = 1
     /// Item time where the song ends (`AVPlayerItem.forwardPlaybackEndTime`); nil plays to the item's own end.
     var end: Double?
+    /// A seek lands on the very second (a book's chapter), not on the nearest one that is quick to find.
+    var exact = false
 }
 
 /// One AVQueuePlayer (`QueueDeck`) or a test fake.
 @MainActor
 protocol MusicDeck: AnyObject {
     var volume: Float { get set }
+    /// How fast it plays, now and from the next `play()` on. The pitch stays.
+    var rate: Float { get set }
     var isPlaying: Bool { get }
     /// The current item has loaded far enough to start without a wait.
     var isReady: Bool { get }
@@ -68,7 +72,7 @@ struct TransitionRecord: Equatable, Sendable {
 final class QueueDeck: MusicDeck {
     private let player = AVQueuePlayer()
     private struct Entry {
-        let item: AVPlayerItem; let id: String; var end: Double?; let status: NSKeyValueObservation
+        let item: AVPlayerItem; let id: String; var end: Double?; let exact: Bool; let status: NSKeyValueObservation
         /// Reported to `onItemEnd` already: an item can advance via `didPlayToEndTimeNotification` and `currentItem` KVO.
         var ended = false
         /// Reported to `onFailed` already: an item can fail through its status and through the failed-to-end notification.
@@ -133,6 +137,13 @@ final class QueueDeck: MusicDeck {
         get { player.volume }
         set { player.volume = newValue }
     }
+    var rate: Float {
+        get { player.defaultRate }
+        set {
+            player.defaultRate = newValue
+            if isPlaying { player.rate = newValue }
+        }
+    }
     var isPlaying: Bool { player.rate > 0 }
     var isReady: Bool { player.currentItem?.status == .readyToPlay }
     /// The player's items, minus one that just ended.
@@ -172,7 +183,7 @@ final class QueueDeck: MusicDeck {
             let key = ObjectIdentifier(item), reset = Self.meansReset(item.error)
             Task { @MainActor in self?.reportFailure(key, reset: reset) }
         }
-        entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, status: status)
+        entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, exact: song.exact, status: status)
         return item
     }
 
@@ -227,8 +238,14 @@ final class QueueDeck: MusicDeck {
     func pause() { player.pause() }
 
     func seek(to seconds: Double) {
-        if let item = player.currentItem { entries[ObjectIdentifier(item)]?.ended = false }   // it can play to its end again
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let key = player.currentItem.map(ObjectIdentifier.init)
+        if let key { entries[key]?.ended = false }   // it can play to its end again
+        if let key, entries[key]?.exact == true {
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        } else {
+            player.seek(to: time)
+        }
     }
 
     func setEnd(_ seconds: Double, of id: String) {
@@ -324,6 +341,11 @@ final class MusicEngine {
     var outputVolume: Float { deck.volume }
     /// The current song's length as the deck knows it (its end time, else the item's duration).
     var itemDuration: Double? { deck.itemDuration }
+
+    /// How fast everything plays: a book's speed, 1 for songs.
+    var rate: Float = 1 {
+        didSet { for d in decks { d.rate = rate } }
+    }
 
     // MARK: Transport
 

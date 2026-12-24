@@ -62,6 +62,20 @@ final class QueueController: PlayQueue {
         run(state.playList(tracks, start: index, position: position))
     }
 
+    func play(_ book: Book, client: Client) {
+        self.client = client
+        run(state.playBook(book, position: position))
+    }
+
+    func bookOver() -> Bool { run(state.bookOver()) != nil }
+
+    func keepPlace(_ id: String, _ place: BookPlace) { state.keepPlace(id, place) }
+
+    func removeBook() {
+        guard let i = state.tracks.firstIndex(where: { $0.book != nil }) else { return }
+        if let play = run(state.remove(at: i, playing: false, position: position)) { onMoved?(play) } else { onUpcoming?() }
+    }
+
     func skipForward() -> Bool { run(state.next(position: position)) != nil }
 
     func skipBack() -> Bool {
@@ -136,7 +150,7 @@ final class QueueController: PlayQueue {
         var reported = false
         for effect in effects {
             switch effect {
-            case .load(_, _, let play):
+            case .load(_, _, let play), .loadBook(_, let play):
                 loaded = play
             case .report(let track, let event):
                 outbox.append(track, event)

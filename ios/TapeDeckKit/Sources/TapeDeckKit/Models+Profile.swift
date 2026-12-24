@@ -251,20 +251,45 @@ public struct BackroomsStatus: Decodable, Equatable, Sendable {
     public func shares(pausedHere: Bool) -> Bool { !paused && !(connected && pausedHere) }
 }
 
-/// What this device plays, for `POST /api/backrooms/now`.
+/// What this device plays, for `POST /api/backrooms/now`: a song, a book or an episode of a podcast.
 public struct NowPlaying: Equatable, Sendable {
-    public var videoId: String
+    /// Tells it from other things that play. A book has its chapter in it, as another one is something new to tell. A book's id is of
+    /// a private library: it stays on this phone, while a song's goes to the server.
+    public let key: String
+    /// "book" or "podcast"; nil: a song, and `key` is its video id.
+    public let media: String?
     public var title: String
+    /// Who a song or a book is by.
     public var artist: String?
+    /// A song's album, or a book's chapter.
     public var album: String?
     public var positionMs: Int
     public var durationMs: Int?
+    /// Seconds of it that go by in a second.
+    public var rate = 1.0
     public var paused: Bool
 
     public init(videoId: String, title: String, artist: String? = nil, album: String? = nil, positionMs: Int,
                 durationMs: Int? = nil, paused: Bool) {
-        self.videoId = videoId; self.title = title; self.artist = artist; self.album = album
+        key = videoId; media = nil
+        self.title = title; self.artist = artist; self.album = album
         self.positionMs = positionMs; self.durationMs = durationMs; self.paused = paused
+    }
+
+    /// `at`: the second of the whole book, however many files it has. An episode's chapters are not told.
+    public init(book: Book, chapter: BookChapter?, at: Double, rate: Double, paused: Bool) {
+        media = book.media
+        album = book.show == nil ? chapter?.title : nil
+        key = "book \(book.id) \(album ?? "")"
+        title = book.title; artist = book.author
+        positionMs = Self.ms(at); durationMs = book.duration > 0 ? Self.ms(book.duration) : nil
+        self.rate = rate; self.paused = paused
+    }
+
+    /// Milliseconds as the Backrooms take them: 32 bits at most.
+    public static func ms(_ seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int((min(seconds, Double(Int32.max) / 1000) * 1000).rounded())
     }
 }
 

@@ -320,6 +320,44 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(try sentBody(), ["now": NSNull()])
     }
 
+    /// `now` is null next to a book, so a server from before books takes it for nothing.
+    func testReportingABookAndAnEpisode() async throws {
+        StubProtocol.answer = (200, #"{"shared": true}"#)
+        let chapter = BookChapter(title: "Chapter 2", start: 60, end: 120)
+        let book = Book(id: "li_1", title: "The Time Machine", author: "H. G. Wells", duration: 36000.4, chapters: [chapter])
+        let shared = try await client.reportNow(NowPlaying(book: book, chapter: chapter, at: 61.5, rate: 1.5, paused: false))
+        XCTAssertTrue(shared)
+        XCTAssertEqual(StubProtocol.seen.last?.url?.path, "/api/backrooms/now")
+        XCTAssertEqual(try sentBody(), ["now": NSNull(), "book": ["media": "book", "title": "The Time Machine", "author": "H. G. Wells",
+            "chapter": "Chapter 2", "position_ms": 61500, "duration_ms": 36000400, "rate": 1.5, "paused": false] as NSDictionary])
+        // An episode's chapters stay here, and so does a length nobody knows.
+        let episode = Book(id: "ep_1", title: "Lighthouses", show: ShowName(id: "li_2", title: "Night Signals"), chapters: [chapter])
+        try await client.reportNow(NowPlaying(book: episode, chapter: chapter, at: 5, rate: 1, paused: true))
+        XCTAssertEqual(try sentBody(), ["now": NSNull(), "book": ["media": "podcast", "title": "Lighthouses", "author": NSNull(),
+            "chapter": NSNull(), "position_ms": 5000, "duration_ms": NSNull(), "rate": 1, "paused": true] as NSDictionary])
+        for said in StubProtocol.seen { XCTAssertFalse("\(said.url!)".contains("li_1")) }
+    }
+
+    func testABookIsToldAgainAtAnotherChapterOrSpeedAndNotWhileItPlaysOn() {
+        let one = BookChapter(title: "One", start: 0, end: 122), two = BookChapter(title: "Two", start: 122, end: 900)
+        let book = Book(id: "li_1", title: "The Time Machine", duration: 900, chapters: [one, two])
+        var state = ActivityPublisher()
+        func step(_ sec: Double, _ chapter: BookChapter?, _ at: Double, _ rate: Double, paused: Bool = false) -> ActivityPublisher.Change {
+            let now = NowPlaying(book: book, chapter: chapter, at: at, rate: rate, paused: paused)
+            return state.observe(id: now.key, positionMs: UInt64(now.positionMs), paused: paused, rate: rate, isPrivate: false, now: sec)
+        }
+        XCTAssertEqual(step(0, one, 0, 2), .publish)
+        XCTAssertEqual(step(60, one, 120, 2), .none)
+        XCTAssertEqual(step(61, two, 122, 2), .publish)
+        XCTAssertEqual(step(80, two, 160, 2), .none)
+        XCTAssertEqual(step(80.1, two, 160.1, 1), .publish)          // the server counts on at the speed it was told
+        XCTAssertEqual(step(100, two, 180, 1), .none)
+        XCTAssertEqual(step(101, two, 300, 1), .publish)             // a jump
+        XCTAssertEqual(step(102, two, 301, 1, paused: true), .publish)
+        XCTAssertEqual(step(900, two, 301, 1, paused: true), .none)
+        XCTAssertEqual(state.observe(id: "../li_1", positionMs: 0, paused: false, isPrivate: false, now: 901), .clear)
+    }
+
     func testSigningOutTakesBackOnlyASongThatStillPlaysHere() async throws {
         StubProtocol.answer = (200, #"{"shared": false}"#)
         func asked(_ playing: NowPlaying?) async throws -> [String?] {
@@ -336,6 +374,8 @@ final class ProfileTests: XCTestCase {
         song.paused = true
         let paused = try await asked(song)
         XCTAssertEqual(paused, ["/api/logout"])
+        let book = try await asked(NowPlaying(book: Book(id: "li_1", title: "The Time Machine"), chapter: nil, at: 1, rate: 1, paused: false))
+        XCTAssertEqual(book, ["/api/backrooms/now", "/api/logout"])
     }
 
     func testListenAlongLooksASongUpById() async throws {

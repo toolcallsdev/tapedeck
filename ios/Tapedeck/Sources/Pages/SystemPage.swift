@@ -2,7 +2,7 @@ import SwiftUI
 import TapeDeckKit
 
 /// System, as the Mac app's page (`player/ui/src/view/system.rs`) in one column: Server (address, version, the
-/// signed-in account with Sign out), Library (songs, Navidrome, rules), YouTube audio (reachable chip with Check now,
+/// signed-in account with Sign out), Audiobooks and podcasts, Library (songs, Navidrome, rules), YouTube audio (reachable chip with Check now,
 /// yt-dlp, the download queue) and Genius (feed age with Refresh, listening events). The agent permissions of the
 /// Mac's Privacy page follow.
 struct SystemPage: View {
@@ -66,6 +66,7 @@ struct SystemPage: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsSection(title: "Server", line: "Tapedeck plays from this server. It keeps your music, history and recommendations.") { server(s) }
             SettingsSection(title: "Account") { account }
+            BooksSection(reload: loads) { toast = $0 }
             SettingsSection(title: "Music library") { library(s) }
             SettingsSection(title: "Audio source", line: "Songs you haven't downloaded stream from YouTube through your server. To update the downloader, update Tapedeck on the server.") { youtube(s) }
             if proxyInfo != nil || s.proxyConfigured != nil {

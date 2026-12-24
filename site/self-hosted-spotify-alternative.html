@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A free, self-hosted Spotify alternative | tapedeck</title>
+<meta name="description" content="A free, open-source Spotify alternative that runs on your own computer: search any song, no ads, playlists, lyrics, mixes and jams. What you get and what you give up.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/self-hosted-spotify-alternative">
+<meta property="og:title" content="A free, self-hosted Spotify alternative">
+<meta property="og:description" content="A free, open-source Spotify alternative that runs on your own computer: search any song, no ads, playlists, lyrics, mixes and jams. What you get and what you give up.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/self-hosted-spotify-alternative">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>A Spotify alternative you run yourself.</h1>
+        <p class="lead">Most self-hosted music servers play the files you already own. tapedeck starts with the whole YouTube Music catalog: search, press play, and keep what you like. It's free and has no ads.</p>
+        <div class="row"><a class="btn mint" href="/#download">Download the app</a><a class="btn line" href="#limits">What you give up</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/home-1440.webp" width="1440" height="900" fetchpriority="high" alt="tapedeck's Home: your library on the left, playlists and mixes in the middle, and the player along the bottom"></figure></div>
+    </div>
+    <p class="caption">Home after some listening. It learns from what you finish, like and skip.</p>
+
+    <article class="text">
+<section id="get">
+        <h2>What you get</h2>
+        <ul>
+          <li><strong>Songs you don't own yet.</strong> Songs, albums and artists come from YouTube Music, without a Google account.</li>
+          <li><strong>Mixes that learn.</strong> Pick a few artists on day one. After that your own listening shapes Home.</li>
+          <li><strong>Lyrics</strong> that follow the song line by line when timings exist.</li>
+          <li><strong>Jams and shared playlists</strong> with the people on your server.</li>
+          <li><strong>Wrapped, any time.</strong> Your week, month or year as story cards.</li>
+          <li><strong>Files you keep.</strong> Save a song and it is a normal <code>.m4a</code> file in your folder.</li>
+          <li><strong>A private history.</strong> It is stored on your own computer. You can encrypt it so only your password opens it.</li>
+        </ul>
+      </section>
+
+      <section id="limits">
+        <h2>What you give up</h2>
+        <ul>
+          <li><strong>Your computer is the service.</strong> When it is off or asleep, nobody can listen.</li>
+          <li><strong>It isn't a licensed streaming service.</strong> The audio comes from YouTube Music through the open-source tool yt-dlp. When YouTube changes something, playing can stop until an update.</li>
+          <li><strong>No app stores.</strong> Phones use the web app from the Home Screen. There is an early iPhone app, but you build it yourself with Xcode, and jams, shared playlists and Wrapped aren't in it yet.</li>
+          <li><strong>A warning on first launch.</strong> The app isn't signed by Apple or Microsoft yet. macOS blocks it until you click <kbd>Open Anyway</kbd>, and Windows with Smart App Control on doesn't run it at all.</li>
+          <li><strong>Previews.</strong> Windows, Linux and Chromebook are newer than the Mac app and marked as previews.</li>
+          <li><strong>No lossless audio.</strong> Songs are AAC, as YouTube serves them.</li>
+        </ul>
+      </section>
+
+      <section id="start">
+        <h2>Start with the app you have</h2>
+        <ol class="steps">
+          <li><a href="/#download">Download tapedeck</a> for Mac, Windows or Linux. The app sets up its own server, so there is nothing else to install. On a Chromebook, <a href="/#chromebook">one command</a> does it.</li>
+          <li>Allow the first launch. <a href="/#first">The steps for each system</a> are on the home page.</li>
+          <li>Choose a username and password. They live on your computer.</li>
+          <li><a href="/import-playlists">Bring your playlists</a> from Spotify, or pick a few artists and press play.</li>
+        </ol>
+        <p>Want it on a server that is always on? <a href="/self-hosted-youtube-music">Run it with Docker</a>.</p>
+      </section>
+
+      <section id="questions">
+        <h2>Questions</h2>
+        <h3>Does the music come from Spotify?</h3>
+        <p>No. tapedeck reads only Spotify's public pages, for the names of songs in a link you paste. It never fetches audio from Spotify, and you don't need a Spotify account.</p>
+        <h3>What does it cost?</h3>
+        <p>Nothing. It is open source under the GPL, with no paid plan.</p>
+        <h3>Can my family use it?</h3>
+        <p>Yes. Add a login for each person. They get their own likes, playlists, history and mixes.</p>
+        <h3>Can I listen away from home?</h3>
+        <p>Yes, with a private network such as Tailscale between your phone and your computer. The Mac app walks you through it.</p>
+        <h3>I already have my music as files. Is this for me?</h3>
+        <p>For files alone, a server such as Navidrome or Jellyfin fits better. tapedeck can sit beside Navidrome and <a href="/youtube-music-to-navidrome">save new songs into its folder</a>.</p>
+      </section>
+
+      <section id="names">
+        <p class="note">tapedeck is not affiliated with Spotify, YouTube, Google, Apple, Microsoft, Tailscale, Navidrome or Jellyfin. Use it only for content you have the right to access.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>The server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

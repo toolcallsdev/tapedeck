@@ -1,0 +1,111 @@
+/* The guide pages and 404.html. The home page (index.html) keeps its own copy of what they share: change both. */
+@font-face { font-family: Geist; font-weight: 400; font-display: swap; src: url(/assets/fonts/geist-regular.woff2) format("woff2"); }
+@font-face { font-family: Geist; font-weight: 500; font-display: swap; src: url(/assets/fonts/geist-medium.woff2) format("woff2"); }
+@font-face { font-family: Geist; font-weight: 700; font-display: swap; src: url(/assets/fonts/geist-bold.woff2) format("woff2"); }
+@font-face { font-family: Phosphor; font-display: block; src: url(/assets/fonts/phosphor-subset.woff2) format("woff2"); }
+
+:root {
+  color-scheme: dark;
+  --panel: #121212; --panel-2: #212121; --text: #fff; --text-2: #b8b8b8; --text-3: #949494; --body: #cfcfcf;
+  --mint: #5fd4a8; --mint-ink: #04231a;
+  --pad: clamp(20px, 5vw, 64px);
+}
+* { box-sizing: border-box; margin: 0; }
+html { background: #000; -webkit-font-smoothing: antialiased; scroll-padding-top: 88px; -webkit-text-size-adjust: 100%; }
+body { font: 400 17px/1.55 Geist, system-ui, sans-serif; color: var(--text); overflow-x: clip; }
+::selection { background: var(--mint); color: var(--mint-ink); }
+a { color: inherit; text-underline-offset: 3px; }
+img { display: block; max-width: 100%; height: auto; }
+h1, h2, h3 { font-weight: 700; text-wrap: balance; }
+h1 { font-size: clamp(38px, 6vw, 76px); letter-spacing: -.04em; line-height: 1.02; }
+h2 { font-size: clamp(27px, 3vw, 36px); letter-spacing: -.03em; line-height: 1.12; }
+h3 { font-size: 19px; letter-spacing: -.015em; line-height: 1.3; }
+:focus-visible { outline: 3px solid var(--mint); outline-offset: 3px; border-radius: 6px; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 0 var(--pad); }
+.nb { white-space: nowrap; }
+.ph { font: normal 400 1em/1 Phosphor; speak: never; flex-shrink: 0; }
+.ph-copy::before { content: "\e1ca"; } .ph-check::before { content: "\e182"; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 22px; border: 1px solid transparent; border-radius: 8px;
+  font: 500 17px/1 Geist, system-ui, sans-serif; white-space: nowrap; text-decoration: none; transition: background-color .2s, border-color .2s;
+}
+.btn.mint { background: var(--mint); color: var(--mint-ink); }
+.btn.mint:hover { background: #7fe2bd; }
+.btn.line { border-color: #5c5c5c; }
+.btn.line:hover { background: #1f1f1f; border-color: #8a8a8a; }
+
+header { position: sticky; top: 0; z-index: 10; background: #000; }
+header .wrap { display: flex; align-items: center; justify-content: space-between; height: 68px; }
+.brand { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 19px; letter-spacing: -.02em; text-decoration: none; }
+.brand img { width: 28px; height: 28px; border-radius: 7px; }
+.nav { display: flex; align-items: center; gap: clamp(16px, 2.6vw, 34px); }
+.nav a { font-weight: 500; font-size: 15px; text-decoration: none; padding: 8px 0; transition: color .2s; }
+.nav a:hover { color: var(--mint); }
+
+/* The top: one centred line, then the app in the same green glow as on the home page */
+.top { position: relative; overflow: clip; text-align: center; padding: clamp(44px, 7vw, 92px) 0 0; }
+.top h1 { max-width: 17ch; margin: 0 auto; }
+.lead { color: var(--text-2); font-size: clamp(18px, 1.6vw, 21px); line-height: 1.5; max-width: 54ch; margin: 24px auto 32px; text-wrap: balance; }
+.row { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+.shot { position: relative; margin-top: clamp(40px, 5vw, 64px); }
+.shot::before { content: ""; position: absolute; inset: 20% 0 0; z-index: -1; background: radial-gradient(70% 78% at 50% 100%, #1c5a45 0, #0d2f25 45%, transparent 100%); }
+.shot figure { width: min(100% - 2 * var(--pad), 1040px); margin: 0 auto; }
+.shot img { width: 100%; border: 1px solid #333; border-bottom: 0; border-radius: 12px 12px 0 0; }
+.caption { color: var(--text-3); font-size: 15px; max-width: 720px; margin: 16px auto 0; padding: 0 var(--pad); text-align: center; text-wrap: balance; }
+
+/* The text */
+.text { max-width: calc(720px + 2 * var(--pad)); margin: 0 auto; padding: 0 var(--pad) clamp(64px, 8vw, 110px); }
+.text section { padding-top: clamp(48px, 5.5vw, 72px); }
+.text p, .text li { color: var(--body); }
+.text h2 + *, .text h3 + * { margin-top: 14px; }
+.text p + :is(p, ol, ul, .cmd, .note), .text :is(ol, ul, .cmd) + p { margin-top: 16px; }
+.text li > ul { margin-top: 12px; }
+.text h3 { margin-top: 32px; }
+.text a:hover, .caption a:hover { color: var(--mint); }
+.text ol, .text ul { padding-left: 1.35em; }
+.text li { padding-left: 6px; }
+.text li + li { margin-top: 12px; }
+.text li::marker { color: var(--mint); font-weight: 700; }
+.text .steps > li + li { margin-top: 26px; }
+kbd, strong { font-family: inherit; font-weight: 500; color: var(--text); }
+code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: var(--panel-2); border-radius: 5px; padding: 2px 6px; overflow-wrap: anywhere; }
+.note { padding: 20px 24px; border-radius: 8px; background: var(--panel); }
+.cmd { position: relative; margin: 14px 0 4px; border-radius: 8px; background: var(--panel-2); }
+.cmd pre { overflow-x: auto; padding: 16px 18px; }
+.cmd code { padding: 0; background: none; font-size: 13.5px; line-height: 1.65; overflow-wrap: normal; }
+.copy-btn {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 0; border-radius: 6px;
+  background: #fff; color: #000; font: 500 14px/1 Geist, system-ui, sans-serif; cursor: pointer; transition: background-color .2s;
+}
+.copy-btn:hover { background: #dcdcdc; }
+.copy-btn .ph { font-size: 16px; }
+.cmd .copy-btn { margin: 0 0 14px 18px; }
+@media (min-width: 641px) { .cmd:has(.copy-btn) pre { padding-right: 112px; } .cmd .copy-btn { position: absolute; top: 10px; right: 10px; margin: 0; } }
+
+/* The other guides */
+.more { padding: 0 0 clamp(72px, 8vw, 110px); }
+.more ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-top: 28px; }
+.more li a { display: block; height: 100%; padding: 22px 24px 26px; border-radius: 8px; background: var(--panel); text-decoration: none; transition: background-color .2s; }
+.more li a:hover { background: var(--panel-2); }
+.more b { display: block; font-size: 18px; letter-spacing: -.015em; line-height: 1.3; }
+.more span { display: block; color: var(--text-2); font-size: 15px; line-height: 1.5; margin-top: 8px; }
+
+footer { background: var(--panel); }
+footer .wrap { display: grid; grid-template-columns: 1.7fr 1fr 1.25fr 1fr 1fr; gap: 40px 24px; padding-top: 56px; padding-bottom: 64px; font-size: 15px; color: var(--text-2); }
+footer .brand { color: var(--text); margin-bottom: 14px; }
+footer p { max-width: 38ch; }
+footer h3 { font-size: 15px; font-weight: 500; letter-spacing: 0; color: var(--text-3); }
+footer ul { list-style: none; padding: 0; margin-top: 8px; }
+footer li a { display: inline-block; padding: 6px 0; text-decoration: none; color: var(--text); transition: color .2s; }
+footer li a:hover { color: var(--mint); }
+
+.lost { min-height: calc(100dvh - 68px); display: grid; place-content: center; justify-items: center; text-align: center; padding: 40px var(--pad) 100px; background: radial-gradient(70% 60% at 50% 100%, #1c5a45, #0d2f25 45%, transparent); }
+
+@media (max-width: 1000px) { footer .wrap { grid-template-columns: 1fr 1fr; } footer .wrap > div:first-child { grid-column: 1 / -1; } }
+@media (max-width: 640px) {
+  .nav .hide-sm { display: none; }
+  .shot figure { width: calc(150vw); margin-left: var(--pad); }
+  .shot img { border-radius: 12px 0 0 0; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; } }

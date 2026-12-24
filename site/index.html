@@ -24,7 +24,12 @@
 <link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
 <script type="application/ld+json">
-{
+[{
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": "tapedeck",
+  "url": "https://gettapedeck.pages.dev/"
+}, {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "tapedeck",
@@ -37,8 +42,8 @@
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "image": "https://gettapedeck.pages.dev/assets/og.jpg",
   "downloadUrl": "https://gettapedeck.pages.dev/download",
-  "codeRepository": "https://github.com/toolcallsdev/tapedeck"
-}
+  "sameAs": "https://github.com/toolcallsdev/tapedeck"
+}]
 </script>
 <style>
   @font-face { font-family: Geist; font-weight: 400; font-display: swap; src: url(/assets/fonts/geist-regular.woff2) format("woff2"); }
@@ -281,7 +286,7 @@
   .close .copy { padding-bottom: clamp(64px, 7vw, 100px); }
   .close .window { border-bottom: 0; border-radius: 12px 12px 0 0; margin-bottom: -7%; }
   footer { background: var(--panel); }
-  footer .wrap { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 40px 24px; padding-top: 56px; padding-bottom: 64px; font-size: 15px; color: var(--text-2); }
+  footer .wrap { display: grid; grid-template-columns: 1.7fr 1fr 1.25fr 1fr 1fr; gap: 40px 24px; padding-top: 56px; padding-bottom: 64px; font-size: 15px; color: var(--text-2); }
   footer .brand { color: var(--text); margin-bottom: 14px; }
   footer p { max-width: 38ch; }
   footer h3 { font-size: 15px; font-weight: 500; letter-spacing: 0; color: var(--text-3); }
@@ -310,6 +315,8 @@
 
   @media (max-width: 1080px) { .dl { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 1000px) {
+    footer .wrap { grid-template-columns: 1fr 1fr; }
+    footer .wrap > div:first-child { grid-column: 1 / -1; }
     .rail { display: flex; margin-left: calc(-1 * var(--pad)); margin-right: calc(-1 * var(--pad)); padding: 4px var(--pad) 12px; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding: 0 var(--pad); scrollbar-width: none; }
     .rail article { flex: 0 0 min(340px, 84vw); scroll-snap-align: start; }
     .panels { grid-template-columns: 1fr; gap: 12px; }
@@ -320,8 +327,6 @@
     #playlists { --over: 25vw; } #server { --over: 60vw; } #player { --over: 26vw; }
     .machine .front { width: min(78vw, 460px); }
     .close .copy { padding-bottom: 0; }
-    footer .wrap { grid-template-columns: 1fr 1fr; }
-    footer .wrap > div:first-child { grid-column: 1 / -1; }
   }
   @media (max-width: 640px) {
     .nav .hide-sm { display: none; }
@@ -353,11 +358,11 @@
     <section class="hero">
       <div class="wrap">
         <h1>Your music,<br>on your computer.</h1>
-        <p class="sub">Search any song, play it <span class="nb">ad-free</span> and keep it in your own library. Set up in one window.</p>
+        <p class="sub">Search any song on YouTube Music, play it <span class="nb">ad-free</span> and keep it in your own library. Set up in one window.</p>
         <a class="btn mint cta" id="cta" href="/download"><i class="ph ph-apple-logo" aria-hidden="true"></i><span>Download for Mac</span></a>
         <p class="compat" id="compat">Free and open source. macOS 13 or newer, Apple silicon and Intel.</p>
         <p class="compat"><a href="#download" id="others">Also for Windows, Linux and Chromebook, in preview.</a></p>
-        <p class="compat">Self-hosting? <a href="https://github.com/toolcallsdev/tapedeck#docker">Run the server with Docker</a>, with downloads into Navidrome.</p>
+        <p class="compat">Self-hosting? <a href="/self-hosted-youtube-music">Run the server with Docker</a>, with downloads into Navidrome.</p>
       </div>
       <div class="hero-window">
         <div class="window">
@@ -397,7 +402,7 @@
       <div class="wrap split flip">
         <div class="copy">
           <h2>Bring your playlists.</h2>
-          <p>Paste a playlist link and tapedeck rebuilds it here, song by song, in the same order. Moving your whole library works too, from an account export.</p>
+          <p>Paste a playlist link and tapedeck rebuilds it here, song by song, in the same order. Moving your whole library works too, from an account export. <a href="/import-playlists">How to move them</a>.</p>
           <div class="source">
             <span><i class="ph ph-youtube-logo" aria-hidden="true"></i>YouTube Music</span>
             <span><i class="ph ph-spotify-logo" aria-hidden="true"></i>Spotify</span>
@@ -460,14 +465,14 @@
       <div class="wrap split">
         <div class="copy">
           <h2>Your own server, looked after.</h2>
-          <p>tapedeck runs on your own computer, which is why there are no ads. The Admin page shows how it's doing.</p>
+          <p>tapedeck is self-hosted: it runs on your own computer, or on a home server with Docker. That's why there are no ads. The Admin page shows how it's doing.</p>
           <ul class="checks">
             <li><i class="ph ph-check" aria-hidden="true"></i>Add people, make someone an admin, reset a password</li>
             <li><i class="ph ph-check" aria-hidden="true"></i>Sign out a device, turn off an account or delete it</li>
             <li><i class="ph ph-check" aria-hidden="true"></i>See who's listening, recent plays and downloads</li>
             <li><i class="ph ph-check" aria-hidden="true"></i>Check disk space, YouTube audio and Navidrome</li>
           </ul>
-          <a class="btn" href="https://github.com/toolcallsdev/tapedeck#run-it-as-a-server">Run it on a home server</a>
+          <a class="btn" href="/self-hosted-youtube-music">Run it on a home server</a>
         </div>
         <div class="bleed ease machine">
           <div class="window"><img src="/assets/app/admin.webp" width="1440" height="900" loading="lazy"
@@ -656,6 +661,10 @@
       <nav aria-label="Get started">
         <h3>Get started</h3>
         <ul><li><a href="#download">Download</a></li><li><a href="#first">Opening it the first time</a></li><li><a href="#iphone-setup">iPhone setup</a></li><li><a href="#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
       </nav>
       <nav aria-label="Run a server">
         <h3>Run a server</h3>

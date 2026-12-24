@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-hosted YouTube Music server with Docker | tapedeck</title>
+<meta name="description" content="Run your own YouTube Music player at home with one Docker command. Search the catalog, play without ads, save songs as files. No Google account.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/self-hosted-youtube-music">
+<meta property="og:title" content="Self-hosted YouTube Music server with Docker">
+<meta property="og:description" content="Run your own YouTube Music player at home with one Docker command. Search the catalog, play without ads, save songs as files. No Google account.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/self-hosted-youtube-music">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>Self-hosted <span class="nb">YouTube Music</span>, in Docker.</h1>
+        <p class="lead">tapedeck is a free, open-source music server. It searches YouTube Music, plays songs without ads in your browser, and saves the ones you want to your own folder. You don't sign in to Google.</p>
+        <div class="row"><a class="btn mint" href="#setup">Set it up</a><a class="btn line" href="/#download">Or use the desktop app</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/admin.webp" width="1440" height="900" fetchpriority="high" alt="The admin page: people, plays this week, recent activity, and the state of YouTube audio, Navidrome and the disk"></figure></div>
+    </div>
+    <p class="caption">The server's own page: who is listening, what was played, and whether YouTube audio works from your network.</p>
+
+    <article class="text">
+<section id="need">
+        <h2>What you need</h2>
+        <ul>
+          <li>A computer that stays on, with Docker. The image is built for x86-64 and ARM64.</li>
+          <li>A folder for the songs you save. The container runs as uid <code>1000</code>, so that user must be able to write to it.</li>
+          <li>A home internet connection. YouTube refuses audio on some data-center and VPN networks, so a rented server may find songs and still not play them.</li>
+        </ul>
+      </section>
+
+      <section id="setup">
+        <h2>Set it up</h2>
+        <ol class="steps">
+          <li>Start the server. Replace <code>/path/to/your/music</code> with your folder.
+            <div class="cmd"><pre tabindex="0"><code>docker run -d --name tapedeck --restart unless-stopped -p 4540:4540 \
+  -v tapedeck-data:/data -v /path/to/your/music:/music \
+  ghcr.io/toolcallsdev/tapedeck:0.6.1</code></pre></div>
+          </li>
+          <li>Read the one-time setup code from its log.
+            <div class="cmd"><pre tabindex="0"><code>docker logs tapedeck</code></pre></div>
+          </li>
+          <li>Open <code>http://&lt;your-server&gt;:4540</code> in a browser on your network, enter the code, and choose a username and password. Setup closes once that login exists.</li>
+          <li>Check that YouTube lets your network play.
+            <div class="cmd"><pre tabindex="0"><code>docker exec tapedeck tapedeck check-stream</code></pre></div>
+          </li>
+          <li>Search for a song and press play.</li>
+        </ol>
+        <p>Every release has its own image tag and there is no <code>latest</code>, so look for the newest number on the <a href="https://github.com/toolcallsdev/tapedeck/releases">releases page</a>.</p>
+      </section>
+
+      <section id="phone">
+        <h2>On your phone, and away from home</h2>
+        <p>Open the same address in Safari or Chrome on your phone and add it to the Home Screen. It then opens like an app.</p>
+        <p>To listen away from home, put the server and the phone on a private network such as <a href="https://tailscale.com/">Tailscale</a>. Don't open port 4540 to the internet.</p>
+        <p>Everyone at home can have a login of their own, with their own likes, playlists and history. You choose who may download, import or share.</p>
+      </section>
+
+      <section id="files">
+        <h2>Where your music goes</h2>
+        <p>Playing a song doesn't fill your folder. When you press Download, the song becomes a tagged <code>.m4a</code> file at <code>Artist/Album/NN Title.m4a</code>. tapedeck never overwrites a file, and it lists only the songs it saved itself. If you already run Navidrome, <a href="/youtube-music-to-navidrome">point both at the same folder</a>.</p>
+      </section>
+
+      <section id="update">
+        <h2>Update it</h2>
+        <p>YouTube changes its player often, so install updates when they come. Remove the container, then run the command from step 1 again with the newest version number.</p>
+        <div class="cmd"><pre tabindex="0"><code>docker stop tapedeck &amp;&amp; docker rm tapedeck</code></pre></div>
+        <p>Your logins, playlists and history stay in the <code>tapedeck-data</code> volume, and your songs stay in your folder.</p>
+      </section>
+
+      <section id="limits">
+        <h2>Good to know before you start</h2>
+        <ul>
+          <li>tapedeck reads YouTube Music through the open-source tools <a href="https://github.com/sigma67/ytmusicapi">ytmusicapi</a> and <a class="nb" href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a>. When YouTube changes something, playing can stop until an update.</li>
+          <li>It has no access to a Google account, so private playlists and your YouTube Music likes don't show up by themselves. You can <a href="/import-playlists">bring them over</a>.</li>
+          <li>The iPhone app isn't on the App Store: you <a href="/#iphone-setup">build it with Xcode</a>. The web app works on any phone.</li>
+          <li>Use it only for content you have the right to access. The <a href="https://github.com/toolcallsdev/tapedeck#legal">README</a> says more.</li>
+          <li>tapedeck is not affiliated with Google, YouTube, Docker, Tailscale or Navidrome.</li>
+        </ul>
+        <p>Rather not use Docker? The <a href="https://github.com/toolcallsdev/tapedeck#quick-start">README</a> has the Python command line, and the <a href="/#download">desktop apps</a> bring their own server.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

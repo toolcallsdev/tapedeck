@@ -598,3 +598,71 @@ test("signing out sends a place that waits, unless nobody could say whether anot
     assert.equal(s.at, known ? 105 : 5000);
   }
 });
+
+// ---- what the server hears of a book for the Backrooms, from the real player and its listeners ----
+const block = (from, to) => { const at = app.indexOf(from); assert.ok(at >= 0, from); return app.slice(at, app.indexOf(to, at) + to.length); };
+function reporting(more = {}) {
+  const told = [], { audio, fire } = (() => { const on = {}; const f = (name) => (on[name] || []).forEach((fn) => fn()); return { fire: f, audio: { paused: true, error: null, currentTime: 0, duration: 60, playbackRate: 1, defaultPlaybackRate: 1, seeking: false,
+    addEventListener: (name, fn) => { (on[name] = on[name] || []).push(fn); }, set src(v) { this.is = v; this.currentTime = 0; this.paused = true; }, get src() { return this.is; },
+    play() { this.paused = false; f("playing"); return Promise.resolve(); }, pause() { if (!this.paused) { this.paused = true; f("pause"); } } } }; })();
+  const P = { queue: [], i: 0, sentPlay: true }, nothing = () => {};
+  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, localStorage: { setItem() {} }, console, audio, P, TOKEN: "t1", handoff: { following: false }, jam: { on: false, pausedOutside() {} }, SLEEP: {},
+    current: () => P.queue[P.i] || null, artistsOf: (t) => (t.artists || []).join(", "), sayWho: nothing, updateProgressDisplay: nothing, setPlayIcon: nothing, syncPosition: nothing, event: nothing, sleepNow: nothing,
+    api: async (url, { body }) => { if (url === "/api/backrooms/now") told.push(JSON.parse(JSON.stringify(body))); return {}; }, ...more };
+  vm.runInNewContext(`${code}\nturnChapter = keepPlace = () => {};\n${app.match(/^const PAGE_ID = .*$/m)[0]}\n${fnOf("reportNow")}\n${block("const books = createBooks({", "\n});")}
+    ${block('audio.addEventListener("playing"', "\n});")}\n${app.match(/^audio\.addEventListener\("pause".*reportNow.*$/m)[0]}\n${app.match(/^audio\.addEventListener\("seeked", reportNow\);$/m)[0]}
+    Object.assign(this, { books, bookTrack, reportNow, setSpeed });`, box);
+  const settle = async () => { for (let k = 0; k < 4; k++) await later(); };
+  const open = (b) => { P.queue = [box.bookTrack(b)]; box.books.open(P.queue[0].book, false); audio.play(); fire("loadedmetadata"); };
+  return { told, audio, fire, box, P, settle, open };
+}
+const SHELF = () => ({ ...BOOK(), title: "Alice", author: "Lewis Carroll", narrator: "Someone", show: null, at: 50 });
+
+test("play, the next chapter, a jump, another speed and a pause are told, without the book's id", async () => {
+  const { told, audio, fire, box, settle, open } = reporting();
+  open(SHELF());
+  await settle();
+  const { page, ...first } = told[0];
+  assert.deepEqual(first, { now: null, book: { media: "book", title: "Alice", author: "Lewis Carroll", chapter: "One", position_ms: 50000, duration_ms: 250000, rate: 1, paused: false } });
+  assert.equal(typeof page, "number");
+  box.books.seek(99.5);
+  fire("loadedmetadata"); fire("seeked"); await settle();
+  assert.deepEqual([told.at(-1).book.chapter, told.at(-1).book.position_ms], ["Two", 99500]);
+  audio.currentTime += 1; fire("timeupdate"); await settle();  // it plays on into the next one
+  assert.equal(told.at(-1).book.chapter, "Three");
+  box.setSpeed(1.5); await settle();
+  assert.equal(told.at(-1).book.rate, 1.5);
+  audio.pause(); await settle();
+  assert.equal(told.at(-1).book.paused, true);
+  assert.ok(!JSON.stringify(told).includes("b1") && !JSON.stringify(told).includes("Someone"));
+});
+test("an episode is told with its show and no chapter", async () => {
+  const { told, settle, open } = reporting();
+  open({ ...SHELF(), title: "Lighthouses", author: "Night Signals", show: { id: "s1", title: "Night Signals" } });
+  await settle();
+  assert.deepEqual([told[0].book.media, told[0].book.title, told[0].book.author, told[0].book.chapter], ["podcast", "Lighthouses", "Night Signals", null]);
+});
+test("a song after a book is told as a song, and nothing as nothing", async () => {
+  const { told, audio, box, P, settle, open } = reporting();
+  open(SHELF()); await settle();
+  box.books.leave();
+  P.queue = [{ video_id: "aaaaaaaaaaa", title: "S" }];
+  audio.src = "/api/stream/aaaaaaaaaaa"; audio.play(); await settle();
+  assert.deepEqual([told.at(-1).now.title, "book" in told.at(-1)], ["S", false]);
+  P.queue = []; box.reportNow(); await settle();
+  assert.deepEqual([told.at(-1).now, "book" in told.at(-1)], [null, false]);
+});
+test("a book that is taken away is told as nothing, once", async () => {
+  const { told, audio, box, P, settle, open } = reporting();
+  open(SHELF()); await settle();
+  P.queue = []; box.books.leave(); audio.pause(); await settle();
+  assert.deepEqual([told.at(-1).now, "book" in told.at(-1)], [null, false]);
+  const n = told.length;
+  box.reportNow(); await settle();
+  assert.equal(told.length, n);
+});
+test("while they listen along with someone no book is told", async () => {
+  const { told, settle, open } = reporting({ handoff: { following: true } });
+  open(SHELF()); await settle();
+  assert.deepEqual(told, []);
+});

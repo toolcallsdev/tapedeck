@@ -710,12 +710,12 @@ async def r_backrooms_now(request):
 
     def report():
         # People on this server first: the Backrooms can take seconds to answer, and the song plays on meanwhile.
-        listening, player = request.app.state.social.listening, _player(request, data)
-        listening.report(account, data.get("now"), player)
-        if listening.plays_another(account, data.get("now")):  # a paused song on a second device doesn't take its place
+        listening, player, now, book = request.app.state.social.listening, _player(request, data), data.get("now"), data.get("book")
+        listening.report(account, now, player, book)
+        if listening.plays_another(account, now, book):  # a paused song on a second device doesn't take its place
             backrooms.let_go(account, player)
             return {"shared": False}
-        return backrooms.report(account, data.get("now"), player=player)
+        return backrooms.report(account, now, player=player, book=book)
     return ok(await _thread(report))
 
 
@@ -778,7 +778,11 @@ async def r_book_audio(request):
 async def r_book_place(request):
     _owner_scope(request)
     data = await body(request)
-    return ok(await _shelf(request, lambda _: audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)))
+
+    def keep(_):
+        backrooms.still_on(request.state.account)
+        return audiobookshelf.keep_place(deck(request).account, request.path_params["id"], data)
+    return ok(await _shelf(request, keep))
 
 
 def r_private_check(request):

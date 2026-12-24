@@ -136,6 +136,9 @@ const bookPlays = (id) => books.on && books.book.id === id;
 const bookTrack = (b) => ({ kind: "book", id: b.id, title: b.title, artists: b.author ? [b.author] : [], cover: b.cover, duration: b.duration, book: b });
 // What stands under the title while a book plays: its chapter, then who wrote it.
 const bookLine = (t) => [books.on && books.book === t.book && books.chapter && books.chapter.title, artistsOf(t)].filter(Boolean).join(" · ");
+// What the server is told of it for the Backrooms (reportNow). Its id stays out.
+const bookNow = (b = books.book) => ({ media: b.show ? "podcast" : "book", title: b.title, author: b.author || null, chapter: (!b.show && books.chapter && books.chapter.title) || null,
+  position_ms: Math.round(books.at * 1000), duration_ms: Math.round(b.duration * 1000) || null, rate: books.rate, paused: audio.paused });
 let bookAsk = 0;
 // from: a second of the book, or null for where they stopped, in whichever app that was: so the place is asked for now.
 async function playBook(id, from = null) {
@@ -229,6 +232,7 @@ function setSpeed(r) {
   books.speed(r);
   try { localStorage.setItem(SPEED_KEY, String(r)); } catch { /* private mode */ }
   drawSpeed();
+  reportNow();
 }
 function drawSpeed() {
   for (const el of document.querySelectorAll("[data-speed]")) { el.textContent = `${books.rate}×`; el.title = `Speed: ${books.rate}×`; el.setAttribute("aria-label", el.title); }

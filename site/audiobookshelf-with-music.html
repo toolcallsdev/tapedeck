@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audiobookshelf with your music, in one player | tapedeck</title>
+<meta name="description" content="Play audiobooks and podcasts from your own Audiobookshelf server beside your music, with your place kept in sync. How to connect it to tapedeck, and what is missing.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/audiobookshelf-with-music">
+<meta property="og:title" content="Audiobookshelf with your music, in one player">
+<meta property="og:description" content="Play audiobooks and podcasts from your own Audiobookshelf server beside your music, with your place kept in sync. How to connect it to tapedeck, and what is missing.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/audiobookshelf-with-music">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>Audiobookshelf, beside your music.</h1>
+        <p class="lead">Audiobookshelf keeps your audiobooks and podcasts. tapedeck plays them next to your songs, from where you stopped, and tells Audiobookshelf how far you got.</p>
+        <div class="row"><a class="btn mint" href="#connect">Connect it</a><a class="btn line" href="#today">Try it today</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/audiobook.webp" width="1440" height="740" fetchpriority="high" alt="An audiobook playing in tapedeck's web app: The Time Machine with its chapters, and more books in Your Library"></figure></div>
+    </div>
+    <p class="caption">The web app with four books from an Audiobookshelf server.</p>
+
+    <article class="text">
+<section id="when">
+        <p class="note"><strong>Not in 0.6.1.</strong> This comes to the web app and the desktop apps in the release after 0.6.1. The newest server code already has it in the web app, and <a href="#today">you can run that today</a>. The iPhone app doesn't have it yet.</p>
+      </section>
+
+      <section id="connect">
+        <h2>Connect it</h2>
+        <p>You need your own <a href="https://www.audiobookshelf.org/">Audiobookshelf</a> server, version 2.26 or newer, that your tapedeck server can reach.</p>
+        <ol class="steps">
+          <li>In tapedeck, open <kbd>Settings</kbd> and find <kbd>Audiobooks and podcasts</kbd>.</li>
+          <li>Press <kbd>Connect</kbd> and enter the address, such as <code>http://192.168.1.20:13378</code>. The owner or an admin does this once for everyone.</li>
+          <li>Sign in with your own Audiobookshelf username and password. tapedeck uses the password once and doesn't keep it.</li>
+        </ol>
+        <p>Your books and shows are now in Your Library, under <kbd>Audiobooks</kbd> and <kbd>Podcasts</kbd>. Other people on your server sign in with their own Audiobookshelf names, so each keeps their own place.</p>
+      </section>
+
+      <section id="listen">
+        <h2>What you can do</h2>
+        <ul>
+          <li>Stop here and go on in Audiobookshelf's own app, or the other way round. Your place is the same.</li>
+          <li>Jump by chapter, 15 seconds back or 30 seconds forward.</li>
+          <li>Listen at 0.8 to 2 times the speed.</li>
+          <li>Set a sleep timer.</li>
+        </ul>
+        <p>Books stay out of your music. They don't count in your listening history or recommendations, and friends and AI agents don't see them.</p>
+      </section>
+
+      <section id="today">
+        <h2>Try it today</h2>
+        <p>This installs the server from the newest code on GitHub instead of a release, so expect rough edges. You need Python 3.11 or newer, <a href="https://docs.astral.sh/uv/">uv</a>, and <a href="https://deno.com/">Deno</a> or Node.js 22 or newer.</p>
+        <ol class="steps">
+          <li>Install it.
+            <div class="cmd"><pre tabindex="0"><code>uv tool install git+https://github.com/toolcallsdev/tapedeck</code></pre></div>
+          </li>
+          <li>Get the settings file, and set <code>TAPEDECK_LIBRARY</code> in it to your music folder.
+            <div class="cmd"><pre tabindex="0"><code>mkdir -p ~/.config/tapedeck
+curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/toolcallsdev/tapedeck/main/deploy/tapedeck.env.example
+chmod 600 ~/.config/tapedeck/env
+$EDITOR ~/.config/tapedeck/env</code></pre></div>
+          </li>
+          <li>Create your login and start the server.
+            <div class="cmd"><pre tabindex="0"><code>tapedeck token --init
+tapedeck account password owner
+tapedeck serve</code></pre></div>
+          </li>
+          <li>Open <code>http://&lt;your-server&gt;:4540</code>, sign in, and connect Audiobookshelf as above.</li>
+        </ol>
+        <p>Installed it this way before? <code>uv tool upgrade tapedeck</code> brings the newest code. Keep the server on your home network or a VPN such as Tailscale. If you use Docker, wait for the next image.</p>
+      </section>
+
+      <section id="limits">
+        <h2>What it doesn't do</h2>
+        <ul>
+          <li>It doesn't replace Audiobookshelf. You add, tag and organise books there, and it must be running.</li>
+          <li>Podcasts show only the episodes you downloaded in Audiobookshelf.</li>
+          <li>E-books don't show up. Only what has audio does.</li>
+          <li>An Audiobookshelf that allows only single sign-on can't be connected. Turn on password sign-in there first.</li>
+        </ul>
+        <p>New to tapedeck? It is a free music player and server for your own computer: <a href="/self-hosted-spotify-alternative">what it does, and what it doesn't</a>. It is not affiliated with Audiobookshelf.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>The server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

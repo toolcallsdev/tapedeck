@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Music to Navidrome, as tagged files | tapedeck</title>
+<meta name="description" content="Save songs, albums and playlists from YouTube Music into your Navidrome folder as tagged .m4a files with covers. Free, open source, runs in Docker.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/youtube-music-to-navidrome">
+<meta property="og:title" content="YouTube Music to Navidrome, as tagged files">
+<meta property="og:description" content="Save songs, albums and playlists from YouTube Music into your Navidrome folder as tagged .m4a files with covers. Free, open source, runs in Docker.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/youtube-music-to-navidrome">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1><span class="nb">YouTube Music</span> into Navidrome.</h1>
+        <p class="lead">Navidrome plays the files you have. tapedeck finds the ones you don't: search YouTube Music, press Download, and the song lands in your Navidrome folder with its tags and cover.</p>
+        <div class="row"><a class="btn mint" href="#setup">Connect the two</a><a class="btn line" href="/#download">Download the app</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/playlist.webp" width="1440" height="900" fetchpriority="high" alt="A playlist open in tapedeck, with a Download button beside the big Play button"></figure></div>
+    </div>
+    <p class="caption">The arrow beside Play saves the whole list. Songs that are already there are left alone.</p>
+
+    <article class="text">
+<section id="setup">
+        <h2>Connect the two</h2>
+        <ol class="steps">
+          <li><strong>Use one folder.</strong> Give tapedeck the music folder Navidrome reads. With Docker that is the path before <code>:/music</code> in <code>-v /path/to/your/music:/music</code>. The whole command, from start to first login, is in <a href="/self-hosted-youtube-music#setup">the Docker guide</a>. The folder must be writable by uid <code>1000</code>. In the desktop app, choose the folder under <kbd>Manage server</kbd> &gt; <kbd>Settings</kbd>.
+          </li>
+          <li><strong>Save something.</strong> Open a song's menu, an album or a playlist and press <kbd>Download</kbd>. You can also paste a YouTube Music or Spotify link into Search.</li>
+          <li><strong>Let Navidrome know.</strong> It finds new songs on its next scan. To start a scan after each download, open <kbd>Manage server</kbd> &gt; <kbd>Settings</kbd> &gt; <kbd>Navidrome</kbd>, enter its address and an admin login, press <kbd>Test</kbd>, then <kbd>Save</kbd>.</li>
+        </ol>
+        <p>From then on your songs play in every app that works with Navidrome.</p>
+      </section>
+
+      <section id="files">
+        <h2>What a saved song looks like</h2>
+        <p><code>Artist/Album/03 Title.m4a</code></p>
+        <ul>
+          <li>Tags for title, artist, album, album artist, year and track number, when YouTube Music has them, and the cover inside the file.</li>
+          <li>AAC audio as YouTube serves it, with no second encoding. It is not lossless.</li>
+          <li>tapedeck never overwrites a file that is already there.</li>
+          <li>Every download can be undone. <kbd>Undo</kbd> removes exactly the files that download added.</li>
+        </ul>
+      </section>
+
+      <section id="terminal">
+        <h2>From the terminal</h2>
+        <p>The command line does the same. <code>--scan</code> asks Navidrome to look right away.</p>
+        <div class="cmd"><pre tabindex="0"><code>tapedeck search "&lt;artist&gt; &lt;song title&gt;"
+tapedeck get 1 --scan
+tapedeck status
+tapedeck undo &lt;job&gt;</code></pre></div>
+        <p><code>tapedeck get</code> also takes a YouTube Music link or a Spotify link. The <a href="https://github.com/toolcallsdev/tapedeck#quick-start">README</a> shows how to install it.</p>
+      </section>
+
+      <section id="limits">
+        <h2>What it doesn't do</h2>
+        <ul>
+          <li><strong>It doesn't make playlists in Navidrome.</strong> The songs arrive there; the playlist itself stays in tapedeck.</li>
+          <li><strong>It doesn't follow a playlist.</strong> Songs added on YouTube Music later don't arrive by themselves. Download it again to get them.</li>
+          <li><strong>It isn't a Subsonic server.</strong> Subsonic apps connect to Navidrome, not to tapedeck.</li>
+          <li><strong>It lists only what it saved.</strong> The rest of your Navidrome collection doesn't show up in tapedeck.</li>
+          <li><strong>It takes its time.</strong> tapedeck waits 3 to 8 seconds between songs, so YouTube doesn't refuse your server.</li>
+          <li><strong>It needs a network YouTube accepts.</strong> A home connection usually works. Some data-center and VPN networks are refused.</li>
+        </ul>
+        <p>Save only music you have the right to download. tapedeck is not affiliated with Navidrome, YouTube, Google or Spotify.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>The server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

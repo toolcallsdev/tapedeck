@@ -591,6 +591,14 @@ fn a_place_that_was_not_taken_is_sent_again() {
     r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
     r.answers();
     assert_eq!(r.d.app.position(), 316.0);
+    // Played again after another app went on: what waits is the older one, and over. Nothing may send it now, nor as the app quits.
+    let mut r = paused_at_316_while_away();
+    r.say(Message::PlayList(vec![song("s1", "c")], 0));
+    *r.at.lock().unwrap() = 500.0;
+    r.away(false);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    assert_eq!((r.d.app.position(), r.d.app.untold_places()), (500.0, Vec::new()));
     // Signing out tells it while the token still works, and it is never told for the next person.
     let mut r = paused_at_316_while_away();
     r.away(false);
@@ -736,6 +744,30 @@ fn the_newest_place_is_asked_for_after_the_reports_under_way() {
     assert_eq!(asked(&r), before);
     r.answer(report);
     assert_eq!((asked(&r), r.d.app.position(), r.there()), (before + 1, 550.0, 550.0));
+}
+
+/// The same when it is asked again after no answer: a place sent again just then puts the question off, and does not end it.
+#[test]
+fn a_question_asked_again_waits_for_the_report_under_way() {
+    let mut r = Reader::at_book(WIDE);
+    r.say(book_msg(Bk::Play(TIME_MACHINE.into(), None)));
+    r.answers();
+    r.away(true);
+    r.listen(16.0);
+    r.say(Message::TogglePlay);
+    r.answers();
+    r.say(Message::TogglePlay);
+    r.answers();
+    let n = r.d.app.books.unsent.as_ref().expect("a place that waits").n;
+    assert!(r.d.app.books.asking().is_some());
+    r.away(false);
+    // Nobody has gone on since: the place that waited is on its way when the question comes up again.
+    let mut b = r.d.app.book_on().unwrap().clone();
+    b.place = Some(tapedeck_core::books::Place { at: 300.0, finished: false, updated: 0.0 });
+    let report = r.asks(|r| r.say(book_msg(Bk::Asked(n, Ok(Box::new(b))))));
+    r.ask_again();
+    r.answer(report);
+    assert_eq!((r.d.app.books.asking(), r.there()), (None, 316.0));
 }
 
 /// A book left open is the first name's: the next one's place in it stays as it is.

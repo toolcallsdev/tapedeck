@@ -75,6 +75,7 @@ private final class Deck {
     }
     /// What the server said to the question that was asked first comes in.
     func answer() {
+        guard !answers.isEmpty else { return XCTFail("nothing was asked") }
         let first = answers.removeFirst()
         run(places.answered(first.ask, first.said, now: now))
     }
@@ -323,6 +324,20 @@ final class BookPlacesTests: XCTestCase {
         XCTAssertEqual(d.at, 700)
         d.listen(16)
         XCTAssertGreaterThan(d.at!, 700)
+    }
+
+    /// Paused and played again before the answer: the jump made after the first Play counts still.
+    func testAJumpIsNotForgottenByTheNextPlay() {
+        let d = Deck.playing()
+        d.pause()
+        (d.at, d.no) = (5000, Deck.off)
+        d.play()
+        d.seek(700)
+        d.pause()
+        d.no = nil
+        d.play()
+        XCTAssertEqual(d.places.at, 700)
+        XCTAssertEqual(d.at, 700)
     }
 
     /// The jump is what they want, also when a song is chosen right after it.
@@ -663,8 +678,9 @@ final class BookPlacesTests: XCTestCase {
         XCTAssertEqual(d.at, 7000)
         XCTAssertNil(d.places.book)
         // Nor does the first one's place in it say where the second one starts.
-        d.choose()
-        XCTAssertEqual(d.places.at, 7000)
+        d.sounds = []
+        d.open(d.book())
+        XCTAssertEqual(d.sounds, [.speed(1), .load(file: 0, at: 7000, play: false)])
     }
 
     func testAReportTheFirstNamesAudiobookshelfRefusesLateDoesNotWaitForTheSecond() {

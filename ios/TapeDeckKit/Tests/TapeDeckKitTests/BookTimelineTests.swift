@@ -97,6 +97,8 @@ final class BookTimelineTests: XCTestCase {
         }
         XCTAssertEqual(r.books.at, 50)
         XCTAssertEqual(r.saved, [])
+        r.pause()   // it is told when it is there
+        XCTAssertEqual(r.saved, [])
         r.position = 49.98   // the nearest packet
         r.tell()
         XCTAssertEqual(r.books.at, 50)
@@ -183,6 +185,14 @@ final class BookTimelineTests: XCTestCase {
         r.playOn(5)
         XCTAssertFalse(r.paused)
         XCTAssertTrue(r.stop)
+        // Nor does the sound leaping over it by itself, and what it left out was not listened to.
+        r = Rig(at: 95)
+        r.stop = true
+        (r.file, r.position) = (1, 70)
+        r.tell()
+        r.pause()
+        XCTAssertTrue(r.stop)
+        XCTAssertEqual(r.saved, [Saved(at: 130, listened: 0)])
     }
 
     func testTheEndOfTheBookIsToldAndItIsReadyToStartOverWithoutLosingThat() {

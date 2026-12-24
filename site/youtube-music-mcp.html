@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Music MCP server for Claude and other agents | tapedeck</title>
+<meta name="description" content="A self-hosted MCP server for YouTube Music: Claude and other AI agents search songs, find similar music and save it to your library. Free, no Google account.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/youtube-music-mcp">
+<meta property="og:title" content="YouTube Music MCP server for Claude and other agents">
+<meta property="og:description" content="A self-hosted MCP server for YouTube Music: Claude and other AI agents search songs, find similar music and save it to your library. Free, no Google account.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/youtube-music-mcp">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>A <span class="nb">YouTube Music</span> <span class="nb">MCP server</span>.</h1>
+        <p class="lead">tapedeck has an MCP server built in. Claude and other AI agents can use it to search YouTube Music, find similar songs, and save music to your own computer. It needs no Google account and no API key.</p>
+        <div class="row"><a class="btn mint" href="#connect">Connect an agent</a><a class="btn line" href="#limits">What it can't do</a></div>
+      </div>
+      <div class="shot whole"><figure><img src="/assets/app/agents.webp" width="1728" height="1008" fetchpriority="high" alt="The page What AI agents may do: switches for your library, your feed, your likes, download activity and starting downloads, and a choice of which downloads an agent may undo"></figure></div>
+    </div>
+    <p class="caption">You decide what an agent may read and do. It can see these switches and never change them.</p>
+
+    <article class="text">
+      <section id="connect">
+        <h2>Connect an agent</h2>
+        <p>You need a running tapedeck server, from <a href="/self-hosted-youtube-music">Docker</a> or from the <a href="/youtube-music-desktop-app">desktop app</a>, and a computer that can reach it.</p>
+        <ol class="steps">
+          <li>Get the agent token. With Docker:
+            <div class="cmd"><pre tabindex="0"><code>docker exec tapedeck tapedeck token --show agent</code></pre></div>
+            <p>With the Python command line it is <code>tapedeck token --show agent</code>. The desktop app keeps it in your home folder, in <code>.config/tapedeck/env</code>, on the line <code>TAPEDECK_AGENT_TOKEN</code>.</p>
+          </li>
+          <li>Add the server to Claude Code. Put in your server's address and the token.
+            <div class="cmd"><pre tabindex="0"><code>claude mcp add --transport http tapedeck http://&lt;your-server&gt;:4540/mcp \
+  --header "Authorization: Bearer &lt;agent token&gt;"</code></pre></div>
+          </li>
+          <li>Type <code>/mcp</code> in Claude Code to see that it is connected, and ask for a song.</li>
+        </ol>
+        <p>For any other agent that speaks MCP over Streamable HTTP, the address is <code>http://&lt;your-server&gt;:4540/mcp</code> and the header is <code>Authorization: Bearer &lt;agent token&gt;</code>. The agent must run where it can reach your server. A service that connects from the internet can't, unless you open your server to it, and you shouldn't.</p>
+        <p class="note"><strong>Give it the agent token, never the owner token.</strong> The owner token can see and change everything.</p>
+      </section>
+
+      <section id="ask">
+        <h2>What you can ask for</h2>
+        <ul>
+          <li>"Find the album version of this song and save the whole album."</li>
+          <li>"Which artists do I play most? Suggest three I don't know."</li>
+          <li>"Give me songs that sound like this one."</li>
+          <li>"Save this Spotify playlist to my library." The playlist must be public, and Spotify shows only its first 100 songs.</li>
+          <li>"Undo the last thing you saved."</li>
+        </ul>
+      </section>
+
+      <section id="tools">
+        <h2>The tools it gives an agent</h2>
+        <ul>
+          <li><code>search_music</code>, <code>album</code>, <code>artist</code> and <code>radio</code> look things up on YouTube Music. <code>radio</code> finds up to 50 songs like one song.</li>
+          <li><code>library</code>, <code>genius_feed</code> and <code>taste</code> read your saved songs, your Home page and your top artists.</li>
+          <li><code>download</code>, <code>downloads_status</code> and <code>undo_download</code> save music as files, show how far that is, and take it back.</li>
+          <li><code>my_permissions</code> tells the agent what you allow.</li>
+        </ul>
+      </section>
+
+      <section id="control">
+        <h2>What you control</h2>
+        <p>In the web app, open <kbd>Settings</kbd> and then <kbd>What AI agents may do</kbd>. You can switch off your library, your feed and top artists, your likes, your download activity, and starting downloads. An agent may undo only its own downloads unless you change that.</p>
+        <p>You can also hide a song, an artist or an album. Agents then don't see it in your library, your feed, your top artists or your downloads. Search still finds it, because search is the public catalog.</p>
+        <p>An agent never sees where your files are, when you played something or how often. It never sees your <a href="/audiobookshelf-with-music">audiobooks and podcasts</a>. If you encrypt your listening history, it can't read your top artists either.</p>
+      </section>
+
+      <section id="limits">
+        <h2>What it can't do</h2>
+        <ul>
+          <li><strong>It can't press play.</strong> No tool starts a song. You play what the agent found or saved in tapedeck. An agent that may run commands on your computer can use <code>tapedeck play</code>, if you installed the command line and <code>mpv</code> or <code>ffmpeg</code>.</li>
+          <li><strong>It can't make playlists.</strong> It finds songs and saves them to your library.</li>
+          <li><strong>It doesn't know your YouTube Music account.</strong> It has no access to your playlists or likes there. You can <a href="/import-playlists">bring them over</a> yourself.</li>
+          <li><strong>It works for the owner only.</strong> Other people with a login on your server can't connect agents to their accounts.</li>
+          <li><strong>What an agent reads leaves your server.</strong> tapedeck runs on your computer, but the agent sends what it reads to the company behind its model. Switch off or hide what you don't want there.</li>
+        </ul>
+        <p>Use it only for content you have the right to access. tapedeck is not affiliated with YouTube, Google, Spotify or Anthropic. The <a href="https://github.com/toolcallsdev/tapedeck/blob/main/src/tapedeck/agent.py">code of the MCP server</a> is one short file, if you want to read it first.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>Run the server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
+        <li><a href="/youtube-music-desktop-app"><b>YouTube Music desktop app</b><span>The app for Mac, Windows and Linux, and who it isn't for.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-desktop-app">YouTube Music desktop app</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/youtube-music-mcp">YouTube Music MCP server</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/listen-together">Listen together</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="/youtube-music-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

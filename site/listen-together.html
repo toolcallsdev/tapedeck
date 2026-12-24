@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-hosted Spotify Jam alternative: listen together | tapedeck</title>
+<meta name="description" content="Listen to the same song at the same time from your own server: up to 32 people, one shared queue, no Spotify account. How a jam in tapedeck works, and its limits.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/listen-together">
+<meta property="og:title" content="Self-hosted Spotify Jam alternative: listen together">
+<meta property="og:description" content="Listen to the same song at the same time from your own server: up to 32 people, one shared queue, no Spotify account. How a jam in tapedeck works, and its limits.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/listen-together">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>Listen together, from your own server.</h1>
+        <p class="lead">A jam in tapedeck works like a Spotify Jam that you host yourself. There is one queue, up to 32 people, and everyone hears the same second of the same song. Nobody needs a Spotify or Google account.</p>
+        <div class="row"><a class="btn mint" href="#start">Start a jam</a><a class="btn line" href="#limits">What to know first</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/together.webp" width="1600" height="1000" fetchpriority="high" alt="Two windows: a jam with a host and two guests listening, and a playlist shared with people who can play it or edit it"></figure></div>
+    </div>
+    <p class="caption">A jam with two guests, and a playlist shared with people on the same server.</p>
+
+    <article class="text">
+      <section id="start">
+        <h2>Start a jam</h2>
+        <ol class="steps">
+          <li>Run tapedeck: <a href="/youtube-music-desktop-app">the desktop app</a>, or <a href="/self-hosted-youtube-music">the server in Docker</a>.</li>
+          <li>Give each person a login, under <kbd>Manage server</kbd> &gt; <kbd>Users</kbd>. They open your server's address in a browser, on a phone or a computer, and sign in.</li>
+          <li>Open the friends panel at the top right and press <kbd>Start a jam</kbd>. The songs in your queue become the jam's queue.</li>
+          <li>Press <kbd>Invite</kbd>. Send the link, let people scan the code, or invite them by name.</li>
+        </ol>
+      </section>
+
+      <section id="how">
+        <h2>How a jam works</h2>
+        <ul>
+          <li><strong>One queue for everyone.</strong> Guests add songs. Their songs play before the rest of the host's list.</li>
+          <li><strong>The server keeps the time.</strong> Each player compares itself with the server and catches up when it falls behind.</li>
+          <li><strong>The host decides.</strong> Guests can pause, skip and change what plays, unless the host turns that off. The host can also remove someone.</li>
+          <li><strong>It goes on by itself.</strong> When the queue runs out, tapedeck adds songs that fit.</li>
+          <li><strong>A short break is fine.</strong> Someone who loses the connection for less than five minutes comes back into the same jam. A restart of the server doesn't end it.</li>
+        </ul>
+      </section>
+
+      <section id="playlists">
+        <h2>Share a playlist too</h2>
+        <p>Open one of your playlists and share it. One link lets people play it and save a copy. Another lets them add, move and remove songs with you, and works for 7 days. You can stop sharing at any time. Copies people saved stay theirs.</p>
+        <p>You can also let people on your server see what you are playing. That is off until you turn it on.</p>
+      </section>
+
+      <section id="limits">
+        <h2>What to know first</h2>
+        <ul>
+          <li><strong>Everyone needs a login on your server.</strong> A link alone isn't enough. Friends with a server of their own can join through the Backrooms, a separate service that needs an account there.</li>
+          <li><strong>Everyone must reach your server.</strong> At home that is your network. For friends elsewhere, use a private network such as <a href="https://tailscale.com/">Tailscale</a>. Don't open the server to the internet.</li>
+          <li><strong>When the host leaves, the jam ends.</strong></li>
+          <li><strong>Each person hears it on their own device.</strong> It isn't made to play one song on many speakers in the same room.</li>
+          <li><strong>Not in the iPhone app yet.</strong> On an iPhone, use the web app.</li>
+          <li><strong>Hidden songs stay out.</strong> A song you hide in tapedeck is left out of the jam.</li>
+        </ul>
+        <p>The songs come from YouTube Music, without ads. Use it only for content you have the right to access. tapedeck is not affiliated with Spotify, YouTube, Google, Apple or Tailscale.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>Run the server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-desktop-app"><b>YouTube Music desktop app</b><span>The app for Mac, Windows and Linux, and who it isn't for.</span></a></li>
+        <li><a href="/import-playlists"><b>Move your playlists</b><span>From Spotify, Apple Music or YouTube Music, by link or all at once.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/logo.webp" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-desktop-app">YouTube Music desktop app</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/youtube-music-mcp">YouTube Music MCP server</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/listen-together">Listen together</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="/youtube-music-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

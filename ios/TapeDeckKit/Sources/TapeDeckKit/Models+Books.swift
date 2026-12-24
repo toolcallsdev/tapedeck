@@ -96,6 +96,9 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
         files = try c.decodeIfPresent([BookFile].self, forKey: .files) ?? []
     }
 
+    /// What the server and the Backrooms call its kind.
+    public var media: String { show == nil ? "book" : "podcast" }
+
     /// They are in the middle of it.
     public var started: Bool { place.map { !$0.finished && $0.at > 0 } ?? false }
 

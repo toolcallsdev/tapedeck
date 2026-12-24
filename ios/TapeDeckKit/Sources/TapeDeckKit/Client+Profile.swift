@@ -91,12 +91,19 @@ extension Client {
     /// only changes. Returns whether friends see it.
     @discardableResult
     public func reportNow(_ now: NowPlaying?) async throws(ClientError) -> Bool {
-        var song: Any = NSNull()
+        var said: [String: Any] = ["now": NSNull()]
         if let now {
-            song = ["video_id": now.videoId, "title": now.title, "artist": orNull(now.artist), "album": orNull(now.album),
-                    "position_ms": now.positionMs, "duration_ms": orNull(now.durationMs), "paused": now.paused] as [String: Any]
+            var playing: [String: Any] = ["title": now.title, "position_ms": now.positionMs, "duration_ms": orNull(now.durationMs),
+                                          "paused": now.paused]
+            if let media = now.media {   // beside a `now` of null: a server from before books takes that for nothing
+                playing.merge(["media": media, "author": orNull(now.artist), "chapter": orNull(now.album), "rate": now.rate]) { $1 }
+                said["book"] = playing
+            } else {
+                playing.merge(["video_id": now.key, "artist": orNull(now.artist), "album": orNull(now.album)]) { $1 }
+                said["now"] = playing
+            }
         }
-        let r: Shared = try await send(jsonRequest("POST", "api/backrooms/now", ["now": song]))
+        let r: Shared = try await send(jsonRequest("POST", "api/backrooms/now", said))
         return r.shared
     }
 

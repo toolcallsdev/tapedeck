@@ -46,7 +46,7 @@ final class BackroomsLink {
 
     // What this phone plays, for the server.
     @ObservationIgnored private var publisher = ActivityPublisher()
-    /// The server was told about a song and has not been told it stopped.
+    /// The server was told about something that plays and has not been told it stopped.
     @ObservationIgnored private var active = false
     /// The server has no route for this, or said this sign-in may not use it.
     @ObservationIgnored private var refused = false
@@ -362,11 +362,11 @@ final class BackroomsLink {
         report()
     }
 
-    /// Tells the server about a new song, play or pause, a seek, and every two minutes while a song plays.
+    /// Tells the server about a new song or chapter, play or pause, a seek, another speed, and every two minutes while it plays.
     private func report() {
         guard !demo, !busy, !refused, let player, status != nil else { return }
         let sharing = following == nil && !sharingPaused
-        guard sharing, let track = player.current, let id = track.videoId, DeepLink.videoId(id) else {
+        guard sharing, let playing = playing(in: player) else {
             if active {
                 active = false
                 publisher = ActivityPublisher()
@@ -374,16 +374,26 @@ final class BackroomsLink {
             }
             return
         }
-        let duration = player.duration > 0 ? Self.ms(player.duration) : nil
-        let position = min(Self.ms(player.time), duration ?? UInt64(Int32.max))
-        let paused = !player.isPlaying
-        // The server checks the privacy rules itself, so here every song counts as public.
+        // The server checks the privacy rules itself, and whether anyone may see books, so here everything counts as public.
         let now = ProcessInfo.processInfo.systemUptime
-        guard now >= retryAt, publisher.observe(id: id, positionMs: position, paused: paused, isPrivate: false,
-                                                now: now) == .publish else { return }
+        guard now >= retryAt, publisher.observe(id: playing.key, positionMs: UInt64(playing.positionMs), paused: playing.paused,
+                                                rate: playing.rate, isPrivate: false, now: now) == .publish else { return }
         active = true
-        enqueue(NowPlaying(videoId: id, title: track.title, artist: track.artists.isEmpty ? nil : track.artistLine,
-                           album: track.album, positionMs: Int(position), durationMs: duration.map { Int($0) }, paused: paused))
+        enqueue(playing)
+    }
+
+    /// The song, the book or the episode the player holds; nil: nothing that can be told.
+    private func playing(in player: Player) -> NowPlaying? {
+        guard let track = player.current else { return nil }
+        let paused = !player.isPlaying
+        if let book = track.book {
+            let chapter = player.chapterIndex.flatMap { book.chapters.indices.contains($0) ? book.chapters[$0] : nil }
+            return NowPlaying(book: book, chapter: chapter, at: player.time, rate: player.playRate, paused: paused)
+        }
+        guard let id = track.videoId, DeepLink.videoId(id) else { return nil }
+        let duration = player.duration > 0 ? NowPlaying.ms(player.duration) : nil
+        return NowPlaying(videoId: id, title: track.title, artist: track.artists.isEmpty ? nil : track.artistLine, album: track.album,
+                          positionMs: min(NowPlaying.ms(player.time), duration ?? .max), durationMs: duration, paused: paused)
     }
 
     private func enqueue(_ now: NowPlaying?) {
@@ -499,7 +509,7 @@ final class BackroomsLink {
             if track != nil {
                 seek = Double(got.frame.target(elapsed: elapsed)) / 1000
             } else {
-                seek = got.frame.seek(localMs: Self.ms(player.time), elapsed: elapsed)
+                seek = got.frame.seek(localMs: UInt64(NowPlaying.ms(player.time)), elapsed: elapsed)
             }
             paused = got.frame.paused
         } else {
@@ -520,11 +530,6 @@ final class BackroomsLink {
             player.resume()
         }
         playChoice = player.queue.choice   // its own songs and pauses count too
-    }
-
-    private static func ms(_ seconds: Double) -> UInt64 {
-        guard seconds.isFinite, seconds > 0 else { return 0 }
-        return UInt64((min(seconds, Double(Int32.max) / 1000) * 1000).rounded())
     }
 
     private static func seconds(since start: ContinuousClock.Instant) -> Double {

@@ -69,10 +69,11 @@ extension Client {
 }
 
 extension ClientError {
-    /// What to say when a book or a podcast doesn't come, in the server's own words for it.
+    /// What to say when a book or a podcast doesn't come, in the server's own words for it, but for
+    /// Settings: this app has it under Account.
     public var aboutBooks: String {
         switch self {
-        case .status(409): "Sign in to Audiobookshelf again in Settings"
+        case .status(409): "Sign in to Audiobookshelf again: Account, then System"
         case .status(502): "Audiobookshelf did not answer. Check that it is running"
         case .notFound: "That is not in Audiobookshelf any more"
         default: errorDescription ?? ""

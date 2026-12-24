@@ -500,4 +500,77 @@ final class QueueTests: XCTestCase {
         XCTAssertNotNil(fetchGen(fx), "the end of the queue asks Autoplay: \(fx)")
         XCTAssertEqual(q.currentIndex, 1)
     }
+
+    // MARK: books
+
+    /// A book plays from the same queue, and nothing about it leaves this app but its place.
+    func testABookIsNeverReportedWarmedUpOrFollowedByAutoplay() {
+        let book = Book(id: "b1", title: "B", duration: 600)
+        var q = Queue()
+        _ = q.playList([song("a"), song("b")], start: 0, position: 0)
+        _ = q.onPlaying()
+        let before = q.choice
+        // The song that was cut off was skipped, as when another song starts.
+        var fx = q.playBook(book, position: 5)
+        XCTAssertEqual(fx, [.report(song("a"), .skip), .loadBook(index: 0, play: true)])
+        XCTAssertGreaterThan(q.choice, before, "what was asked for before comes too late")
+        XCTAssertEqual(q.current?.playID, "b1")
+        XCTAssertTrue(q.onPlaying().isEmpty && q.onProgress(position: 599, duration: 600).isEmpty)
+        XCTAssertTrue(q.setAutoplay(true).isEmpty, "no Autoplay after a book")
+        XCTAssertTrue(q.bookOver().isEmpty, "it waits at its start")
+        // What is queued while it plays comes after it, and then Autoplay goes on from that song.
+        _ = q.enqueue(song("c"), next: false, position: 0)
+        q.keepPlace("b1", BookPlace(at: 90, updated: 1))
+        fx = q.next(position: 5)
+        XCTAssertTrue(fx.contains { if case .fetchAutoplay("c", ["c"], _) = $0 { true } else { false } }, "\(fx)")
+        XCTAssertFalse(fx.contains { if case .report = $0 { true } else { false } }, "leaving a book is no skip: \(fx)")
+        // Back to it: from where they were.
+        XCTAssertEqual(q.prev(position: 0), [.loadBook(index: 0, play: true)])
+        XCTAssertEqual(q.current?.book?.start, 90)
+        // Over, it leaves the queue: Repeat All and Previous do not start it again.
+        fx = q.bookOver()
+        XCTAssertTrue(hasLoad(fx, index: 0, play: true), "\(fx)")
+        XCTAssertEqual(ids(q), ["c"])
+    }
+
+    /// A song that was playing when a book took over: its end is not told in the book's name.
+    func testTheEndOfABookIsNoFinishedSong() {
+        var q = Queue()
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.onPlaying()
+        _ = q.playBook(Book(id: "b1", title: "B", duration: 600), position: 100)
+        XCTAssertFalse((q.onProgress(position: 599, duration: 600) + q.onEnded()).contains { if case .report = $0 { true } else { false } })
+        // Nor is leaving it early a skip of it.
+        _ = q.playList([song("a")], start: 0, position: 0)
+        _ = q.onPlaying()
+        _ = q.playBook(Book(id: "b1", title: "B", duration: 600), position: 5)
+        XCTAssertFalse(q.playList([song("c")], start: 0, position: 5).contains { if case .report = $0 { true } else { false } })
+    }
+
+    /// The first thing they play is a book.
+    func testABookThatPlaysFirstIsNotReportedAsPlayed() {
+        var q = Queue()
+        XCTAssertEqual(q.playBook(Book(id: "b1", title: "B", duration: 600), position: 0), [.loadBook(index: 0, play: true)])
+        XCTAssertEqual(q.onPlaying(), [])
+    }
+
+    /// An Autoplay answer for the songs that played before does not land behind the book.
+    func testSongsAskedForBeforeABookDoNotFollowIt() {
+        var q = Queue()
+        let g = fetchGen(q.playList([song("a")], start: 0, position: 0))!
+        _ = q.playBook(Book(id: "b1", title: "B", duration: 600), position: 0)
+        XCTAssertTrue(q.autoplayArrived(generation: g, tracks: [song("x")]).isEmpty)
+        XCTAssertEqual(q.tracks.count, 1)
+    }
+
+    /// The last line of defence: nothing about a book goes into the listening history, and a book has no field in what is sent.
+    func testABookIsNeverSentAsASong() throws {
+        let row = Track(book: Book(id: "b1", title: "Secret title", author: "A", duration: 600, files: [BookFile(start: 0, duration: 600)]))
+        XCTAssertNil(row.videoId)
+        let box = Outbox(store: MemoryOutboxStore(), account: "me")
+        for event in PlayEvent.allCases { box.append(row, event) }
+        XCTAssertTrue(box.pending.isEmpty)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: Client.encoder.encode(row)) as? [String: Any])
+        XCTAssertNil(sent["book"])
+    }
 }

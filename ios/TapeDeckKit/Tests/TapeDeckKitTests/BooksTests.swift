@@ -111,7 +111,7 @@ final class BooksTests: XCTestCase {
 
     /// The rules of the place go by the status, so these refusals keep it.
     func testABookThatDoesNotComeSaysWhy() async {
-        for (status, error, words) in [(409, ClientError.status(409), "Sign in to Audiobookshelf again in Settings"),
+        for (status, error, words) in [(409, ClientError.status(409), "Sign in to Audiobookshelf again: Account, then System"),
                                        (502, .status(502), "Audiobookshelf did not answer. Check that it is running"),
                                        (404, .notFound, "That is not in Audiobookshelf any more")] {
             StubProtocol.answer = (status, #"{"error":"x"}"#)

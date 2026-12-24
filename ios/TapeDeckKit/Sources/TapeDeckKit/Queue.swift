@@ -17,12 +17,16 @@
 //            q.setRepeat(mode)                          Repeat: off, all (loop the queue), one (loop the song)
 //            q.holdsAtEnd = true                        Listen Along: the end of a song waits for the friend's next one
 //            q.newChoice()                              ask the server for something to play; it may play while q.choice is this number
+//            q.playBook(book, position:)                a book in place of the queue; what is queued from here on plays after it
+//            q.bookOver()                               its end, in place of onEnded: it leaves the queue
+//            q.keepPlace(id, place)                     where the listener is in it, for when it is opened again
 //   Player:  q.onPlaying(), q.onProgress(position:, duration:), q.onEnded(), q.onPause()
 //   Server:  q.autoplayArrived(generation:, tracks:), q.autoplayFailed(generation:), q.setLength(_:of:)
 //
 // `position` is always the playing song's position in seconds when the action happens (it decides skips).
 // Effects, and how the Mac app runs them (player/ui/src/app.rs `run`):
 //   .load(index, videoId, play)  load client.streamURL(videoId); when play is false, cue it paused
+//   .loadBook(index, play)       open the book there (`BookPlaces.open`)
 //   .report(track, event)        hand it to the Outbox (POST api/events)
 //   .prefetch(ids)               client.prefetch(ids), result ignored
 //   .fetchAutoplay(after, exclude, generation)
@@ -44,6 +48,8 @@ public let restartAfterSecs: Double = 4
 public enum QueueEffect: Equatable, Sendable {
     /// Start (or cue, when `play` is false) the track at `index`.
     case load(index: Int, videoId: String, play: Bool)
+    /// Open (and play, unless `play` is false) the book at `index`.
+    case loadBook(index: Int, play: Bool)
     /// Tell the server about a listen (`POST api/events`).
     case report(Track, PlayEvent)
     /// Warm the server's stream cache for these songs (`POST api/prefetch`).
@@ -111,6 +117,9 @@ public struct Queue: Sendable {
         return tracks[i]
     }
 
+    /// The song that plays: nothing is reported about a book.
+    private var song: Track? { current.flatMap { $0.book == nil ? $0 : nil } }
+
     public func isAuto(_ videoId: String) -> Bool { auto.contains(videoId) }
 
     /// The length of a song that was queued without one, on every copy of it.
@@ -174,12 +183,19 @@ public struct Queue: Sendable {
 
     /// Leaving the current song early (before 30 s, before it finished) reports a skip.
     private func leaveCurrent(_ position: Double, _ out: inout [QueueEffect]) {
-        if let t = current, sentPlay, !sentFinish, !heard, position < skipBeforeSecs {
+        if let t = song, sentPlay, !sentFinish, !heard, position < skipBeforeSecs {
             out.append(.report(t, .skip))
         }
     }
 
     private mutating func load(_ index: Int, play: Bool, _ out: inout [QueueEffect]) {
+        // A book: nothing about it is reported, warmed up on the server or followed by Autoplay.
+        if tracks.indices.contains(index), tracks[index].book != nil {
+            currentIndex = index
+            playWhenFetched = false
+            out.append(.loadBook(index: index, play: play))
+            return
+        }
         guard tracks.indices.contains(index), let id = tracks[index].videoId else { return }
         currentIndex = index
         playWhenFetched = false   // a Next that still waited for Autoplay is settled by this song
@@ -233,6 +249,38 @@ public struct Queue: Sendable {
         playWhenFetched = false
         load(s, play: true, &out)
         return out
+    }
+
+    /// Play a book in place of the queue. What is queued from here on plays after it.
+    public mutating func playBook(_ book: Book, position: Double) -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        leaveCurrent(position, &out)
+        tracks = [Track(book: book)]
+        auto.removeAll()
+        generation += 1
+        choice += 1
+        isFetching = false
+        load(0, play: true, &out)
+        return out
+    }
+
+    /// The book that played is over: it leaves the queue and what was queued after it plays, else it waits at its start.
+    public mutating func bookOver() -> [QueueEffect] {
+        var out: [QueueEffect] = []
+        if let i = currentIndex, i + 1 < tracks.count {
+            tracks.remove(at: i)   // done: Repeat All and Previous do not start it over
+            load(i, play: true, &out)
+        }
+        return out
+    }
+
+    /// Where the listener is now in a queued book, for when it is opened again.
+    public mutating func keepPlace(_ id: String, _ place: BookPlace) {
+        for i in tracks.indices {
+            guard var book = tracks[i].book, book.id == id else { continue }
+            book.place = place
+            tracks[i] = Track(book: book)
+        }
     }
 
     public mutating func autoplayArrived(generation g: UInt64, tracks more: [Track]) -> [QueueEffect] {
@@ -429,7 +477,7 @@ public struct Queue: Sendable {
 
     /// The player started producing audio for the current song.
     public mutating func onPlaying() -> [QueueEffect] {
-        guard let t = current, !sentPlay else { return [] }
+        guard let t = song, !sentPlay else { return [] }
         sentPlay = true
         heard = false
         return [.report(t, .play)]
@@ -437,7 +485,7 @@ public struct Queue: Sendable {
 
     public mutating func onProgress(position: Double, duration: Double) -> [QueueEffect] {
         if position >= skipBeforeSecs { heard = true }
-        guard let t = current, sentPlay, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
+        guard let t = song, sentPlay, duration > 0, position / duration >= finishAt, !sentFinish else { return [] }
         sentFinish = true
         return [.report(t, .finish)]
     }
@@ -445,7 +493,7 @@ public struct Queue: Sendable {
     public mutating func onEnded() -> [QueueEffect] {
         var out: [QueueEffect] = []
         // A song that never made a sound was not listened to: leaving it is no finish.
-        if let t = current, sentPlay, !sentFinish { out.append(.report(t, .finish)) }
+        if let t = song, sentPlay, !sentFinish { out.append(.report(t, .finish)) }
         // What plays next is a new listen, also when it is this song again.
         sentPlay = false
         sentFinish = false

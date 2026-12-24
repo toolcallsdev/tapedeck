@@ -5,7 +5,7 @@ import TapeDeckKit
 /// a light capsule with a dark glyph; then the playing song, "Continue Playing" and every song after this one in 56 pt
 /// rows with a reorder handle. Tap a row to play it, drag one (long press) to move it, swipe one away to take it out.
 /// Everything under the toggles scrolls: a small screen or large text leaves no height for a list under fixed headings.
-/// The list fades out above the scrubber. Nothing here reads the clock, so a drag never fights a redraw.
+/// In a book its chapters come first, and the toggles, which are about songs, go. The list fades out above the scrubber. Nothing here reads the clock, so a drag never fights a redraw.
 struct NPUpNext: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -23,7 +23,7 @@ struct NPUpNext: View {
         let now = model.now(session: session, player: player)
         let q = player.editableQueue
         VStack(alignment: .leading, spacing: 0) {
-            modes(q, now).padding(.horizontal, NP.inset)
+            if now.track?.book == nil { modes(q, now).padding(.horizontal, NP.inset) }
             list(NPQueueEntry.make(now.upcoming), q, now)
         }
         .overlay(alignment: .top) {
@@ -94,7 +94,7 @@ struct NPUpNext: View {
             .accessibilityAddTraits((q?.autoplay ?? false) ? .isSelected : [])
             .accessibilityIdentifier("queue-autoplay")
 
-            sleepMenu(now)
+            NPSleepMenu { on in capsule(on ? "moon.zzz.fill" : "moon.zzz", on: on) }
         }
     }
 
@@ -107,27 +107,6 @@ struct NPUpNext: View {
             .background(Capsule().fill(on ? NP.modeOn : NP.modeIdle))
             .contentShape(Capsule())
             .animation(.easeOut(duration: 0.2), value: on)
-    }
-
-    /// The Mac's sleep timer: four lengths and "the end of this song", or the running timer and its off switch.
-    private func sleepMenu(_ now: NowPlayingModel.Now) -> some View {
-        Menu {
-            if let timer = model.sleep {
-                Section(timer.label(now: Date())) {
-                    Button("Turn Off Sleep Timer", systemImage: "moon.zzz") { Haptic.selection(); model.setSleep(nil) }
-                }
-            } else {
-                ForEach([15, 30, 45, 60], id: \.self) { minutes in
-                    Button("\(minutes) Minutes") { Haptic.selection(); model.setSleep(.minutes(minutes)) }
-                }
-                Button("End of This Song") { Haptic.selection(); model.setSleep(.endOfSong) }
-            }
-        } label: {
-            capsule(model.sleep == nil ? "moon.zzz" : "moon.zzz.fill", on: model.sleep != nil)
-        }
-        .disabled(now.track == nil && model.sleep == nil)
-        .accessibilityLabel("Sleep timer")
-        .accessibilityIdentifier("now-playing-sleep")
     }
 
     private func bubble(_ hint: Hint) -> some View {
@@ -158,9 +137,11 @@ struct NPUpNext: View {
     // MARK: The list
 
     private func list(_ entries: [NPQueueEntry], _ q: QueueController?, _ now: NowPlayingModel.Now) -> some View {
+        ScrollViewReader { proxy in
         List {
+            if let book = now.track?.book, book.chapters.count > 1 { NPChapters(book: book, proxy: proxy) }
             Group {
-                if let track = now.track {
+                if let track = now.track, (track.book?.chapters.count ?? 0) < 2 {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Playing").font(NP.section).foregroundStyle(.white)
                             .padding(.horizontal, NP.inset).padding(.top, 16).padding(.bottom, 4)
@@ -169,7 +150,7 @@ struct NPUpNext: View {
                             .padding(.leading, NP.inset).padding(.trailing, NP.inset - 8).frame(height: NP.rowH)
                     }
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                if now.track?.book == nil || !entries.isEmpty { VStack(alignment: .leading, spacing: 2) {
                     Text("Continue Playing").font(NP.section).foregroundStyle(.white)
                         .accessibilityAddTraits(.isHeader)
                     Text(continueLine(entries.count, autoplay: q?.autoplay ?? true))
@@ -177,8 +158,8 @@ struct NPUpNext: View {
                 }
                 .padding(.horizontal, NP.inset)
                 .padding(.top, 16)
-                .padding(.bottom, 8)
-                if entries.isEmpty {
+                .padding(.bottom, 8) }
+                if entries.isEmpty, now.track?.book == nil {
                     NPEmpty(symbol: "music.note.list", title: "Nothing Up Next",
                             line: q?.autoplay == false ? "Turn on Autoplay to keep the music going."
                                                        : "Autoplay adds songs like this one.")
@@ -204,6 +185,7 @@ struct NPUpNext: View {
                 q?.moveUpcoming(from: f, to: to > f ? to - 1 : to)
             }
             .onDelete { rows in rows.sorted(by: >).forEach { q?.removeUpcoming($0) } }
+        }
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, NP.rowH)

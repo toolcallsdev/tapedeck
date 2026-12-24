@@ -10,6 +10,7 @@ struct LibraryPage: View {
     @Environment(Player.self) private var player
     @Environment(Router.self) private var router
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
     @State private var model = PlaylistsModel.shared
     @State private var store = LibraryStore()
     @State private var actions = BrowseActions()
@@ -30,6 +31,17 @@ struct LibraryPage: View {
 
     private var sort: LibrarySort { LibrarySort(rawValue: sortName) ?? .recents }
     private var demo: Bool { session.demoFeed != nil }
+
+    private var shelves: BookShelves { BookStore.shared.shelves }
+    private var filters: [LibraryFilter] {
+        LibraryFilter.allCases.filter { f in
+            switch f {
+            case .books: !shelves.books.isEmpty || shelves.state == .expired
+            case .podcasts: !shelves.podcasts.isEmpty
+            default: true
+            }
+        }
+    }
 
     private enum Screen { case list, playlist, bring }
     private var screen: Screen { bringing ? .bring : model.openID != nil ? .playlist : .list }
@@ -67,6 +79,12 @@ struct LibraryPage: View {
             Button("Undo", role: .destructive) { Task { await undo(undoJob) } }
         }
         .task(id: session.client?.token) { await run() }
+        .task(id: session.client?.token) { await BookStore.shared.load(session) }
+        // Another app may have gone on with a book.
+        .onChange(of: phase) { _, now in
+            if now == .active, shelves.state == .on { Task { await BookStore.shared.load(session) } }
+        }
+        .onChange(of: filters) { _, now in if let filter, !now.contains(filter) { self.filter = nil } }
         .task(id: coverKey) { await store.loadCovers(model.lists.ready ?? [], client: session.client, demo: demo) }
         .onAppear { applyLaunch() }
     }
@@ -92,7 +110,7 @@ struct LibraryPage: View {
                         .padding(.horizontal, DS.inset).padding(.bottom, 8)
                         .transition(.opacity)
                 }
-                ChipRow(items: LibraryFilter.allCases, label: { $0.rawValue }, selection: $filter, collapses: true)
+                ChipRow(items: filters, label: { $0.rawValue }, selection: $filter, collapses: true)
                     .frame(height: DS.minTap)
                 if filter != .downloaded {
                     LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: filter == .songs ? nil : $grid)
@@ -146,11 +164,19 @@ struct LibraryPage: View {
         case .playlists: return playlists.sorted(by: sort)
         case .albums: return albums.sorted(by: sort)
         case .artists: return artists.sorted(by: sort)
+        case .books: return Self.entries(shelves.books).filter(matches).sorted(by: sort)
+        case .podcasts: return Self.entries(shelves.podcasts).filter(matches).sorted(by: sort)
         default:
-            if sort == .recents || sort == .added { return playlists.sorted(by: sort) + albums.sorted(by: sort) + artists.sorted(by: sort) }
-            return (playlists + albums + artists).sorted(by: sort)
+            // Without a chip only what they are in the middle of, before the rest; a search finds every book and podcast.
+            let going = q.isEmpty ? Self.entries(shelves.going)
+                : (Self.entries(shelves.books + shelves.episodes) + Self.entries(shelves.podcasts)).filter(matches)
+            if sort == .recents || sort == .added { return going + playlists.sorted(by: sort) + albums.sorted(by: sort) + artists.sorted(by: sort) }
+            return going + (playlists + albums + artists).sorted(by: sort)
         }
     }
+
+    private static func entries(_ books: [Book]) -> [LibraryEntry] { books.enumerated().map { LibraryEntry($1, at: $0) } }
+    private static func entries(_ podcasts: [Podcast]) -> [LibraryEntry] { podcasts.enumerated().map { LibraryEntry($1, at: $0) } }
 
     private var showsPinned: Bool { (filter == nil || filter == .playlists) && (q.isEmpty || "liked songs".contains(q.lowercased())) }
     private var showsHistory: Bool { filter == nil && (q.isEmpty || "recently played".contains(q.lowercased())) }
@@ -159,6 +185,7 @@ struct LibraryPage: View {
     private func gridSubtitle(_ e: LibraryEntry) -> String {
         if e.subtitle.contains("Importing") { return "Importing" }
         if e.subtitle.contains("Couldn") { return "Failed" }
+        if let b = e.book, b.started { return b.facts }
         return e.subtitle.components(separatedBy: " \u{2022} ").first ?? e.subtitle
     }
 
@@ -172,7 +199,7 @@ struct LibraryPage: View {
         case .songs: songs
         case .downloaded: downloaded
         // The list says why there are none; the grid has no words.
-        case .albums where entries.isEmpty, .artists where entries.isEmpty: listContent
+        case .albums where entries.isEmpty, .artists where entries.isEmpty, .books where entries.isEmpty: listContent
         default:
             if grid { gridContent } else { listContent }
         }
@@ -195,6 +222,15 @@ struct LibraryPage: View {
                 }
                 .buttonStyle(PressScale(scale: 0.98))
                 .accessibilityIdentifier("library-history")
+            }
+            if filter == .books, shelves.state == .expired {
+                Button { router.account = .system } label: {
+                    LibraryListRow(title: "Audiobookshelf", subtitle: "Sign in again") {
+                        SymbolTile(symbol: "books.vertical.fill", size: DS.libraryArt)
+                    }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("library-books-expired")
             }
             ForEach(entries) { e in
                 Button { open(e) } label: {
@@ -348,8 +384,10 @@ struct LibraryPage: View {
     }
 
     private func reload() async {
+        async let books: Void = BookStore.shared.load(session)
         await model.loadLists()
         await store.load(client: session.client, demoFeed: session.demoFeed) { session.signedOut() }
+        await books
     }
 
     /// Load, then reload every 1.5 s what an import is still filling in, for as long as this page is on screen.

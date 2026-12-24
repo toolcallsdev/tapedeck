@@ -108,6 +108,9 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
         return place?.finished == true ? "Finished" : BookText.hours(duration)
     }
 
+    /// Its page: a book's own, an episode's show.
+    public var page: Track.Page { show.map { .podcast($0.id) } ?? .book(id) }
+
     /// The chapter that second `s` is in; nil before the first one, and in a book without chapters.
     public func chapterIndex(at s: Double) -> Int? { chapters.map(\.start).last(from: s) }
 }

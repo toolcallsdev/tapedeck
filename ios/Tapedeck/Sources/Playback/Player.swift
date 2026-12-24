@@ -2,12 +2,13 @@ import AVFoundation
 import MediaPlayer
 import Observation
 import TapeDeckKit
+import UIKit
 
 // The music half of an earlier iPhone player's AudioPlayer.swift, playing TapeDeck songs from `Client.streamURL`. Kept: loading a song,
 // telling the engine what comes next, the engine's events, transport, the audio session, interruptions, unplugged headphones,
-// a failed stream skipped with a notice, the stream-start check and the stream cache. Cut: audiobooks and podcasts,
-// a second music server (scrobbles, favourites, saved queue), multi-server routing, downloads, shuffle, repeat, the sleep timer, loudness,
-// playback speed and play reporting.
+// a failed stream skipped with a notice, the stream-start check and the stream cache. Audiobooks and podcasts play here too, by
+// TapeDeckKit's `BookPlaces` (see "Books" below). Cut: a second music server (scrobbles, favourites, saved queue), multi-server
+// routing, downloads, shuffle, repeat, the sleep timer, loudness, a song's playback speed and play reporting.
 
 /// The app's one music player. Views read it from the environment: `@Environment(Player.self)`.
 @MainActor @Observable
@@ -26,8 +27,15 @@ final class Player {
     /// A short line about a song that was skipped or couldn't play; it clears itself.
     private(set) var notice: String?
 
-    /// Seconds in the current song: the server's length (the stream's header can say twice that), else the item's.
+    /// The chapter of the book that plays, by its number in `Book.chapters`.
+    private(set) var chapterIndex: Int?
+    /// How fast books play. Songs always play at 1.
+    private(set) var speed = 1.0
+
+    /// Seconds in the current song: the server's length (the stream's header can say twice that), else the item's. Of a book: the whole
+    /// book, however many files it has, and `time` counts in it too.
     var duration: Double {
+        if let book = current?.book { return book.duration }
         if let d = current?.duration, d > 0 { return Double(d) }
         // Demo mode loads no stream, so a recorded song without a length would have none: it gets a typical one.
         if Self.demo, current != nil { return Self.demoLength }
@@ -40,6 +48,12 @@ final class Player {
     @ObservationIgnored private let defaults: UserDefaults
     /// The signed-in server the songs stream from; set by `play`.
     @ObservationIgnored private(set) var client: Client?
+    /// How the book that is open plays, and when its place is told.
+    @ObservationIgnored private var places = BookPlaces()
+    /// Who chose the book: a place the server refuses can end the sign-in.
+    @ObservationIgnored private weak var session: Session?
+    /// Where the book broke off when it was last loaded again by itself.
+    @ObservationIgnored private var retriedAt: Double?
 
     @ObservationIgnored private var lastTick: Double?
     @ObservationIgnored private var songListened = 0.0
@@ -100,6 +114,11 @@ final class Player {
                 self?.prepareNext()   // AirPlay turns the crossfade off, so the route decides what is queued
             }
         })
+        observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let self { self.run(self.places.background(now: .now)) } }
+        })
+        speed = defaults.object(forKey: Self.speedKey) as? Double ?? 1
+        run(places.setSpeed(speed))
         setupRemoteCommands()
         self.queue.player = self
         self.queue.onMoved = { [weak self] play in self?.queueMoved(play: play) }
@@ -159,6 +178,8 @@ final class Player {
 
     /// Loads the queue's current song into the engine. It keeps playing if the player was playing.
     private func loadCurrent() {
+        if let book = queue.current?.book { openBook(book); return }
+        run(places.leave(now: .now))
         guard let track = queue.current, let song = deckSong(track, playing: true) else { stop(); return }
         queueRevision += 1
         songChanged(to: track)
@@ -202,6 +223,7 @@ final class Player {
 
     /// Tells the engine which song follows the current one. Runs after every change to the queue or the audio route.
     private func prepareNext() {
+        guard current?.book == nil else { return }   // a book has files of its own, and no fade at its end
         askLength(queue.current)
         askLength(queue.next)
         guard music.currentID != nil, !loadFailed else { return }
@@ -247,6 +269,7 @@ final class Player {
     // MARK: The engine's events
 
     private func handle(_ event: EngineEvent) {
+        if places.book != nil { handleBook(event); return }
         switch event {
         case .tick(let id, let seconds):
             guard id == current?.videoId else { return }
@@ -294,9 +317,7 @@ final class Player {
         guard let track = current, let id = track.videoId else { return }
         loadFailed = true
         if music.servicesWereReset {
-            // Every player went down with iOS's media service: the song's file is fine and stays.
-            halt()
-            showNotice("iOS restarted its sound service. If Play stays silent, close Tapedeck and open it again.", seconds: 12)
+            servicesWereReset()
             return
         }
         if let url = music.currentURL, url.isFileURL {
@@ -306,6 +327,12 @@ final class Player {
             return
         }
         explainFailure(track)
+    }
+
+    /// Every player went down with iOS's media service: the song's file is fine and stays.
+    private func servicesWereReset() {
+        halt()
+        showNotice("iOS restarted its sound service. If Play stays silent, close Tapedeck and open it again.", seconds: 12)
     }
 
     private func tick(_ seconds: Double) {
@@ -321,7 +348,7 @@ final class Player {
         lastTick = seconds
         time = seconds
         // The first sound can come seconds after Play, and a song can wait for the network: the lock screen counted on meanwhile.
-        if isPlaying, abs(Date().timeIntervalSince(lockScreenStart) - seconds) > 1 { updateNowPlaying() }
+        if isPlaying, lockScreenIsOff { updateNowPlaying() }
         if isPlaying, seconds > 0 { queue.playing() }
         queue.progress(position: seconds, duration: duration)
         // Safety net: the item's end time should have ended the song; if the stream runs on past it, end it here.
@@ -350,7 +377,7 @@ final class Player {
     func resume() {
         guard current != nil else { return }
         activateAudioSession()
-        if loadFailed { reload() }
+        if current?.book != nil { run(places.resumed(now: .now)) } else if loadFailed { reload() }
         music.play()
         isPlaying = true
         runDemoClock()
@@ -369,17 +396,27 @@ final class Player {
         isPlaying = false
         resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
         lastTick = nil
+        run(places.paused(now: .now))
         updateNowPlaying()
     }
 
+    /// The listener pressed Next. In a book it jumps forward.
     func next() {
+        if places.book != nil { seek(to: places.at + BookPlaces.forward); return }
+        _ = places.press()   // a book still on its way comes too late
+        skipOn()
+    }
+
+    private func skipOn() {
         guard queue.skipForward() else { return }
         loadCurrent()
     }
 
-    /// Early in a song: the previous song. Later, or on the first song: back to the start of this one.
+    /// Early in a song: the previous song. Later, or on the first song: back to the start of this one. In a book it jumps back.
     func previous() {
         guard current != nil else { return }
+        if places.book != nil { seek(to: places.at + BookPlaces.back); return }
+        _ = places.press()
         if TransportRules.restartsOnPrevious(time: time, hasPrevious: queue.hasPrevious) {
             seek(to: 0)
         } else {
@@ -390,6 +427,11 @@ final class Player {
 
     func seek(to position: Double) {
         guard current != nil else { return }
+        if places.book != nil {
+            run(places.seek(to: position, now: .now))
+            updateNowPlaying()
+            return
+        }
         let target = min(max(0, position), max(duration, 0))
         seekTarget = (target, .now)
         music.seek(to: target)
@@ -402,6 +444,9 @@ final class Player {
     func stop() {
         startCheck?.cancel()
         music.stop()
+        music.rate = 1
+        _ = places.signOut(now: .now)   // `lastPlaces` has sent what could still be sent
+        chapterIndex = nil
         queue.clear()
         cache.clear(protected: [])
         current = nil
@@ -428,6 +473,233 @@ final class Player {
         if type == .ended, resumeAfterInterruption { options.contains(.shouldResume) ? resume() : queue.paused() }
         if type == .ended { resumeAfterInterruption = false }
     }
+
+    // MARK: Books
+
+    private static let speedKey = "tapedeck.book-speed"
+
+    /// Plays a book, or an episode of a podcast. `from`: a second of it, or nil for where they stopped, in whichever app that was: so the
+    /// server is asked for the place now.
+    func playBook(_ id: String, from: Double? = nil, session: Session) {
+        // Play first, then the jump: a chapter chosen now wins over the place another app went on to.
+        if places.plays(id) {
+            if !isPlaying { resume() }
+            if let from { seek(to: from) }
+            return
+        }
+        guard let client = session.client else { return }
+        let press = places.press(), choice = queue.newChoice()
+        Task {
+            do {
+                let book = try await client.book(id)
+                guard queue.choice == choice else { return }   // something else was chosen, or it was paused, meanwhile
+                guard !book.files.isEmpty else { showNotice("\(book.title) has no audio"); return }
+                guard places.fetched(book, from: from, press: press, now: .now) else { return }
+                self.client = client
+                self.session = session
+                queue.play(book, client: client)
+                loadCurrent()
+                resume()
+            } catch ClientError.unauthorized {
+                dropped(client, session)
+            } catch {
+                guard queue.choice == choice else { return }
+                showNotice(libraryError(error).aboutBooks)
+                if libraryError(error) == .status(409) { await BookStore.shared.load(session) }
+            }
+        }
+    }
+
+    /// What stands under the title: who a song is by, or a book's chapter and its author.
+    var line: String {
+        guard current?.book != nil else { return current?.artistLine ?? "" }
+        _ = chapterIndex   // the line changes with it
+        return places.line
+    }
+
+    /// What the sleep timer waits for the end of.
+    var unit: String {
+        _ = chapterIndex
+        return current?.book == nil ? "song" : places.unit
+    }
+
+    func setSpeed(_ rate: Double) {
+        speed = rate
+        defaults.set(rate, forKey: Self.speedKey)
+        run(places.setSpeed(rate))
+        updateNowPlaying()
+    }
+
+    /// Another Audiobookshelf name, or none: the book that is open was the first one's. Nothing is told.
+    func leaveBooks() {
+        run(places.leaveAccount())
+        queue.removeBook()
+    }
+
+    /// Signing out: the last places, to send while the token still works.
+    func lastPlaces() -> [BookReport] { places.signOut(now: .now) }
+
+    /// The queue came to a book.
+    private func openBook(_ book: Book) {
+        queueRevision += 1
+        startCheck?.cancel()
+        retriedAt = nil
+        let effects = places.open(book, play: isPlaying, now: .now)
+        songChanged(to: Track(book: book))
+        run(effects)
+        updateNowPlaying()
+    }
+
+    /// The sound of the book that is open. The engine knows it by the book and the file, so nothing is taken for another file's.
+    private var bookFile: String { "\(places.book?.id ?? "")/\(places.file)" }
+
+    private func handleBook(_ event: EngineEvent) {
+        switch event {
+        case .tick(let id, let seconds) where id == bookFile:
+            let (effects, stopped) = places.tick(seconds, stop: NowPlayingModel.shared.sleep == .endOfSong, now: .now)
+            run(effects)
+            if stopped { slept() }
+            if isPlaying, lockScreenIsOff { updateNowPlaying() }
+        case .ended(let id) where id == bookFile:
+            let sleeps = NowPlayingModel.shared.sleep == .endOfSong
+            let (effects, end) = places.ended(stop: sleeps, now: .now)
+            run(effects)
+            updateNowPlaying()
+            if end == .more { return }
+            if sleeps { slept() } else if end == .over, queue.bookOver() {
+                loadCurrent()
+                resume()
+            }
+        case .failed(let id) where id == bookFile:
+            bookFailed()
+        default: break
+        }
+    }
+
+    /// The sleep timer stopped the book at the end of a chapter.
+    private func slept() {
+        queue.paused()
+        NowPlayingModel.shared.setSleep(nil)
+    }
+
+    /// Does what `BookPlaces` asks for, then shows where the book is.
+    private func run(_ effects: [BookEffect]) {
+        for effect in effects {
+            switch effect {
+            case .sound(let sound): play(sound)
+            case .tell(let report):
+                asking { client in try await client.keepPlace(report) } then: { $0.places.said(report, $1, now: .now) }
+            case .ask(let ask):
+                asking { client in try await client.book(ask.bookID) } then: { $0.places.answered(ask, $1, now: .now) }
+            case .wait(let wait):
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(BookPlaces.retryAfter))
+                    if let self { self.run(self.places.waited(wait, now: .now)) }
+                }
+            case .kept(let book, let place):
+                queue.keepPlace(book.id, place)
+                BookStore.shared.keep(place, in: book)
+            case .signedOut:
+                showNotice(ClientError.status(409).aboutBooks, seconds: 12)
+                if let session { Task { await BookStore.shared.load(session) } }
+            }
+        }
+        guard places.book != nil else {
+            if chapterIndex != nil { chapterIndex = nil }
+            return
+        }
+        if time != places.at { time = places.at }
+        if chapterIndex != places.chapterIndex {
+            chapterIndex = places.chapterIndex
+            updateNowPlaying()
+        }
+    }
+
+    private func play(_ sound: BookSound) {
+        switch sound {
+        case .load(let file, let at, let play):
+            guard let book = places.book, let client else { return }
+            if play { activateAudioSession() }
+            isPlaying = play
+            music.start(DeckSong(id: bookFile, url: client.bookAudioURL(book.id, file: file), exact: true), at: at)
+            if play { music.play() }
+            watchBook()
+        case .seek(let second): music.seek(to: second)
+        case .speed(let rate): music.rate = Float(rate)
+        case .pause: halt()
+        }
+    }
+
+    /// Asks the server about a place, or tells it one, also while the app goes to the background: iOS stops it there once nothing sounds.
+    private func asking<T: Sendable>(_ ask: @escaping @Sendable (Client) async throws -> T,
+                                     then hear: @escaping @MainActor (Player, Result<T, ClientError>) -> [BookEffect]) {
+        guard let client else { return }
+        let app = UIApplication.shared
+        var background = UIBackgroundTaskIdentifier.invalid
+        let end = { @MainActor in
+            if background != .invalid { app.endBackgroundTask(background) }
+            background = .invalid
+        }
+        background = app.beginBackgroundTask { MainActor.assumeIsolated { end() } }
+        Task {
+            let result: Result<T, ClientError>
+            do { result = .success(try await ask(client)) } catch { result = .failure(libraryError(error)) }
+            if case .failure(.unauthorized) = result, let session { dropped(client, session) }
+            run(hear(self, result))   // it may lead to one more, which asks for its own time before this one's is over
+            end()
+        }
+    }
+
+    /// The server dropped this phone's sign-in, unless someone has signed in anew since.
+    private func dropped(_ client: Client, _ session: Session) {
+        if session.client?.token == client.token { session.signedOut() }
+    }
+
+    /// The sound broke off. As with a song, the server is asked why, and when it answers fine the book is loaded once more.
+    private func bookFailed() {
+        run(places.failed(now: .now))
+        if music.servicesWereReset { servicesWereReset(); return }
+        guard isPlaying, let client, let book = places.book else { return }
+        let stream = client.bookAudioURL(book.id, file: places.file)
+        Task {
+            let problem = (try? await Self.streamProblem(client, stream)).map(\.problem) ?? "Can't reach the server."
+            guard places.plays(book.id), places.isBroken, isPlaying else { return }
+            if problem == nil, retriedAt.map({ abs($0 - places.at) > 5 }) ?? true {
+                retriedAt = places.at
+                run(places.resumed(now: .now))
+            } else {
+                bookStopped(book, problem ?? "It didn't load.")
+            }
+        }
+    }
+
+    private func bookStopped(_ book: Book, _ problem: String) {
+        halt()
+        showNotice("Couldn't play “\(book.title)”. \(problem)", seconds: 12)
+    }
+
+    /// A file that hasn't made a sound 20 s after it was loaded is checked once, as a song's stream is (`watchStart`).
+    private func watchBook() {
+        startCheck?.cancel()
+        guard let client, let book = places.book else { return }
+        let file = bookFile, at = places.at, stream = client.bookAudioURL(book.id, file: places.file)
+        startCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, let self, self.isSilent(file, at), let problem = try? await Self.streamProblem(client, stream).problem,
+                  !Task.isCancelled, self.isSilent(file, at) else { return }
+            run(places.failed(now: .now))
+            bookStopped(book, problem)
+        }
+    }
+
+    /// This file should sound, and has not moved from second `at` of the book.
+    private func isSilent(_ file: String, _ at: Double) -> Bool { isPlaying && bookFile == file && places.at == at }
+
+    /// The lock screen counts on by itself, and the sound is more than a second from what it shows.
+    private var lockScreenIsOff: Bool { abs(Date().timeIntervalSince(lockScreenStart) - time / playRate) > 1 }
+
+    /// How fast what plays now plays.
+    var playRate: Double { current?.book == nil ? 1 : speed }
 
     // MARK: Failures
 
@@ -461,7 +733,7 @@ final class Player {
                 editableQueue?.jumpUpcoming(kept)
             } else {
                 showNotice("Skipped “\(track.title)”. \(problem)")
-                next()
+                skipOn()
             }
         case .stop:
             skipsInARow = 0
@@ -507,7 +779,7 @@ final class Player {
             return
         }
         Task {
-            let (problem, reached) = (try? await Self.streamProblem(client, id)) ?? ("Can't reach the server.", false)
+            let (problem, reached) = (try? await Self.streamProblem(client, client.streamURL(id))) ?? ("Can't reach the server.", false)
             guard current?.videoId == id, loadFailed, isPlaying else { return }
             if problem == nil, retriedID != id {
                 retriedID = id
@@ -523,7 +795,7 @@ final class Player {
     private func askAhead(_ id: String) {
         guard !Self.demo, let client else { return }
         Task {
-            if let said = try? await Self.streamProblem(client, id), said.reached, let problem = said.problem { refused = (id, problem) }
+            if let said = try? await Self.streamProblem(client, client.streamURL(id)), said.reached, let problem = said.problem { refused = (id, problem) }
         }
     }
 
@@ -535,7 +807,7 @@ final class Player {
         startCheck = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let said = try? await Self.streamProblem(client, id), let problem = said.problem, !Task.isCancelled,
+            guard let said = try? await Self.streamProblem(client, client.streamURL(id)), let problem = said.problem, !Task.isCancelled,
                   self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
             self.streamFailed(track, problem, reached: said.reached)
         }
@@ -543,8 +815,8 @@ final class Player {
 
     /// Asks the stream for its first bytes to learn why it won't play. No problem: it answers fine. Throws without a connection. An
     /// address that is dead from here (the home address on mobile data) only shows as a timeout, like a slow song: `reached` is false.
-    nonisolated static func streamProblem(_ client: Client, _ id: String) async throws -> (problem: String?, reached: Bool) {
-        var req = URLRequest(url: client.streamURL(id), timeoutInterval: 25)
+    nonisolated static func streamProblem(_ client: Client, _ stream: URL) async throws -> (problem: String?, reached: Bool) {
+        var req = URLRequest(url: stream, timeoutInterval: 25)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)

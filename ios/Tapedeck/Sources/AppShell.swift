@@ -301,7 +301,8 @@ struct MiniCapsule: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Th.rCapsule)
-        let artists = player.current?.artistLine ?? ""
+        let artists = player.line
+        let book = player.current?.book != nil
         HStack(spacing: Th.pCapsuleItemGap) {
             Button { router.nowPlayingOpen = true } label: {
                 HStack(spacing: Th.pCapsuleTextGap) {
@@ -334,12 +335,18 @@ struct MiniCapsule: View {
             .accessibilityIdentifier("capsule-toggle")
             // `capsule_390`'s next: Phosphor regular at `ICON_CAPSULE_390` in `text`.
             Button { player.next() } label: {
-                Glyph(icon: .skipForward, size: Th.iconCapsule390)
+                Group {
+                    if book {
+                        Image(systemName: "goforward.30").font(.system(size: Th.iconCapsule390 - 2)).foregroundStyle(Th.text)
+                    } else {
+                        Glyph(icon: .skipForward, size: Th.iconCapsule390)
+                    }
+                }
                     .frame(width: Th.minTap, height: Th.minTap)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PressFade())
-            .accessibilityLabel("Next")
+            .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
             .accessibilityIdentifier("capsule-next")
         }
         .padding(.leading, Th.pCapsulePadL)

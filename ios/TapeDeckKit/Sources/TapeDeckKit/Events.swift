@@ -191,8 +191,9 @@ public final class Outbox: @unchecked Sendable {
         lock.withLock { self.account = account; self.sender = sender }
     }
 
-    /// Keep the event under the current account. Nothing is kept when no one is signed in.
+    /// Keep the event under the current account. Nothing is kept when no one is signed in, and never anything about a book.
     public func append(_ track: Track, _ event: PlayEvent) {
+        guard track.book == nil else { return }   // what someone hears in a book is nobody's to know
         lock.withLock {
             guard let account else { return }
             queue.append(PendingEvent(track: track, event: event, account: account, at: now()))

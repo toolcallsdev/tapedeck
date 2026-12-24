@@ -73,7 +73,7 @@ struct BottomScrim: View {
 }
 
 /// The mini player in the tab bar's accessory (Apple Music's floating capsule). The system draws its glass.
-/// Expanded: cover, title over artist, play or pause, next. Inline beside the shrunk bar: cover, title, play or pause.
+/// Expanded: cover, title over artist, play or pause, next (in a book: 30 seconds on). Inline beside the shrunk bar: cover, title, play or pause.
 /// A tap opens Now Playing, which zooms out of the cover; a sideways swipe skips, as Selfstream's mini player does.
 @available(iOS 26.1, *)
 private struct AccessoryPlayer: View {
@@ -84,7 +84,8 @@ private struct AccessoryPlayer: View {
 
     var body: some View {
         let inline = placement == .inline
-        let artists = player.current?.artistLine ?? ""
+        let artists = player.line
+        let book = player.current?.book != nil
         HStack(spacing: 10) {
             Button { Haptic.light(); router.nowPlayingOpen = true } label: {
                 HStack(spacing: 10) {
@@ -116,14 +117,14 @@ private struct AccessoryPlayer: View {
             .accessibilityIdentifier("capsule-toggle")
             if !inline {
                 Button { Haptic.light(); player.next() } label: {
-                    Image(systemName: "forward.fill")
+                    Image(systemName: book ? "goforward.30" : "forward.fill")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(player.hasNext ? DS.text : DS.text3)
+                        .foregroundStyle(book || player.hasNext ? DS.text : DS.text3)
                         .frame(width: 40, height: DS.minTap)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressScale(scale: 0.85))
-                .accessibilityLabel("Next")
+                .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
                 .accessibilityIdentifier("capsule-next")
             }
         }

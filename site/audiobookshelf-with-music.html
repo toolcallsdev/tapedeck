@@ -40,18 +40,14 @@
       <div class="wrap">
         <h1>Audiobookshelf, beside your music.</h1>
         <p class="lead">Audiobookshelf keeps your audiobooks and podcasts. tapedeck plays them next to your songs, from where you stopped, and tells Audiobookshelf how far you got.</p>
-        <div class="row"><a class="btn mint" href="#connect">Connect it</a><a class="btn line" href="#today">Try it today</a></div>
+        <div class="row"><a class="btn mint" href="#connect">Connect it</a><a class="btn line" href="/#download">Get tapedeck</a></div>
       </div>
       <div class="shot"><figure><img src="/assets/app/audiobook.webp" width="1440" height="740" fetchpriority="high" alt="An audiobook playing in tapedeck's web app: The Time Machine with its chapters, and more books in Your Library"></figure></div>
     </div>
     <p class="caption">The web app with four books from an Audiobookshelf server.</p>
 
     <article class="text">
-<section id="when">
-        <p class="note"><strong>Not in 0.6.1.</strong> This comes to the web app, the desktop apps and the iPhone app in the release after 0.6.1. The newest server code already has it in the web app, and <a href="#today">you can run that today</a>.</p>
-      </section>
-
-      <section id="connect">
+<section id="connect">
         <h2>Connect it</h2>
         <p>You need your own <a href="https://www.audiobookshelf.org/">Audiobookshelf</a> server, version 2.26 or newer, that your tapedeck server can reach.</p>
         <ol class="steps">
@@ -71,29 +67,6 @@
           <li>Set a sleep timer.</li>
         </ul>
         <p>Books stay out of your music. They don't count in your listening history or recommendations, and AI agents don't see them. Friends see them only in the Backrooms, and only if you turn that on there.</p>
-      </section>
-
-      <section id="today">
-        <h2>Try it today</h2>
-        <p>This installs the server from the newest code on GitHub instead of a release, so expect rough edges. You need Python 3.11 or newer, <a href="https://docs.astral.sh/uv/">uv</a>, and <a href="https://deno.com/">Deno</a> or Node.js 22 or newer.</p>
-        <ol class="steps">
-          <li>Install it.
-            <div class="cmd"><pre tabindex="0"><code>uv tool install git+https://github.com/toolcallsdev/tapedeck</code></pre></div>
-          </li>
-          <li>Get the settings file, and set <code>TAPEDECK_LIBRARY</code> in it to your music folder.
-            <div class="cmd"><pre tabindex="0"><code>mkdir -p ~/.config/tapedeck
-curl -o ~/.config/tapedeck/env https://raw.githubusercontent.com/toolcallsdev/tapedeck/main/deploy/tapedeck.env.example
-chmod 600 ~/.config/tapedeck/env
-$EDITOR ~/.config/tapedeck/env</code></pre></div>
-          </li>
-          <li>Create your login and start the server.
-            <div class="cmd"><pre tabindex="0"><code>tapedeck token --init
-tapedeck account password owner
-tapedeck serve</code></pre></div>
-          </li>
-          <li>Open <code>http://&lt;your-server&gt;:4540</code>, sign in, and connect Audiobookshelf as above.</li>
-        </ol>
-        <p>Installed it this way before? <code>uv tool upgrade tapedeck</code> brings the newest code. Keep the server on your home network or a VPN such as Tailscale. If you use Docker, wait for the next image.</p>
       </section>
 
       <section id="limits">

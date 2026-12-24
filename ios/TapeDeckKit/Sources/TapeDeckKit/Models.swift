@@ -98,6 +98,17 @@ public struct Track: Codable, Hashable, Sendable {
     }
 
     public var artistLine: String { artists.joined(separator: ", ") }
+
+    /// A row's second line: never empty (design rule: every row has two lines).
+    public var rowSubtitle: String {
+        if !artistLine.isEmpty { return artistLine }
+        switch kind {
+        case .artist: return "Artist"
+        case .album: return "Album"
+        case .playlist: return "Playlist"
+        default: return book.map { $0.show == nil ? "Audiobook" : "Episode" } ?? "Song"
+        }
+    }
 }
 
 public struct Feed: Codable, Sendable {

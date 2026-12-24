@@ -6,7 +6,7 @@ import Foundation
 // `ClientError.aboutBooks` has the words for them.
 extension Client {
     /// Longest a question about a place, or a report of one, may take. The server gives Audiobookshelf 35 seconds.
-    static let placeTimeout: TimeInterval = 45
+    public static let placeTimeout: TimeInterval = 45
 
     public func bookAccount() async throws(ClientError) -> BookAccount {
         try await send(request("GET", "api/audiobookshelf"))
@@ -38,11 +38,11 @@ extension Client {
     }
 
     /// Says where the listener is. When to is `BookPlaces`' decision: this is its `BookEffect.tell`.
-    public func keepPlace(_ report: BookReport) async throws(ClientError) {
+    public func keepPlace(_ report: BookReport, timeout: TimeInterval = placeTimeout) async throws(ClientError) {
         struct Body: Encodable { let at: Double, listened: Double }
         let tenths = { (s: Double) in (s * 10).rounded() / 10 }
         var r = request("POST", "api/books/\(Self.bookID(report.bookID))/place", json: Body(at: tenths(report.at), listened: tenths(report.listened)))
-        r.timeoutInterval = Self.placeTimeout
+        r.timeoutInterval = timeout
         let _: Done = try await send(r)
     }
 

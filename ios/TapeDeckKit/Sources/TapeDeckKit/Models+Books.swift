@@ -183,6 +183,34 @@ public struct BookShelves: Codable, Equatable, Sendable {
     }
 }
 
+/// The newest place known in each book, for the pages that stay open while it is heard on, here or in another app.
+public struct BookMarks: Equatable, Sendable {
+    private var places: [String: BookPlace] = [:]
+
+    public init() {}
+
+    /// `BookEffect.kept`.
+    public mutating func keep(_ place: BookPlace, in book: Book) { places[book.id] = place }
+
+    /// Your Library was loaded. What was kept meanwhile is newer than an answer from before it.
+    public mutating func learn(_ shelves: BookShelves) {
+        for book in shelves.books + shelves.episodes { places[book.id] = on(book).place }
+    }
+
+    public func on(_ book: Book) -> Book {
+        guard let place = places[book.id], place.updated > book.place?.updated ?? 0 else { return book }
+        var book = book
+        book.place = place
+        return book
+    }
+
+    public func on(_ show: Podcast) -> Podcast {
+        var show = show
+        show.episodes = show.episodes.map(on)
+        return show
+    }
+}
+
 /// `GET /api/audiobookshelf`, for the section in Settings.
 public struct BookAccount: Codable, Equatable, Sendable {
     public var state: BookState

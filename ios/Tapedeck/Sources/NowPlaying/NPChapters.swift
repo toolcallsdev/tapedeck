@@ -8,13 +8,15 @@ struct NPChapters: View {
     let book: Book
     let proxy: ScrollViewProxy
     @State private var seen: Set<Int> = []
+    /// The book the list has gone to its chapter for.
+    @State private var opened: String?
 
     var body: some View {
         Group {
             Text("Chapters").font(NP.section).foregroundStyle(.white)
                 .padding(.horizontal, NP.inset).padding(.top, 8).padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
-                .onAppear { show(player.chapterIndex) }
+                .onAppear(perform: open)   // a List calls it each time the heading comes back into view
             ForEach(book.chapters.indices, id: \.self) { i in
                 ChapterRow(book: book, index: i, ink2: NP.secondary)
                     .padding(.leading, NP.inset - 8).padding(.trailing, NP.inset)
@@ -29,6 +31,13 @@ struct NPChapters: View {
         .onChange(of: player.chapterIndex) { was, now in
             if was.map(seen.contains) ?? true { withAnimation { show(now) } }
         }
+        .onChange(of: book.id) { open() }
+    }
+
+    private func open() {
+        guard opened != book.id else { return }
+        opened = book.id
+        show(player.chapterIndex)
     }
 
     private func show(_ chapter: Int?) {

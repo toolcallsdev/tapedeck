@@ -121,6 +121,15 @@ final class Session {
         guard let old = client else { return }
         let playing = told   // `BackroomsLink` forgets it once nobody is signed in
         let places = lastPlaces()
+        // The phone may be locked right after this, and iOS would stop the app before the server has heard of it.
+        let app = UIApplication.shared
+        var background = UIBackgroundTaskIdentifier.invalid
+        let end = { @MainActor in
+            if background != .invalid { app.endBackgroundTask(background) }
+            background = .invalid
+        }
+        background = app.beginBackgroundTask { MainActor.assumeIsolated { end() } }
+        defer { end() }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
         _ = RecentSearches.clear()         // nor what they searched for and heard
@@ -132,7 +141,7 @@ final class Session {
         turnedDown = [:]
         hearts = Hearts()
         await Outbox.app.flush()   // what this account played, while its token still works
-        for place in places { try? await old.keepPlace(place) }
+        for place in places { try? await old.keepPlace(place, timeout: 5) }   // a slow Audiobookshelf may not hold up the logout
         try? await old.logout(playing: playing)   // friends stop seeing this phone's song
         if client == nil { Outbox.app.setAccount(nil, sender: nil) }   // unless someone signed in meanwhile
     }

@@ -54,6 +54,7 @@ struct LibraryArt: View {
 
 /// A list row (`library-1`): 64 pt art, 16 pt title, a 14 pt grey line (with the mint pin for pinned items), 80 pt pitch.
 struct LibraryListRow<Art: View>: View {
+    @Environment(\.dynamicTypeSize) private var type
     let title: String
     let subtitle: String
     var pinned = false
@@ -62,21 +63,25 @@ struct LibraryListRow<Art: View>: View {
     @ViewBuilder var art: () -> Art
 
     var body: some View {
+        // At the largest text sizes one line cuts off what a row says, so it grows.
+        let large = type.isAccessibilitySize
         HStack(spacing: 12) {
             art().frame(width: DS.libraryArt, height: DS.libraryArt)
                 .overlay { if busy { busyOverlay } }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(DS.rowTitle).foregroundStyle(DS.text).lineLimit(1)
+                Text(title).font(DS.rowTitle).foregroundStyle(DS.text).lineLimit(large ? nil : 1)
                 HStack(spacing: 5) {
                     if pinned { Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(DS.accent).rotationEffect(.degrees(45)) }
                     if failed { Image(systemName: "exclamationmark.circle.fill").font(.system(size: 12)).foregroundStyle(DS.danger) }
-                    Text(subtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1)
+                    Text(subtitle).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(large ? nil : 1)
                 }
             }
+            .multilineTextAlignment(.leading)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, DS.inset)
-        .frame(height: DS.libraryPitch)
+        .padding(.vertical, large ? 8 : 0)
+        .frame(minHeight: DS.libraryPitch, maxHeight: large ? nil : DS.libraryPitch)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }

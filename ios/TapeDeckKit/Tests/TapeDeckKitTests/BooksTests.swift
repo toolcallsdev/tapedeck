@@ -84,6 +84,45 @@ final class BooksTests: XCTestCase {
         XCTAssertEqual(s.books.count, 1)
     }
 
+    /// A page stays open while a book is heard on: it shows the newest place, its own or a later one.
+    func testAPageThatStaysOpenShowsTheNewestPlaces() {
+        let place = { (at: Double, updated: Double) in BookPlace(at: at, updated: updated) }
+        let book = Book(id: "b1", title: "Alice", duration: 6000, place: place(100, 10))
+        var newest = BookMarks()
+        XCTAssertEqual(newest.on(book), book)
+        newest.keep(place(3000, 20), in: book)
+        XCTAssertEqual(newest.on(book).facts, "50 min left")
+        XCTAssertEqual(newest.on(Book(id: "b2", title: "B")).place, nil)
+        // A page loaded after another app went on.
+        XCTAssertEqual(newest.on(Book(id: "b1", title: "Alice", duration: 6000, place: place(200, 30))).start, 200)
+        // Your Library was loaded again: from before what was heard here, then from after another app went on.
+        newest.learn(BookShelves(books: [Book(id: "b1", title: "Alice", place: place(100, 10))]))
+        XCTAssertEqual(newest.on(book).start, 3000)
+        newest.learn(BookShelves(books: [Book(id: "b1", title: "Alice", place: place(4000, 40))]))
+        XCTAssertEqual(newest.on(book).start, 4000)
+    }
+
+    func testAnOpenShowGoesOnWithTheEpisodeHeardLast() {
+        let names = ["c", "b", "a"].map { Book(id: "s.\($0)", title: $0, show: ShowName(id: "s", title: "S"), duration: 75) }
+        let show = Podcast(id: "s", title: "S", episodes: names)
+        var newest = BookMarks()
+        XCTAssertEqual(newest.on(show).next?.title, "c")
+        newest.keep(BookPlace(at: 30, updated: 5), in: names[2])
+        XCTAssertEqual(newest.on(show).next?.title, "a")
+        // Finished: not from its start again.
+        newest.keep(BookPlace(at: 75, finished: true, updated: 6), in: names[2])
+        newest.keep(BookPlace(at: 75, finished: true, updated: 7), in: names[0])
+        XCTAssertEqual(newest.on(show).next?.title, "b")
+    }
+
+    /// The row in Now Playing's list, of a book without an author.
+    func testABookIsNoSongInARow() {
+        XCTAssertEqual(Track(book: Book(id: "b", title: "B")).rowSubtitle, "Audiobook")
+        XCTAssertEqual(Track(book: Book(id: "s.e", title: "E", show: ShowName(id: "s", title: "S"))).rowSubtitle, "Episode")
+        XCTAssertEqual(Track(book: Book(id: "b", title: "B", author: "Lewis Carroll")).rowSubtitle, "Lewis Carroll")
+        XCTAssertEqual(Track(title: "X", videoId: "x").rowSubtitle, "Song")
+    }
+
     // MARK: Calls
 
     func testConnectingSendsThePasswordOnceAndTheAddressOnlyWhenChosen() async throws {
@@ -134,6 +173,9 @@ final class BooksTests: XCTestCase {
         let r = try sent()
         XCTAssertEqual([r.method, r.path], ["POST", "/api/books/s-1.e_2/place"])
         XCTAssertEqual(r.body, ["at": 103.5, "listened": 3.5])
+        // On the way out it may not hold up what comes after it.
+        try await client.keepPlace(report, timeout: 5)
+        XCTAssertEqual(StubProtocol.seen.map(\.timeoutInterval), [45, 5])
     }
 
     func testABooksSoundIsOnThisServer() {

@@ -8,7 +8,8 @@ private final class Deck {
     var now = Date(timeIntervalSince1970: 1_800_000_000)
 
     /// The server: the place it has, and what it answers.
-    var at: Double? = 100
+    var at: Double? = 100 { didSet { updated = now } }
+    private var updated = Date(timeIntervalSince1970: 1)
     var finished = false
     /// What it says to a question, and to a report, instead of an answer.
     var no: ClientError?
@@ -17,6 +18,8 @@ private final class Deck {
     var posts: [Double] = []
     /// Reports and answers on their way while these are held.
     var slow = false, late = false
+    /// It takes a report, but the connection drops before it can say so.
+    var mute = false
     var reports: [BookReport] = []
     var answers: [(ask: BookAsk, said: Result<Book, ClientError>)] = []
 
@@ -28,10 +31,10 @@ private final class Deck {
     private var position = 0.0
     private var landing = false
 
-    static let off = ClientError.status(502)
+    static let off = ClientError.status(502), gone = ClientError.network("The network connection was lost.")
 
     func book(_ id: String = "b1") -> Book {
-        Book(id: id, title: "Alice", author: "Lewis Carroll", duration: 9000, place: at.map { BookPlace(at: $0, finished: finished, updated: 1) },
+        Book(id: id, title: "Alice", author: "Lewis Carroll", duration: 9000, place: at.map { BookPlace(at: $0, finished: finished, updated: updated.timeIntervalSince1970) },
              files: [BookFile(start: 0, duration: 9000)])
     }
 
@@ -66,10 +69,11 @@ private final class Deck {
 
     /// The server hears a report. `taken`: false refuses it, whatever it says to others.
     func arrive(_ report: BookReport, taken: Bool? = nil) {
-        let error = taken == false ? Self.off : taken == true ? nil : refuses
+        var error = taken == false ? Self.off : taken == true ? nil : refuses
         if error == nil {
             at = report.at
             posts.append(report.at)
+            if mute { error = Self.gone }
         }
         run(places.said(report, error.map { .failure($0) } ?? .success(()), now: now))
     }
@@ -197,6 +201,13 @@ final class BookPlacesTests: XCTestCase {
         d.wait()
         XCTAssertEqual(d.at, 5000)
         XCTAssertEqual(d.posts, [])
+        // Nor does it come back when they started the book over there.
+        let e = Deck.playing()
+        e.refuses = Deck.off
+        e.song()
+        (e.refuses, e.at) = (nil, nil)
+        e.choose()
+        XCTAssertEqual(e.places.at, 0)
     }
 
     func testAChapterPressedOnAPausedBookWinsOverThePlaceAnotherAppWentOnTo() {
@@ -459,7 +470,142 @@ final class BookPlacesTests: XCTestCase {
         }
     }
 
+    /// They come back to a book at once, and its place is still on its way: the answer to the press is from before it.
+    func testABookOpenedAgainWhileItsPlaceIsOnItsWayGoesOnFromHere() {
+        for arrivesFirst in [false, true] {
+            let d = Deck.playing()
+            d.slow = true
+            d.seek(4000)
+            d.song()
+            let press = d.places.press(), old = d.book()
+            XCTAssertEqual(old.place?.at, 100)
+            d.slow = false
+            if arrivesFirst { d.arrive(d.reports.removeFirst()) }
+            XCTAssertTrue(d.places.fetched(old, from: nil, press: press, now: d.now))
+            d.open(old)
+            XCTAssertEqual(d.places.at, 4000)
+            if !arrivesFirst { d.arrive(d.reports.removeFirst()) }
+            XCTAssertEqual(d.asked, 1)
+            XCTAssertEqual(d.places.at, 4000)
+            d.listen(16)
+            XCTAssertGreaterThan(d.at!, 4000)
+        }
+    }
+
+    func testAnotherAppsPlaceStillWinsWhenABookIsOpenedAgainDuringAReport() {
+        let d = Deck.playing()
+        d.slow = true
+        d.seek(4000)
+        d.song()
+        d.choose()
+        d.slow = false
+        d.arrive(d.reports.removeFirst(), taken: false)
+        XCTAssertEqual(d.places.at, 4000)
+        d.pause()
+        d.at = 5000
+        d.play()
+        XCTAssertEqual(d.places.at, 5000)
+    }
+
+    func testAChapterPressedWhileThePlaceIsOnItsWayPlays() {
+        let d = Deck.playing()
+        d.slow = true
+        d.seek(4000)
+        d.song()
+        d.choose(from: 60)
+        XCTAssertEqual(d.places.at, 60)
+        d.slow = false
+        d.at = 5000   // also when another app went on
+        d.arrive(d.reports.removeFirst(), taken: false)
+        XCTAssertEqual(d.places.at, 60)
+        d.listen(16)
+        XCTAssertEqual(d.at, 75)
+    }
+
+    /// The place that waited went out between the press and its answer.
+    func testABookOpenedAgainWhileItsPlaceIsSentAgainGoesOnFromHere() {
+        let d = Deck.playing()
+        d.refuses = Deck.off
+        d.seek(4000)
+        d.song()
+        d.refuses = nil
+        let press = d.places.press(), old = d.book()
+        d.wait()
+        XCTAssertEqual(d.at, 4000)
+        XCTAssertTrue(d.places.fetched(old, from: nil, press: press, now: d.now))
+        d.open(old)
+        XCTAssertEqual(d.places.at, 4000)
+    }
+
     // MARK: Places the server did not take
+
+    /// Into a tunnel: the server took 115, but its answer was lost, and the sound went on from what was loaded.
+    private func inATunnel() -> Deck {
+        let d = Deck.playing()
+        d.mute = true
+        d.listen(11)
+        XCTAssertEqual(d.at, 115)
+        (d.mute, d.refuses, d.no) = (false, Deck.gone, Deck.gone)
+        d.listen(200)
+        XCTAssertEqual(d.at, 115)
+        return d
+    }
+
+    func testAPlaceTheServerTookWithoutAnAnswerIsNotAnotherApps() {
+        // Paused, and played again with the connection back.
+        var d = inATunnel()
+        d.pause()
+        (d.refuses, d.no) = (nil, nil)
+        d.play()
+        XCTAssertGreaterThan(d.places.at, 300)
+        d.listen(16)
+        XCTAssertGreaterThan(d.at!, 300)
+        // The place that waits is sent again.
+        d = inATunnel()
+        d.song()
+        (d.refuses, d.no) = (nil, nil)
+        d.wait()
+        XCTAssertGreaterThan(d.at!, 300)
+        // Chosen from its page.
+        d = inATunnel()
+        d.song()
+        (d.refuses, d.no) = (nil, nil)
+        d.choose()
+        XCTAssertGreaterThan(d.places.at, 300)
+    }
+
+    /// Some place told in vain is near every second heard in the tunnel, so the second alone does not say whose it is.
+    func testAnotherAppsPlaceNearOneToldInVainIsStillItsOwn() {
+        for later in [600.0, 86_400] {
+            let d = inATunnel()
+            d.pause()
+            (d.refuses, d.no) = (nil, nil)
+            d.now += later
+            d.at = 190
+            d.play()
+            XCTAssertEqual(d.places.at, 190)
+        }
+        // Nor does one from before the last place the server took count.
+        let d = Deck.playing()
+        d.mute = true
+        d.seek(200)
+        d.mute = false
+        d.seek(300)
+        d.pause()
+        d.at = 200
+        d.play()
+        XCTAssertEqual(d.places.at, 200)
+    }
+
+    func testAnotherAppsNewerPlaceShowsWhenTheOneThatWaitsGivesWay() {
+        let d = Deck.playing()
+        d.refuses = Deck.off
+        d.song()
+        XCTAssertEqual(d.kept.last?.at, 105)
+        (d.refuses, d.at) = (nil, 5000)
+        d.wait()
+        XCTAssertEqual(d.kept.last?.at, 5000)
+    }
 
     func testAPlaceTheServerDidNotTakeIsSentAgainUnlessAnotherAppWentOnSince() {
         for (there, sent) in [(100.0, [105.0]), (180, [])] {

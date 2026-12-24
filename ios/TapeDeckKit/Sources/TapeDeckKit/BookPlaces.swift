@@ -37,6 +37,8 @@ public struct BookReport: Equatable, Sendable {
     fileprivate let n: Int
     /// Whether another app has gone on was not known: it is only told after asking.
     public fileprivate(set) var unsure = false
+    /// When it went out.
+    fileprivate var sent = Date.distantPast
 }
 
 /// A question to the server: where is the listener in this book (`Client.book`)?
@@ -89,6 +91,8 @@ public struct BookPlaces: Sendable {
         var told: Double
         /// The last report it took.
         var taken = 0
+        /// Reports since that one which got no answer: the server may have taken them all the same.
+        var lost: [BookReport] = []
         /// Where it goes on when it is opened: where it was left here, or what was chosen.
         var here: Double?
         /// When the server gave us the place, for the Play that is about to happen.
@@ -129,6 +133,8 @@ public struct BookPlaces: Sendable {
     private var others = 0
     private var turns = 0
     private var presses = 0
+    /// The books that had a report under way at the last press or since: the answer to it may be from before that report.
+    private var toldSince: Set<String> = []
     /// They were told that Audiobookshelf signed them out.
     private var saidSignedOut = false
 
@@ -163,6 +169,7 @@ public struct BookPlaces: Sendable {
     /// Someone pressed Play on a book, and the server is asked for it. Another press, or another name, makes this one too late.
     public mutating func press() -> Int {
         presses += 1
+        toldSince = Set(telling.map(\.bookID))
         return presses
     }
 
@@ -171,10 +178,16 @@ public struct BookPlaces: Sendable {
         guard press == presses, !book.files.isEmpty else { return false }
         let there = book.place?.at ?? 0
         var k = known[book.id] ?? Known(told: there)
+        if toldSince.contains(book.id) {
+            // It goes on from here, and `open` asks once the report is over. A chapter that was pressed plays whatever the answer.
+            if let from { (k.here, k.fetched) = (from, now) }
+            known[book.id] = k
+            return true
+        }
         k.here = from ?? book.start
         if let u = unsent, u.bookID == book.id {
             // The last place here never reached the server. Unless another app has gone on since, it is the newest one.
-            if abs(there - k.told) >= Self.same { unsent = nil } else if from == nil { k.here = u.at }
+            if !isOurs(book.place ?? BookPlace(at: 0), in: k) { unsent = nil } else if from == nil { k.here = u.at }
         }
         k.told = there
         k.fetched = now
@@ -383,13 +396,21 @@ public struct BookPlaces: Sendable {
         check = nil
         timeline.hold(false)
         if isPlaying { sure = (now, timeline.moves) }
-        if !moved, let place, !place.finished, abs(place.at - (known[book.id]?.told ?? 0)) >= Self.same {
+        if !moved, let place, !place.finished, !isOurs(place, in: known[book.id]) {
             if unsent?.bookID == book.id { unsent = nil }
             known[book.id]?.told = place.at
             return seek(to: place.at, now: now)
         }
         // What was not told meanwhile. While it plays the next report says it.
         return moved || !isPlaying ? run(timeline.flush(), of: book, now: now) : []
+    }
+
+    /// The place the server has is the last one it took from here, or one it took without us hearing of it. That one has to be from the
+    /// time it was sent, too: in a long outage a place was told every 15 seconds, and another app's could be near any of them.
+    private func isOurs(_ place: BookPlace, in k: Known?) -> Bool {
+        abs(place.at - (k?.told ?? 0)) < Self.same || (k?.lost ?? []).contains {
+            abs(place.at - $0.at) < Self.same && abs(place.updated - $0.sent.timeIntervalSince1970) < Self.tooLate
+        }
     }
 
     // MARK: Telling
@@ -417,13 +438,16 @@ public struct BookPlaces: Sendable {
             unsent = nil
         }
         let place = BookEffect.kept(book, BookPlace(at: at, finished: at >= book.duration - 1, updated: now.timeIntervalSince1970))
-        guard unsure else { return [place, tell(report)] }
+        guard unsure else { return [place, tell(report, now: now)] }
         unsent = report
         return [place] + sendAgain(now: now)   // which asks first
     }
 
-    private mutating func tell(_ report: BookReport) -> BookEffect {
+    private mutating func tell(_ report: BookReport, now: Date) -> BookEffect {
+        var report = report
+        report.sent = now
         telling.append(report)
+        toldSince.insert(report.bookID)
         sends += 1
         return .tell(report)
     }
@@ -447,6 +471,7 @@ public struct BookPlaces: Sendable {
         if var k = known[report.bookID] {
             k.told = report.at
             k.taken = max(k.taken, report.n)
+            k.lost.removeAll { $0.n <= report.n }
             known[report.bookID] = k
         }
         // Two were under way, and the older one was refused.
@@ -457,6 +482,11 @@ public struct BookPlaces: Sendable {
     private mutating func refused(_ report: BookReport, _ error: ClientError) -> [BookEffect] {
         // The book is gone, or a newer place was taken.
         if error == .notFound || (known[report.bookID]?.taken ?? 0) > report.n { return [] }
+        // The connection dropped, or Audiobookshelf did not answer the server in time.
+        switch error {
+        case .network, .status(502): known[report.bookID]?.lost.append(report)
+        default: break
+        }
         var waits = report
         if let u = unsent, u.bookID == report.bookID {
             // Of two that were not taken the newer one waits, with the listening of both.
@@ -494,10 +524,10 @@ public struct BookPlaces: Sendable {
         switch result {
         case .success(let there):
             unsent = nil
-            // Another app has gone on since: its place is the newer one.
-            if let place = there.place, abs(place.at - (known[report.bookID]?.told ?? 0)) >= Self.same { return [] }
+            // Another app has gone on since: its place is the newer one, and shows instead of this one.
+            if let place = there.place, !isOurs(place, in: known[report.bookID]) { return [.kept(there, place)] }
             report.unsure = false
-            return [tell(report)]
+            return [tell(report, now: now)]
         case .failure(.notFound):
             unsent = nil
             return []

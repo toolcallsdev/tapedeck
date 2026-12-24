@@ -533,6 +533,7 @@ final class Player {
     /// Another Audiobookshelf name, or none: the book that is open was the first one's. Nothing is told.
     func leaveBooks() {
         run(places.leaveAccount())
+        BookStore.shared.forgetPlaces()
         queue.removeBook()
     }
 
@@ -821,6 +822,8 @@ final class Player {
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // Only a book's sound answers 409: Audiobookshelf's sign-in ended. The server's words for it name a page this app has not.
+            if code == 409 { return (ClientError.status(409).aboutBooks, true) }
             return (code < 400 ? nil : TransportRules.errorMessage(status: code, body: data), true)
         } catch let error as URLError where error.code == .timedOut {
             let alive = (try? await client.health()) != nil

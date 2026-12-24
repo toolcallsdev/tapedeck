@@ -8,7 +8,7 @@ struct BookPage: View {
 
     var body: some View {
         BrowseDetail(look: .tinted, fadeFrom: 288, cover: { $0.cover }, title: { $0.title }, load: { try await $0.book(id) },
-                     trailing: { _, _ in EmptyView() }, content: { book, top in BookBody(book: book, top: top) })
+                     trailing: { _, _ in EmptyView() }, content: { book, top in BookBody(book: BookStore.shared.marks.on(book), top: top) })
     }
 }
 
@@ -50,7 +50,7 @@ struct PodcastPage: View {
 
     var body: some View {
         BrowseDetail(look: .tinted, fadeFrom: 288, cover: { $0.cover }, title: { $0.title }, load: { try await $0.podcast(id) },
-                     trailing: { _, _ in EmptyView() }, content: { show, top in PodcastBody(show: show, top: top) })
+                     trailing: { _, _ in EmptyView() }, content: { show, top in PodcastBody(show: BookStore.shared.marks.on(show), top: top) })
     }
 }
 

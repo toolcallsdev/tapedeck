@@ -421,7 +421,7 @@ final class BackroomsLink {
                     publisher = ActivityPublisher()
                     retryAt = ProcessInfo.processInfo.systemUptime + 15
                     Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(15.5))
+                        try? await Task.sleep(for: .seconds(15.5), clock: .suspending)   // the clock of `retryAt`
                         self?.report()
                     }
                 }

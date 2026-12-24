@@ -3502,7 +3502,7 @@ impl App {
                             let _ = old.keep_place(&id, at, listened).await;
                         }
                         if let Some(song) = stopped {
-                            let _ = old.social_now(Some(song)).await;
+                            let _ = old.social_now(song).await;
                         }
                         // A host who signs out ends the jam now, instead of leaving the guests waiting for them.
                         if let Some(id) = jam {

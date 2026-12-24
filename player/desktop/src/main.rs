@@ -835,7 +835,7 @@ fn art_client() -> &'static reqwest::Client {
 }
 
 fn now(app: &App) -> nowplaying::Now<'_> {
-    let book = app.current_track().and_then(|t| t.book.as_ref()).map(|b| nowplaying::Reading { line: app.book_line(b), rate: f64::from(app.play_rate()) });
+    let book = app.current_track().and_then(|t| t.book.as_ref()).map(|b| nowplaying::Reading { line: app.book_line(b), chapter: app.book_chapter(b), rate: f64::from(app.play_rate()) });
     nowplaying::Now { track: app.current_track(), playing: app.audio_playing(), position: app.position(), duration: app.audio_duration(), book }
 }
 

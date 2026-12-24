@@ -251,10 +251,14 @@ impl App {
         self.books.player.book()
     }
 
+    /// The chapter that plays, when this book does.
+    pub fn book_chapter(&self, b: &Book) -> Option<String> {
+        self.books.player.chapter().filter(|_| self.books.player.plays(&b.id)).map(|(_, c)| c.title.clone())
+    }
+
     /// What stands under the title while a book plays: its chapter, then who wrote it.
     pub fn book_line(&self, b: &Book) -> String {
-        let chapter = self.books.player.chapter().filter(|_| self.books.player.plays(&b.id)).map(|(_, c)| c.title.clone());
-        [chapter, b.author.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")
+        [self.book_chapter(b), b.author.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")
     }
 
     /// What "the end of this …" is for the sleep timer.

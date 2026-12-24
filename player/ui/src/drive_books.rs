@@ -1124,8 +1124,9 @@ fn a_book_is_no_song_to_the_server_or_to_friends() {
     r.say(Message::Like(r.d.app.current_track().unwrap().clone()));
     assert!(!palette::items(&r.d.app).contains(&PItem::Queued(0)));
     r.answers();
+    let friends = "POST /api/social/now"; // only that a book plays: nobody sees which (`Listening` in social/listening.py)
     for a in r.asked.lock().unwrap().iter() {
-        assert!(a.contains("/api/books/"), "{a}");
+        assert!(a.contains("/api/books/") || (a.starts_with(friends) && a.contains(r#""now":null"#)), "{a}");
     }
     // A jam plays music: neither starts one with a book, nor a book in one.
     r.say(so(crate::social::Msg::Start));

@@ -86,6 +86,10 @@ impl Book {
     pub fn kind(&self) -> &'static str {
         if self.show.is_some() { "Podcast" } else { "Audiobook" }
     }
+    /// What the server and the Backrooms call its kind.
+    pub fn media(&self) -> &'static str {
+        if self.show.is_some() { "podcast" } else { "book" }
+    }
 }
 
 /// A podcast in a list; its page has the `description` and the `episodes` too, the newest first.

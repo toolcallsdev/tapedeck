@@ -117,6 +117,7 @@ pub struct Now<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
     pub line: String,
+    pub chapter: Option<String>,
     pub rate: f64,
 }
 
@@ -126,7 +127,7 @@ impl Now<'_> {
         self.book.as_ref().map_or_else(|| self.track.map(Track::artist_line).unwrap_or_default(), |b| b.line.clone())
     }
     /// Seconds of it that go by in a second.
-    fn rate(&self) -> f64 {
+    pub fn rate(&self) -> f64 {
         self.book.as_ref().map_or(1.0, |b| b.rate)
     }
     /// The song's length: as decoded, else as listed.
@@ -291,7 +292,7 @@ mod tests {
     #[test]
     fn a_book_shows_its_chapter_and_keeps_its_place() {
         let t = Track::of_book(serde_json::from_value(serde_json::json!({ "id": "b1", "title": "B", "author": "W", "duration": 7200.0, "cover": "/api/books/b1/cover?v=1" })).unwrap());
-        let now = |position, line: &str| Now { track: Some(&t), playing: true, position, duration: Some(7200.0), book: Some(Reading { line: line.into(), rate: 1.5 }) };
+        let now = |position, line: &str| Now { track: Some(&t), playing: true, position, duration: Some(7200.0), book: Some(Reading { line: line.into(), chapter: None, rate: 1.5 }) };
         let (mut np, told) = panel();
         np.sync(&now(100.0, "One \u{b7} W"));
         assert_eq!(np.shown.id.as_deref(), Some("b1"));

@@ -267,17 +267,18 @@ impl App {
     // ------------------------------------------------------------ saying what plays here
 
     /// Tell the server what this device plays when that changes: another song, play, pause, stop or a jump. Between
-    /// those the server counts the position on by itself.
+    /// those the server counts the position on by itself. Nobody here sees a book: the server is told so that a song paused on
+    /// another device does not take its place in the Backrooms.
     pub(crate) fn social_tell(&mut self) -> Task<Message> {
         if !self.social.friends.ready().is_some_and(|f| f.sharing.server) {
             return Task::none();
         }
         let playing = self.audio_playing();
-        let song = self.current_track().filter(|t| t.video_id.is_some()).cloned();
-        let id = song.as_ref().and_then(|t| t.video_id.clone()).unwrap_or_default();
-        let at = self.position();
+        let track = self.current_track().filter(|t| t.play_id().is_some()).cloned();
+        let id = track.as_ref().and_then(|t| t.play_id()).unwrap_or_default().to_owned();
+        let (at, rate) = (self.position(), f64::from(self.play_rate()));
         if let Some((was, was_playing, from, when)) = &self.social.told {
-            let expected = if *was_playing { from + when.elapsed().as_secs_f64() } else { *from };
+            let expected = if *was_playing { from + when.elapsed().as_secs_f64() * rate } else { *from };
             if *was == id && *was_playing == playing && (at - expected).abs() < 3.0 {
                 return Task::none();
             }
@@ -286,15 +287,19 @@ impl App {
         }
         self.social.told = Some((id, playing, at, Instant::now()));
         let length = self.duration();
-        let body = song.map(|t| {
-            json!({ "video_id": t.video_id, "title": t.title, "artist": t.artist_line(), "album": t.album, "cover": t.cover,
-                    "position_ms": (at * 1000.0) as i64, "duration_ms": (length * 1000.0) as i64, "paused": !playing })
-        });
+        let said = |paused: bool| {
+            let (position, duration) = ((at * 1000.0) as i64, (length * 1000.0) as i64);
+            match track.as_ref().map(|t| (t, &t.book)) {
+                None => json!({ "now": null }),
+                Some((_, Some(b))) => json!({ "now": null, "book": { "media": b.media(), "title": b.title, "author": b.author,
+                    "position_ms": position, "duration_ms": duration, "rate": rate, "paused": paused } }),
+                Some((t, None)) => json!({ "now": { "video_id": t.video_id, "title": t.title, "artist": t.artist_line(), "album": t.album, "cover": t.cover,
+                    "position_ms": position, "duration_ms": duration, "paused": paused } }),
+            }
+        };
         // As paused, not `null`: that would also take down what another device of this person plays.
-        self.social.stopped = body.clone().filter(|_| playing).map(|mut b| {
-            b["paused"] = json!(true);
-            b
-        });
+        self.social.stopped = (track.is_some() && playing).then(|| said(true));
+        let body = said(!playing);
         let c = self.client().clone();
         Task::perform(async move { c.social_now(body).await.ok() }, |_| Message::Ignore)
     }

@@ -113,8 +113,9 @@ public struct Client: Sendable {
         url("api/stream/\(videoId)", token.map { [("t", $0)] } ?? [])
     }
 
-    /// Cover art proxied through the server, sized `px`.
+    /// Cover art proxied through the server, sized `px`. A book's cover comes from the server itself.
     public func coverURL(_ cover: String, px: Int) -> URL {
+        if let book = bookCoverURL(cover, px: px) { return book }
         var q = [("u", cover), ("s", String(px))]
         if let token { q.append(("t", token)) }
         return url("api/cover", q)

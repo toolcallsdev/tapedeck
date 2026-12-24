@@ -4,3 +4,5 @@
 /download/windows-zip https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck-windows-x86_64.zip 302
 /download/linux https://github.com/toolcallsdev/tapedeck/releases/latest/download/Tapedeck-linux-x86_64.tar.gz 302
 /play/* /play 200
+# Google Search Console looks for its file at the .html address, and Pages would redirect that away.
+/googlef74de00f276a5eea.html /googlef74de00f276a5eea 200

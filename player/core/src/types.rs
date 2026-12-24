@@ -34,7 +34,7 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<i64>,
     /// An audiobook or an episode in the queue. It has no `video_id`, so nothing that is for songs (events, Autoplay,
-    /// jams, friends, playlists, the Backrooms) ever takes it.
+    /// jams, friends, playlists) ever takes it.
     #[serde(skip)]
     pub book: Option<Box<crate::books::Book>>,
 }

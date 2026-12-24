@@ -11,11 +11,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tapedeck_core::{
     Client, Track,
-    backrooms::{Change, DeepLink, FollowEvent, FollowStream, Frame, Publisher, video_id},
+    backrooms::{Change, DeepLink, FollowEvent, FollowStream, Frame, Publisher, book_key, video_id},
 };
 use tapedeck_ui::{App, Message, Session, app::BackroomsProfile};
 
@@ -25,13 +25,64 @@ fn http_client() -> reqwest::Result<Http> {
 
 struct Snapshot {
     id: String,
+    /// "book" or "podcast". A song has none.
+    media: Option<&'static str>,
     title: String,
     artist: String,
+    /// A song's album, a book's chapter.
     album: Option<String>,
     position: u64,
     duration: Option<u64>,
+    rate: f64,
     paused: bool,
     at: Instant,
+}
+
+/// How long one answer about what the Backrooms take is good for. What plays is looked at every 10 seconds, so a switch turned
+/// on or off there counts within a minute.
+const ASK_AGAIN: Duration = Duration::from_secs(30);
+
+/// What the Backrooms were told, and what they take.
+#[derive(Default)]
+struct Told {
+    state: Publisher,
+    /// The kinds that anyone there may see, and when that was asked: by the clock on the wall, the other one stands still while
+    /// the computer sleeps.
+    accepts: Option<(Vec<String>, SystemTime)>,
+    /// Something of this app may be up there. A book that nobody may see takes that down, and never another device's song.
+    up: bool,
+}
+
+impl Told {
+    /// Every answer about what plays says what they take. One from before books says nothing.
+    fn hear(&mut self, answer: reqwest::blocking::Response, asked: SystemTime) {
+        if let Ok(v) = answer.json::<Value>()
+            && let Some(kinds) = v["accepts"].as_array()
+        {
+            self.accepts = Some((kinds.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect(), asked));
+        }
+    }
+
+    fn accepted(&self, media: &str) -> Option<bool> {
+        self.accepts.as_ref().map(|(kinds, _)| kinds.iter().any(|k| k == media))
+    }
+
+    /// Whether anyone in the Backrooms may see this kind right now. No answer, or a Backrooms from before books: no.
+    fn takes(&mut self, http: &Http, cred: &Session, media: &str) -> reqwest::Result<bool> {
+        let fresh = self.accepts.as_ref().is_some_and(|(_, at)| at.elapsed().is_ok_and(|age| age < ASK_AGAIN));
+        if !fresh {
+            let asked = SystemTime::now();
+            self.accepts = Some((Vec::new(), asked)); // unless the answer says otherwise
+            if let Ok(answer) = http.get(format!("{}/api/integrations/activity", cred.base)).bearer_auth(&cred.token).send() {
+                if answer.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    answer.error_for_status()?;
+                } else if answer.status().is_success() {
+                    self.hear(answer, asked);
+                }
+            }
+        }
+        Ok(self.accepted(media) == Some(true))
+    }
 }
 
 fn label(s: &str) -> Option<String> {
@@ -57,36 +108,65 @@ fn publish(
     http: &Http,
     cred: &Session,
     local: &Client,
-    state: &mut Publisher,
+    told: &mut Told,
     snap: &Snapshot,
     now: Duration,
     current: impl Fn() -> bool,
 ) -> reqwest::Result<()> {
     let title = label(&snap.title);
-    let private = local.token().and_then(|token| {
-        let url = local.url("api/private/check", &[("video_id", &snap.id)]);
+    // Rules hide music. A book is hidden while sharing is paused, which another app may have done, and that is all the server is asked.
+    let (url, hidden) = match snap.media {
+        None => (local.url("api/private/check", &[("video_id", &snap.id)]), "private"),
+        Some(_) => (local.url("api/backrooms", &[]), "paused"),
+    };
+    let mut private = local.token().and_then(|token| {
         let response = http.get(url).bearer_auth(token).timeout(Duration::from_millis(1200)).send().ok()?;
         if !response.status().is_success() || title.is_none() {
             return None;
         }
-        response.json::<Value>().ok()?["private"].as_bool()
+        response.json::<Value>().ok()?[hidden].as_bool()
     });
+    if let (Some(media), Some(false)) = (snap.media, private) {
+        // Paused, one that is up stays, and one they did not take is not asked about until it plays on.
+        let up = told.state.is_up(&snap.id, snap.position, snap.paused, snap.rate, now);
+        let rests = snap.paused && (up || told.accepted(media) == Some(false));
+        private = Some(!if rests { up } else { told.takes(http, cred, media)? });
+    }
     if !current() {
         return Ok(());
     }
-    match state.observe(&snap.id, snap.position, snap.paused, private, now) {
+    match told.state.observe(&snap.id, snap.position, snap.paused, snap.rate, private, now) {
         Change::None => Ok(()),
-        Change::Clear => delete(http, cred, "activity"),
+        Change::Clear if snap.media.is_some() && !told.up => Ok(()),
+        Change::Clear => {
+            delete(http, cred, "activity")?;
+            told.up = false;
+            Ok(())
+        }
         Change::Publish => {
-            let elapsed = if snap.paused { 0 } else { snap.at.elapsed().as_millis() as u64 };
+            let elapsed = if snap.paused { 0 } else { (snap.at.elapsed().as_millis() as f64 * snap.rate) as u64 };
             let pos = (snap.position + elapsed).min(snap.duration.unwrap_or(i32::MAX as u64));
-            http.put(format!("{}/api/integrations/activity", cred.base))
-                .bearer_auth(&cred.token)
-                .json(&json!({"kind":"listening", "itemId":snap.id, "title":title,
-                    "subtitle":label(&snap.artist), "detail":snap.album.as_deref().and_then(label),
-                    "positionMs":pos, "durationMs":snap.duration, "paused":snap.paused}))
-                .send()?
-                .error_for_status()?;
+            let mut body = json!({"kind":"listening", "title":title,
+                "subtitle":label(&snap.artist), "detail":snap.album.as_deref().and_then(label),
+                "positionMs":pos, "durationMs":snap.duration, "paused":snap.paused});
+            match snap.media {
+                None => body["itemId"] = json!(snap.id),
+                Some(media) => body["media"] = json!(media), // and nothing of its id, which is of a private library
+            }
+            told.up = true;
+            let asked = SystemTime::now();
+            let sent = http.put(format!("{}/api/integrations/activity", cred.base)).bearer_auth(&cred.token).json(&body).send();
+            let answer = sent.and_then(|r| r.error_for_status()).inspect_err(|_| {
+                if snap.media.is_some() {
+                    told.accepts = Some((Vec::new(), asked)); // not sent again before they answer
+                }
+            })?;
+            told.hear(answer, asked);
+            if snap.media.is_some_and(|media| told.accepted(media) == Some(false)) {
+                // Turned off meanwhile: they kept nothing of it, nor of what was up before.
+                told.state = Publisher::default();
+                told.up = false;
+            }
             Ok(())
         }
     }
@@ -158,7 +238,7 @@ impl Writer {
         let done = quit::register(tx.clone());
         let handle = std::thread::spawn(move || {
             let Ok(http) = http_client() else { return };
-            let mut state = Publisher::default();
+            let mut told = Told::default();
             while let Ok((seq, snap)) = rx.recv() {
                 if seq == 0 {
                     let _ = delete(&http, &cred, "activity");
@@ -166,18 +246,19 @@ impl Writer {
                     let _ = done.send(());
                     break;
                 }
+                told.up |= snap.as_ref().is_some_and(|s| s.media.is_none());
                 let current = || latest.load(Ordering::Acquire) == seq;
                 if !current() {
                     continue;
                 }
                 let sent = if let Some(snap) = snap {
-                    publish(&http, &cred, &client, &mut state, &snap, snap.at.duration_since(start), current)
+                    publish(&http, &cred, &client, &mut told, &snap, snap.at.duration_since(start), current)
                 } else {
-                    state = Publisher::default();
-                    delete(&http, &cred, "activity")
+                    told.state = Publisher::default();
+                    if told.up { delete(&http, &cred, "activity").map(|()| told.up = false) } else { Ok(()) }
                 };
                 if let Err(e) = sent {
-                    state = Publisher::default();
+                    told.state = Publisher::default();
                     if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED) {
                         ended.store(true, Ordering::Release);
                     }
@@ -194,7 +275,13 @@ impl Writer {
 
     fn sync(&mut self, now: &Now<'_>, following: bool) {
         let track = now.track.filter(|_| !following && !self.connection.paused);
-        let Some((t, id)) = track.and_then(|t| Some((t, t.video_id.as_deref()?))).filter(|(_, id)| video_id(id)) else {
+        let media = track.and_then(|t| t.book.as_ref()).map(|b| b.media());
+        let chapter = now.book.as_ref().filter(|_| media == Some("book")).and_then(|b| b.chapter.clone());
+        let what = |t: &Track| match &t.book {
+            Some(b) => Some(book_key(&b.id, chapter.as_deref())),
+            None => t.video_id.clone().filter(|id| video_id(id)),
+        };
+        let Some((t, id)) = track.and_then(|t| Some((t, what(t)?))) else {
             if self.active {
                 self.observed = Publisher::default();
                 self.send(None);
@@ -205,10 +292,10 @@ impl Writer {
         let at = Instant::now();
         let duration = now.duration.or_else(|| t.duration.map(f64::from)).map(millis).filter(|s| *s > 0);
         let position = millis(now.position).min(duration.unwrap_or(i32::MAX as u64));
-        let paused = !now.playing;
-        // Local rules can also change on another client. Re-check without
+        let (paused, rate) = (!now.playing, now.rate());
+        // Local rules can also change on another client, and what the Backrooms take. Re-check without
         // republishing an unchanged public song.
-        if self.observed.observe(id, position, paused, Some(false), at.duration_since(self.start)) == Change::None
+        if self.observed.observe(&id, position, paused, rate, Some(false), at.duration_since(self.start)) == Change::None
             && self.checked.is_some_and(|last| last.elapsed() < Duration::from_secs(10))
         {
             return;
@@ -216,12 +303,14 @@ impl Writer {
         self.active = true;
         self.checked = Some(at);
         self.send(Some(Snapshot {
-            id: id.into(),
+            id,
+            media,
             title: t.title.clone(),
             artist: t.artist_line(),
-            album: t.album.clone(),
+            album: if media.is_some() { chapter } else { t.album.clone() },
             position,
             duration,
+            rate,
             paused,
             at,
         }));
@@ -1795,19 +1884,21 @@ mod tests {
         let client = Client::new(&origin, Some("local-only".into())).unwrap();
         let cred = Session { base: origin, token: "scoped".into() };
         let http = http_client().unwrap();
-        let mut state = Publisher::default();
+        let mut told = Told::default();
         for (title, id) in [("public", "dQw4w9WgXcQ"), ("hidden", "dQw4w9WgXcQ"), ("unverified", "M7lc1UVf-VE")] {
             let snap = Snapshot {
                 id: id.into(),
+                media: None,
                 title: title.into(),
                 artist: "artist".into(),
                 album: None,
                 position: 42000,
                 duration: Some(180000),
+                rate: 1.,
                 paused: false,
                 at: Instant::now(),
             };
-            publish(&http, &cred, &client, &mut state, &snap, Duration::ZERO, || true).unwrap();
+            publish(&http, &cred, &client, &mut told, &snap, Duration::ZERO, || true).unwrap();
         }
         let req = remote.join().unwrap();
         assert!(req[0].starts_with("GET /api/private/check?video_id=dQw4w9WgXcQ "));
@@ -1819,5 +1910,294 @@ mod tests {
             assert!(!req[i].contains("artist"));
         }
         assert!(!req.join("").contains("hidden") && !req.join("").contains("unverified"));
+    }
+
+    /// The Backrooms' side of what plays, and the signed-in server's answers beside it. `takes`: the kinds that anyone may see.
+    #[derive(Default)]
+    struct Room {
+        takes: Vec<&'static str>,
+        /// From before books.
+        old: bool,
+        away: bool,
+        /// Sharing was paused in another app: the signed-in server knows.
+        paused: bool,
+        /// What is up, every request about it, and every body sent.
+        live: Option<Value>,
+        asked: Vec<String>,
+        heard: Vec<Value>,
+    }
+
+    impl Room {
+        fn answer(&mut self, method: &str, path: &str, body: Value) -> Option<(u16, Value)> {
+            if !path.starts_with("/api/integrations/") {
+                return Some((200, json!({"private": false, "paused": self.paused})));
+            }
+            self.asked.push(method.to_owned());
+            if !body.is_null() {
+                self.heard.push(body.clone());
+            }
+            let media = body["media"].as_str().unwrap_or("music").to_owned();
+            if self.away {
+                return None;
+            }
+            match method {
+                "DELETE" => self.live = None,
+                _ if self.old && (method == "GET" || media != "music") => return Some((405, json!({}))),
+                "PUT" => {
+                    let mut fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+                    fields.sort_unstable();
+                    let own = if media == "music" { "itemId" } else { "media" };
+                    let mut wanted = vec![own, "detail", "durationMs", "kind", "paused", "positionMs", "subtitle", "title"];
+                    wanted.sort_unstable();
+                    if fields != wanted {
+                        return Some((400, json!({})));
+                    }
+                    self.live = self.takes.contains(&media.as_str()).then_some(body);
+                }
+                _ => (),
+            }
+            Some((200, if self.old { json!({"ok": true}) } else { json!({"ok": true, "accepts": self.takes}) }))
+        }
+        fn shows(&self) -> Option<&str> {
+            self.live.as_ref()?["title"].as_str()
+        }
+        /// Nothing is up, and these words never came.
+        fn never_heard(&self, words: &str) -> bool {
+            self.live.is_none() && !self.told(words)
+        }
+        fn told(&self, words: &str) -> bool {
+            self.heard.iter().any(|b| b.to_string().contains(words))
+        }
+    }
+
+    type Shared = Arc<std::sync::Mutex<Room>>;
+
+    fn room(takes: &[&'static str]) -> (String, Shared) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let room = Shared::default();
+        room.lock().unwrap().takes = takes.to_vec();
+        let theirs = room.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 0 && !head.ends_with("\r\n\r\n") {}
+                let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                let mut body = vec![0; length.unwrap_or(0)];
+                reader.read_exact(&mut body).unwrap();
+                let mut line = head.split(' ');
+                let (Some(method), Some(path)) = (line.next(), line.next()) else { continue };
+                let answer = theirs.lock().unwrap().answer(method, path, serde_json::from_slice(&body).unwrap_or_default());
+                let Some((status, body)) = answer.map(|(s, b)| (s, b.to_string())) else { continue };
+                write!(socket, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (origin, room)
+    }
+
+    /// What the writer's thread does, one report at a time, with the time that went by in the test's hands.
+    struct Desk {
+        http: Http,
+        cred: Session,
+        client: Client,
+        told: Told,
+        room: Shared,
+        at: u64,
+    }
+
+    impl Desk {
+        fn new(takes: &[&'static str]) -> Self {
+            let (origin, room) = room(takes);
+            let client = Client::new(&origin, Some("local-only".into())).unwrap();
+            let cred = Session { base: origin, token: "scoped".into() };
+            Self { http: http_client().unwrap(), cred, client, told: Told::default(), room, at: 0 }
+        }
+        /// So many seconds later. The answer they had gets as much older.
+        fn later(&mut self, secs: u64) {
+            self.at += secs;
+            if let Some((_, at)) = &mut self.told.accepts {
+                *at -= Duration::from_secs(secs);
+            }
+        }
+        /// `media` "" is a song. The position goes on with the time.
+        fn tell(&mut self, media: &'static str, chapter: &str, paused: bool) {
+            let book = !media.is_empty();
+            let snap = Snapshot {
+                id: if book { book_key("private-library-id", Some(chapter)) } else { "dQw4w9WgXcQ".into() },
+                media: book.then_some(media),
+                title: if book { "The Time Machine" } else { "Never Gonna" }.into(),
+                artist: "H. G. Wells".into(),
+                album: (!chapter.is_empty()).then(|| chapter.into()),
+                position: self.at * 1000,
+                duration: Some(9_000_000),
+                rate: 1.,
+                paused,
+                at: Instant::now(),
+            };
+            self.told.up |= !book;
+            if publish(&self.http, &self.cred, &self.client, &mut self.told, &snap, Duration::from_secs(self.at), || true).is_err() {
+                self.told.state = Publisher::default();
+            }
+        }
+        fn room(&self) -> std::sync::MutexGuard<'_, Room> {
+            self.room.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_book_someone_may_see_goes_up_like_a_song_and_without_its_id() {
+        let mut d = Desk::new(&["music", "book"]);
+        d.tell("book", "Chapter 2", false);
+        {
+            let room = d.room();
+            let mut body = room.live.clone().expect("it is up");
+            assert!(body["positionMs"].as_u64().unwrap() < 1000);
+            body["positionMs"] = json!(0);
+            assert_eq!(
+                body,
+                json!({"kind": "listening", "media": "book", "title": "The Time Machine", "subtitle": "H. G. Wells", "detail": "Chapter 2",
+                       "positionMs": 0, "durationMs": 9_000_000, "paused": false})
+            );
+        }
+        for _ in 0..13 {
+            d.later(10);
+            d.tell("book", "Chapter 2", false);
+        }
+        assert_eq!(d.room().heard.len(), 2, "kept alive every two minutes");
+        d.tell("book", "Chapter 3", false);
+        d.tell("book", "Chapter 3", true);
+        let room = d.room();
+        assert!(room.heard.len() == 4 && room.live.as_ref().unwrap()["paused"] == true && !room.told("private-library-id"));
+    }
+
+    #[test]
+    fn a_title_nobody_may_see_never_leaves_this_app() {
+        // Turned off, only the other kind on, from before books, and no answer.
+        for (takes, old, away) in [(vec!["music"], false, false), (vec!["music", "podcast"], false, false), (vec!["music"], true, false), (vec!["music", "book"], false, true)] {
+            let mut d = Desk::new(&takes);
+            d.room().old = old;
+            d.tell("", "", false);
+            assert_eq!(d.room().shows(), Some("Never Gonna"));
+            d.later(61);
+            d.room().away = away;
+            d.tell("book", "Chapter 2", false);
+            assert!(d.room().live.is_none() || away, "the song before it is over");
+            d.later(10);
+            d.tell("book", "Chapter 3", false);
+            d.tell("book", "Chapter 3", true);
+            assert!(!d.room().told("Time Machine"), "takes {takes:?}, old: {old}, away: {away}");
+        }
+    }
+
+    /// Another device of this person may have put a song up.
+    #[test]
+    fn a_book_nobody_may_see_takes_down_only_what_this_app_put_up() {
+        let mut d = Desk::new(&["music"]);
+        d.tell("book", "One", false);
+        d.tell("book", "Two", true);
+        assert_eq!(d.room().asked, ["GET"]);
+        d.later(3600);
+        d.tell("book", "Two", true);
+        assert_eq!(d.room().asked, ["GET"], "nor is a paused one asked about all day");
+        d.tell("book", "Two", false);
+        assert_eq!(d.room().asked, ["GET", "GET"]);
+    }
+
+    #[test]
+    fn a_switch_counts_within_a_minute_and_an_old_answer_does_not() {
+        let mut d = Desk::new(&["music"]);
+        let minute = |d: &mut Desk| {
+            for _ in 0..5 {
+                d.later(10);
+                d.tell("book", "One", false);
+            }
+        };
+        d.tell("book", "One", false);
+        d.room().takes = vec!["music", "book"];
+        minute(&mut d);
+        assert_eq!(d.room().shows(), Some("The Time Machine"));
+        d.room().takes = vec!["music"];
+        let sent = d.room().heard.len();
+        minute(&mut d);
+        assert!(d.room().live.is_none());
+        assert_eq!(d.room().heard.len(), sent);
+        // Paused for a night. What they said before it is not what they say now.
+        d.room().takes = vec!["music", "book"];
+        minute(&mut d);
+        d.tell("book", "One", true);
+        d.room().takes = vec!["music"];
+        d.later(8 * 3600);
+        d.tell("book", "Two", false);
+        assert!(d.room().never_heard("Two"));
+    }
+
+    /// The one report that crosses the switch: they keep nothing of it, and the next one is not sent.
+    #[test]
+    fn a_no_in_the_answer_to_a_report_counts_at_once() {
+        let mut d = Desk::new(&["music", "book"]);
+        d.tell("book", "One", false);
+        d.room().takes = vec!["music"];
+        d.tell("book", "Two", false);
+        d.tell("book", "Three", false);
+        assert!(d.room().never_heard("Three"));
+        assert_eq!(d.room().asked, ["GET", "PUT", "PUT"]);
+    }
+
+    #[test]
+    fn a_pause_made_in_another_app_hides_a_book_too() {
+        let mut d = Desk::new(&["music", "book"]);
+        d.tell("book", "One", false);
+        d.room().paused = true;
+        d.later(10);
+        d.tell("book", "Two", false);
+        assert!(d.room().never_heard("Two"));
+        d.room().paused = false;
+        d.tell("book", "Two", false);
+        assert_eq!(d.room().shows(), Some("The Time Machine"));
+    }
+
+    /// From the player to the Backrooms: a song, a book, its next chapter, an episode, Pause sharing, Listen Along and the end.
+    #[test]
+    fn the_app_tells_the_books_and_episodes_it_plays() {
+        use crate::nowplaying::Reading;
+        let (origin, room) = room(&["music", "book", "podcast"]);
+        let client = Client::new(&origin, Some("local-only".into())).unwrap();
+        let mut writer = Writer::new(link_at(&origin), client);
+        let of = |v: Value| Track::of_book(serde_json::from_value(v).unwrap());
+        let song = Track { video_id: Some("dQw4w9WgXcQ".into()), title: "Never Gonna".into(), ..Default::default() };
+        let book = of(json!({"id": "b1", "title": "Alice", "author": "Lewis Carroll", "duration": 9000.0}));
+        let episode = of(json!({"id": "s1.e1", "title": "Lighthouses", "author": "Night Signals", "show": {"id": "s1", "title": "Night Signals"}, "duration": 1800.0}));
+        let until = |what: &str, seen: &dyn Fn(&Room) -> bool| {
+            let started = Instant::now();
+            while !seen(&room.lock().unwrap()) {
+                assert!(started.elapsed() < Duration::from_secs(5), "{what}: {:?}", room.lock().unwrap().heard);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let now = |t, chapter: Option<&str>| Now { track: Some(t), playing: true, position: 5., duration: None,
+            book: chapter.map(|c| Reading { line: "a line".into(), chapter: Some(c.into()), rate: 1.5 }) };
+        let is = |r: &Room, title: &str, detail: Value| r.live.as_ref().is_some_and(|l| l["title"] == title && l["detail"] == detail);
+        writer.sync(&now(&song, None), false);
+        until("a song", &|r| is(r, "Never Gonna", Value::Null));
+        writer.sync(&now(&book, Some("One")), false);
+        until("a book", &|r| is(r, "Alice", json!("One")));
+        writer.sync(&now(&book, Some("Two")), false);
+        until("its next chapter", &|r| is(r, "Alice", json!("Two")));
+        writer.sync(&now(&episode, Some("Intro")), false);
+        until("an episode", &|r| is(r, "Lighthouses", Value::Null) && r.live.as_ref().unwrap()["media"] == "podcast");
+        writer.sync(&now(&book, Some("Two")), true);
+        until("Listen Along", &|r| r.live.is_none());
+        writer.sync(&now(&book, Some("Two")), false);
+        until("the book again", &|r| is(r, "Alice", json!("Two")));
+        writer.connection.paused = true;
+        writer.sync(&now(&book, Some("Three")), false);
+        until("Pause sharing", &|r| r.live.is_none());
+        writer.connection.paused = false;
+        writer.sync(&now(&book, Some("Four")), false);
+        until("Resume", &|r| is(r, "Alice", json!("Four")));
+        drop(writer);
+        assert!(room.lock().unwrap().never_heard("Three"), "quitting takes it down");
     }
 }

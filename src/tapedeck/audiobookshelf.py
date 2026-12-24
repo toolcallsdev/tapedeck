@@ -9,8 +9,8 @@ that gave it and is never sent to another: when the address changes, everyone si
 An episode of a podcast plays as a book does: here "book" is either, and the id of an episode is its show's and its own
 with a dot between them.
 
-Books stay out of everything Tapedeck does with music: the listening history, recommendations, friends, the Backrooms
-and AI agents never hear of them.
+Books stay out of everything Tapedeck does with music: the listening history, recommendations, friends on this server and
+AI agents never hear of them. The Backrooms do, once the person has chosen there who may see them (backrooms.py).
 """
 import logging
 import math

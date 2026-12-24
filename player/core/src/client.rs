@@ -688,9 +688,10 @@ impl Client {
         self.social("PUT", "social/settings", Some(json!({ "share_listening": on }))).await
     }
 
-    /// What this device plays, for people on this server (`None`: nothing). The server counts the position on.
-    pub async fn social_now(&self, now: Option<serde_json::Value>) -> Result<serde_json::Value, Error> {
-        self.social("POST", "social/now", Some(json!({ "now": now }))).await
+    /// What this device plays, for people on this server: `{"now": song}`, or `null` for nothing. A book is `{"now": null,
+    /// "book": …}`: nobody sees that, and a server from before it takes it for nothing. The server counts the position on.
+    pub async fn social_now(&self, said: serde_json::Value) -> Result<serde_json::Value, Error> {
+        self.social("POST", "social/now", Some(said)).await
     }
 
     pub async fn people(&self) -> Result<Vec<Person>, Error> {

@@ -273,7 +273,7 @@ function event(track, kind) {
 const PAGE_ID = Math.random();  // two tabs of one browser are two players, and a paused song ends the one its own page had told before
 // Backrooms "Listening to…": the server holds this account's link (the Mac app hands it over), checks privacy,
 // passes on only changes and keeps a playing song alive while this page sleeps. Following someone (Listen
-// Along) or nothing loaded shows nothing.
+// Along) or nothing loaded shows nothing. A book goes as `book`, which the server passes on only if someone may see it there.
 // One report at a time: the server takes them one by one, half a minute each while YouTube Music gives no answer, and six that
 // wait would leave the browser no connection for the music. What changed meanwhile is told after it, as it is by then.
 function reportNow() {
@@ -282,15 +282,16 @@ function reportNow() {
   reportNow.again = false;
   const t = current();
   const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (t && t.duration) || 0;
+  const book = isBook(t) && books.on && audio.src && !handoff.following ? bookNow() : null;
   const now = t && t.video_id && audio.src && !handoff.following ? {
     video_id: t.video_id, title: t.title, artist: artistsOf(t) || null, album: t.album || null,
     cover: t.cover || null,
     position_ms: Math.round((audio.currentTime || 0) * 1000), duration_ms: d ? Math.round(d * 1000) : null, paused: audio.paused,
   } : null;
-  if (!now && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
-  reportNow.said = !!now;
+  if (!now && !book && !reportNow.said) return;  // a page that played nothing has nothing to take back: another device may be playing
+  reportNow.said = !!(now || book);
   reportNow.busy = true;
-  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID } }).catch(() => {}).finally(() => {
+  api("/api/backrooms/now", { method: "POST", body: { now, page: PAGE_ID, ...(book && { book }) } }).catch(() => {}).finally(() => {
     reportNow.busy = false;
     if (reportNow.again) reportNow();
   });
@@ -361,7 +362,7 @@ const books = createBooks({
   audio,
   src: (id, n) => `/api/books/${id}/audio/${n}?t=${encodeURIComponent(TOKEN)}`,
   save: keepPlace,
-  changed: () => { sayWho(current()); updateProgressDisplay(); turnChapter(); },  // the lists stay as they are, and so does the keyboard's place in them
+  changed: () => { sayWho(current()); updateProgressDisplay(); turnChapter(); reportNow(); },  // the lists stay as they are, and so does the keyboard's place in them
   stopHere: () => { if (!SLEEP.endOfSong) return false; sleepNow(); return true; },
 });
 books.speed(Number(saved(SPEED_KEY)) || 1);

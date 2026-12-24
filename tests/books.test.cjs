@@ -158,7 +158,7 @@ function page() {
   const w = { calls: [], answers: {}, toasts: [], loads: [], timers: [] }, audio = { paused: true, error: null };
   const P = { queue: [], i: -1, movedOn: 0 }, B = { on: false, book: null, moves: 0, sought: [], held: [], hold(v) { this.held.push(v); }, seek(s) { this.sought.push(s); }, flush() { w.flushed = (w.flushed || 0) + 1; } };
   const api = (url, opts = {}) => { w.calls.push([opts.method || "GET", url, opts.body]); const a = w.answers[`${opts.method || "GET"} ${url}`]; return typeof a === "function" ? a() : a instanceof Error ? Promise.reject(a) : Promise.resolve(a || {}); };
-  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
+  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, console, audio, P, books: B, api, TOKEN: "t1", PAGE_ID: 1, LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast: (m) => w.toasts.push(m), plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, togglePlay() { w.toggled = true; }, load: (i) => { w.loads.push([P.queue[i].title, P.queue[i].book.at]); B.on = true; B.book = P.queue[i].book; },
     fetch: (url, o) => { w.calls.push(["CLOSE", url, JSON.parse(o.body)]); return Promise.resolve(); }, setTimeout: (fn) => (w.timers.push(fn), w.timers.length), clearTimeout() {} };
   vm.runInNewContext(`${code}\nObject.assign(this, { playBook, catchUp, keepPlace, sendAgain, tellPlace, forgetUnsent, closeBooks, UNSENT });`, box);
@@ -319,6 +319,19 @@ test("a book opened again starts at the place that never got through", async () 
   await box.playBook("b1");
   assert.deepEqual(w.loads.at(-1), ["Alice", 150]);
 });
+test("a place that never got through is over once the book is opened at another app's newer one", async () => {
+  const { w, box, P, B, book, places } = page();
+  w.answers["GET /api/books/b1"] = book(100);
+  await box.playBook("b1");
+  w.answers["POST /api/books/b1/place"] = down;
+  await box.keepPlace(P.queue[0].book, 150, 15, false);
+  Object.assign(B, { on: false, book: null });
+  w.answers["GET /api/books/b1"] = book(200);
+  await box.playBook("b1");
+  assert.deepEqual(w.loads.at(-1), ["Alice", 200]);
+  box.closeBooks();
+  assert.deepEqual(places().filter(([m, at]) => m === "CLOSE" && at === 150), []);
+});
 
 // ---- the real player, queue and place reports together, and another app that goes on with the book meanwhile ----
 const app = readFileSync(path.join(__dirname, "../src/tapedeck/web/app.js"), "utf8");
@@ -338,6 +351,7 @@ function deck() {
       if (s.slow) await s.slow;
       if (!s.takes) throw down();
       s.posts.push(opts.body.at);
+      s.page = opts.body.page;
       s.at = opts.body.at;
       return {};
     }
@@ -347,11 +361,11 @@ function deck() {
   const P = { queue: [], i: -1, movedOn: 0 };
   const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, navigator: {}, console, queueMicrotask, audio, P, api, REPEAT: "off", TOKEN: "t1", LIB: { books: [], episodes: [], shelf: "on" }, jam: { on: false }, handoff: { detach() {}, following: false },
     toast() {}, plainError: (e) => e.message, recordSkip() {}, newChoice: () => () => true, renderLibrary() {}, renderQueue() {}, renderNow() {}, reportNow() {}, setPlayIcon() {}, topUp() {}, updateProgressDisplay() {}, leaveCurrent() {},
-    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { s.at = JSON.parse(o.body).at; return {}; } };
+    current: () => P.queue[P.i] || null, streamUrl: (v) => `song/${v}`, setTimeout: (fn) => (s.timers.push(fn), s.timers.length), clearTimeout() {}, fetch: async (_, o) => { ({ at: s.at, page: s.page } = JSON.parse(o.body)); return {}; } };
   const toggle = app.match(/^const togglePlay = .*$/m)[0];
-  vm.runInNewContext(`${code}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
+  vm.runInNewContext(`${code}\n${app.match(/^const PAGE_ID = .*$/m)[0]}\n${fnOf("load")}\n${fnOf("removeFromQueue")}\n${fnOf("resumeStopped")}\n${fnOf("playAgain")}\nconst SLEEP = { at: 0 };\n${toggle}
     const books = createBooks({ audio, src: (id, n) => "book/" + id, save: keepPlace, changed() {} });
-    Object.assign(this, { books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, lastPlaces: typeof lastPlaces === "function" ? lastPlaces : () => books.leave(), load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
+    Object.assign(this, { PAGE_ID, books, playBook, togglePlay, resumeStopped, sendAgain, closeBooks, lastPlaces: typeof lastPlaces === "function" ? lastPlaces : () => books.leave(), load, UNSENT, leaveAccount: typeof leaveAccount === "function" ? leaveAccount : forgetUnsent });`, box);
   const settle = async () => { for (let k = 0; k < 8; k++) await later(); };
   const listen = async (secs) => { for (let k = 0; k < secs * 4 && !audio.paused; k++) { audio.t += 0.25; fire("timeupdate"); } await settle(); };
   const wait = async () => { const all = s.timers.splice(0); all.forEach((fn) => fn()); await settle(); };  // the 20 seconds are over
@@ -597,4 +611,84 @@ test("signing out sends a place that waits, unless nobody could say whether anot
     await box.lastPlaces();
     assert.equal(s.at, known ? 105 : 5000);
   }
+});
+test("a place says which page it comes from, as reportNow does: only that page's word keeps its book up in the Backrooms", async () => {
+  const { s, box, audio, settle, listen } = await playing();
+  audio.pause();
+  await settle();
+  assert.equal(s.page, box.PAGE_ID);
+  s.page = null;
+  box.togglePlay();
+  await settle();
+  await listen(3);
+  box.closeBooks();
+  assert.equal(s.page, box.PAGE_ID);
+});
+
+// ---- what the server hears of a book for the Backrooms, from the real player and its listeners ----
+const block = (from, to) => { const at = app.indexOf(from); assert.ok(at >= 0, from); return app.slice(at, app.indexOf(to, at) + to.length); };
+function reporting(more = {}) {
+  const told = [], { audio, fire } = (() => { const on = {}; const f = (name) => (on[name] || []).forEach((fn) => fn()); return { fire: f, audio: { paused: true, error: null, currentTime: 0, duration: 60, playbackRate: 1, defaultPlaybackRate: 1, seeking: false,
+    addEventListener: (name, fn) => { (on[name] = on[name] || []).push(fn); }, set src(v) { this.is = v; this.currentTime = 0; this.paused = true; }, get src() { return this.is; },
+    play() { this.paused = false; f("playing"); return Promise.resolve(); }, pause() { if (!this.paused) { this.paused = true; f("pause"); } } } }; })();
+  const P = { queue: [], i: 0, sentPlay: true }, nothing = () => {};
+  const box = { document: { addEventListener() {}, querySelectorAll: () => [] }, localStorage: { setItem() {} }, console, audio, P, TOKEN: "t1", handoff: { following: false }, jam: { on: false, pausedOutside() {} }, SLEEP: {},
+    current: () => P.queue[P.i] || null, artistsOf: (t) => (t.artists || []).join(", "), sayWho: nothing, updateProgressDisplay: nothing, setPlayIcon: nothing, syncPosition: nothing, event: nothing, sleepNow: nothing,
+    api: async (url, { body }) => { if (url === "/api/backrooms/now") told.push(JSON.parse(JSON.stringify(body))); return {}; }, ...more };
+  vm.runInNewContext(`${code}\nturnChapter = keepPlace = () => {};\n${app.match(/^const PAGE_ID = .*$/m)[0]}\n${fnOf("reportNow")}\n${block("const books = createBooks({", "\n});")}
+    ${block('audio.addEventListener("playing"', "\n});")}\n${app.match(/^audio\.addEventListener\("pause".*reportNow.*$/m)[0]}\n${app.match(/^audio\.addEventListener\("seeked", reportNow\);$/m)[0]}
+    Object.assign(this, { books, bookTrack, reportNow, setSpeed });`, box);
+  const settle = async () => { for (let k = 0; k < 4; k++) await later(); };
+  const open = (b) => { P.queue = [box.bookTrack(b)]; box.books.open(P.queue[0].book, false); audio.play(); fire("loadedmetadata"); };
+  return { told, audio, fire, box, P, settle, open };
+}
+const SHELF = () => ({ ...BOOK(), title: "Alice", author: "Lewis Carroll", narrator: "Someone", show: null, at: 50 });
+
+test("play, the next chapter, a jump, another speed and a pause are told, without the book's id", async () => {
+  const { told, audio, fire, box, settle, open } = reporting();
+  open(SHELF());
+  await settle();
+  const { page, ...first } = told[0];
+  assert.deepEqual(first, { now: null, book: { media: "book", title: "Alice", author: "Lewis Carroll", chapter: "One", position_ms: 50000, duration_ms: 250000, rate: 1, paused: false } });
+  assert.equal(typeof page, "number");
+  box.books.seek(99.5);
+  fire("loadedmetadata"); fire("seeked"); await settle();
+  assert.deepEqual([told.at(-1).book.chapter, told.at(-1).book.position_ms], ["Two", 99500]);
+  audio.currentTime += 1; fire("timeupdate"); await settle();  // it plays on into the next one
+  assert.equal(told.at(-1).book.chapter, "Three");
+  box.setSpeed(1.5); await settle();
+  assert.equal(told.at(-1).book.rate, 1.5);
+  audio.pause(); await settle();
+  assert.equal(told.at(-1).book.paused, true);
+  assert.ok(!JSON.stringify(told).includes("b1") && !JSON.stringify(told).includes("Someone"));
+});
+test("an episode is told with its show and no chapter", async () => {
+  const { told, settle, open } = reporting();
+  open({ ...SHELF(), title: "Lighthouses", author: "Night Signals", show: { id: "s1", title: "Night Signals" } });
+  await settle();
+  assert.deepEqual([told[0].book.media, told[0].book.title, told[0].book.author, told[0].book.chapter], ["podcast", "Lighthouses", "Night Signals", null]);
+});
+test("a song after a book is told as a song, and nothing as nothing", async () => {
+  const { told, audio, box, P, settle, open } = reporting();
+  open(SHELF()); await settle();
+  box.books.leave();
+  P.queue = [{ video_id: "aaaaaaaaaaa", title: "S" }];
+  audio.src = "/api/stream/aaaaaaaaaaa"; audio.play(); await settle();
+  assert.deepEqual([told.at(-1).now.title, "book" in told.at(-1)], ["S", false]);
+  P.queue = []; box.reportNow(); await settle();
+  assert.deepEqual([told.at(-1).now, "book" in told.at(-1)], [null, false]);
+});
+test("a book that is taken away is told as nothing, once", async () => {
+  const { told, audio, box, P, settle, open } = reporting();
+  open(SHELF()); await settle();
+  P.queue = []; box.books.leave(); audio.pause(); await settle();
+  assert.deepEqual([told.at(-1).now, "book" in told.at(-1)], [null, false]);
+  const n = told.length;
+  box.reportNow(); await settle();
+  assert.equal(told.length, n);
+});
+test("while they listen along with someone no book is told", async () => {
+  const { told, settle, open } = reporting({ handoff: { following: true } });
+  open(SHELF()); await settle();
+  assert.deepEqual(told, []);
 });

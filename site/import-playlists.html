@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Move Spotify, Apple and YouTube Music playlists | tapedeck</title>
+<meta name="description" content="Move playlists from Spotify, Apple Music or YouTube Music to a player on your own computer. Paste a link, or bring your whole library from an account export. Free.">
+<link rel="canonical" href="https://gettapedeck.pages.dev/import-playlists">
+<meta property="og:title" content="Move Spotify, Apple and YouTube Music playlists">
+<meta property="og:description" content="Move playlists from Spotify, Apple Music or YouTube Music to a player on your own computer. Paste a link, or bring your whole library from an account export. Free.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://gettapedeck.pages.dev/import-playlists">
+<meta property="og:site_name" content="tapedeck">
+<meta property="og:image" content="https://gettapedeck.pages.dev/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The tapedeck Mac app on its Home page, under the caption: your music, ad-free.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.png">
+<meta name="theme-color" content="#000000">
+<link rel="preload" href="/assets/fonts/geist-bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/assets/fonts/geist-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/guide.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+      <nav class="nav" aria-label="Main">
+        <a href="/#download">Download</a>
+        <a class="hide-sm" href="/#first">Setup</a>
+        <a class="hide-sm" href="/self-hosted-youtube-music">Server</a>
+        <a href="https://github.com/toolcallsdev/tapedeck">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div class="wrap">
+        <h1>Move your playlists to your own player.</h1>
+        <p class="lead">Paste a playlist link from Spotify, Apple Music or YouTube Music and tapedeck rebuilds it on your computer, in the same order. For everything at once, use the export each service gives you.</p>
+        <div class="row"><a class="btn mint" href="#link">One playlist</a><a class="btn line" href="#library">Your whole library</a></div>
+      </div>
+      <div class="shot"><figure><img src="/assets/app/import.webp" width="1440" height="720" fetchpriority="high" alt="The Bring your library page: a place to drop an export, and the steps for Spotify, Apple Music and YouTube Music"></figure></div>
+    </div>
+    <p class="caption">Bring your library, in the web app. The desktop app has it too.</p>
+
+    <article class="text">
+<section id="link">
+        <h2>One playlist, by its link</h2>
+        <ol class="steps">
+          <li>Make sure the playlist can be seen by others.
+            <ul>
+              <li><strong>Spotify:</strong> open the playlist, select <kbd>⋯</kbd>, then <kbd>Make public</kbd>.</li>
+              <li><strong>YouTube Music:</strong> open the playlist, select the pencil, and set its privacy to Public or Unlisted.</li>
+              <li><strong>Apple Music:</strong> on iPhone, touch and hold the playlist and tap <kbd>Share Playlist</kbd>. On a Mac, select it, click <kbd>More</kbd>, then <kbd>Share</kbd>, then <kbd>Copy Link</kbd>.</li>
+            </ul>
+          </li>
+          <li>In tapedeck, press <kbd>+</kbd> beside Your Library and choose <kbd>Import from a link</kbd>.</li>
+          <li>Paste the link and press <kbd>Import</kbd>. The playlist fills in while you watch.</li>
+        </ol>
+        <p>Songs from Spotify and Apple Music are matched to the same song on YouTube Music. If there is no good match, tapedeck leaves the song out and lists it for you.</p>
+        <p class="note"><strong>Two limits.</strong> Spotify's public page shows only the first 100 songs of a playlist. One link brings in up to 1,000 songs. For more, use an export.</p>
+      </section>
+
+      <section id="library">
+        <h2>Your whole library, from an export</h2>
+        <p>An export has all your playlists, whatever their length, your liked songs and the artists you follow. Ask for it, wait for the email, then press <kbd>+</kbd>, choose <kbd>Bring your library</kbd> and drop the zip there. You don't have to unpack it.</p>
+
+        <h3>Spotify</h3>
+        <ol>
+          <li>Open your <a href="https://www.spotify.com/account/privacy/">Spotify privacy settings</a>.</li>
+          <li>Under <kbd>Download your data</kbd>, tick <kbd>Account data</kbd>. Tick <kbd>Extended streaming history</kbd> too if you want your past plays counted in your Wrapped.</li>
+          <li>Spotify emails you a link. It can take up to 5 days.</li>
+        </ol>
+
+        <h3>Apple Music</h3>
+        <ol>
+          <li>Fastest, on a Mac: in the Music app choose <kbd>File</kbd> &gt; <kbd>Library</kbd> &gt; <kbd>Export Library</kbd>, and drop the <code>Library.xml</code> file into tapedeck.</li>
+          <li>Without a Mac: on <a href="https://privacy.apple.com/">Apple's Data and Privacy page</a>, ask for a copy of your data and pick <kbd>Apple Media Services information</kbd>. It can take up to 7 days.</li>
+        </ol>
+
+        <h3>YouTube Music</h3>
+        <ol>
+          <li>Open <a href="https://takeout.google.com/">Google Takeout</a>, click <kbd>Deselect all</kbd>, then tick <kbd>YouTube and YouTube Music</kbd>.</li>
+          <li>Under <kbd>All YouTube data included</kbd>, keep music library, playlists and subscriptions. Untick videos to keep the file small.</li>
+          <li>Google emails you a link. It can take hours or days.</li>
+        </ol>
+      </section>
+
+      <section id="after">
+        <h2>After the move</h2>
+        <ul>
+          <li>You get a list of the songs that weren't found on YouTube Music.</li>
+          <li>Importing the same export again adds only what is new.</li>
+          <li>Nothing changes in your old account.</li>
+          <li>To keep the songs as files, open the playlist's menu and choose <kbd>Download all</kbd>. They can go <a href="/youtube-music-to-navidrome">straight into Navidrome</a>.</li>
+        </ul>
+      </section>
+
+      <section id="limits">
+        <h2>What can't come over</h2>
+        <ul>
+          <li>Liked Songs, by link. They are private to your account. Copy them to a public playlist, or use the export.</li>
+          <li>Play history from Apple Music and YouTube Music. Only Spotify's is read.</li>
+          <li>Songs that aren't on YouTube Music.</li>
+          <li>Later changes. An import is a copy, not a sync.</li>
+        </ul>
+        <p>You need tapedeck first: <a href="/#download">download the app</a> or <a href="/self-hosted-youtube-music">run it with Docker</a>. It is not affiliated with Spotify, Apple, Google or YouTube.</p>
+      </section>
+    </article>
+  </main>
+
+  <section class="more" aria-labelledby="more">
+    <div class="wrap">
+      <h2 id="more">More guides</h2>
+      <ul>
+        <li><a href="/self-hosted-youtube-music"><b>Self-hosted YouTube Music</b><span>The server in Docker, from the first command to your phone.</span></a></li>
+        <li><a href="/youtube-music-to-navidrome"><b>YouTube Music into Navidrome</b><span>Save songs as tagged files in the folder Navidrome reads.</span></a></li>
+        <li><a href="/self-hosted-spotify-alternative"><b>A Spotify alternative you run</b><span>What you get, what you give up, and how to start.</span></a></li>
+        <li><a href="/audiobookshelf-with-music"><b>Audiobookshelf beside your music</b><span>Audiobooks, podcasts and songs in one player.</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <div>
+        <a class="brand" href="/"><img src="/assets/icon.png" alt="" width="28" height="28">tapedeck</a>
+        <p>tapedeck is free and open source.</p>
+      </div>
+      <nav aria-label="Get started">
+        <h3>Get started</h3>
+        <ul><li><a href="/#download">Download</a></li><li><a href="/#first">Opening it the first time</a></li><li><a href="/#iphone-setup">iPhone setup</a></li><li><a href="/#chromebook">Chromebook setup</a></li></ul>
+      </nav>
+      <nav aria-label="Guides">
+        <h3>Guides</h3>
+        <ul><li><a href="/self-hosted-youtube-music">Self-hosted YouTube Music</a></li><li><a href="/youtube-music-to-navidrome">YouTube Music to Navidrome</a></li><li><a href="/self-hosted-spotify-alternative">Spotify alternative</a></li><li><a href="/import-playlists">Move your playlists</a></li><li><a href="/audiobookshelf-with-music">Audiobookshelf and music</a></li></ul>
+      </nav>
+      <nav aria-label="Run a server">
+        <h3>Run a server</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck#docker">Docker</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/docs/api.md">API docs</a></li><li><a href="https://github.com/toolcallsdev/tapedeck#connect-an-ai-agent-mcp">Connect an AI agent</a></li></ul>
+      </nav>
+      <nav aria-label="Project">
+        <h3>Project</h3>
+        <ul><li><a href="https://github.com/toolcallsdev/tapedeck">GitHub</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/releases">All releases</a></li><li><a href="https://github.com/toolcallsdev/tapedeck/blob/main/LICENSE">Licence</a></li><li><a href="/assets/licences.txt">Third-party licences</a></li></ul>
+      </nav>
+    </div>
+  </footer>
+
+<script src="/assets/guide.js" defer></script>
+</body>
+</html>

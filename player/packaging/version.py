@@ -25,8 +25,8 @@ PLACES = {
 }
 
 
-# Written by `set` but not checked: it names an image people can pull, so between releases it is the last one's.
-ALSO_SET = {"README.md": rf"ghcr\.io/toolcallsdev/tapedeck:{NUMBER}"}
+# Written by `set` but not checked: they name an image people can pull, so between releases it is the last one's.
+ALSO_SET = dict.fromkeys(("README.md", "site/self-hosted-youtube-music.html"), rf"ghcr\.io/toolcallsdev/tapedeck:{NUMBER}")
 
 
 def found(repo: Path, name: str) -> list[re.Match]:

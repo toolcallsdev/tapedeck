@@ -158,7 +158,7 @@ async function playBook(id, from = null) {
     if (waits(b) && Math.abs(b.told - UNSENT.b.told) < 2) {
       UNSENT.b = b;
       if (from == null) b.at = UNSENT.at < b.duration - 1 ? UNSENT.at : 0;
-    }
+    } else if (waits(b)) UNSENT.b = null;  // another app has: it is the older one now
     recordSkip();
     Object.assign(P, { endedAt: 0, queue: [bookTrack(b)], from: b.show ? b.show.title : b.title, auto: new Set(), order: null, playWhenFetched: false });
     load(0, true);

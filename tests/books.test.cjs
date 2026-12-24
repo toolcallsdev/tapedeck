@@ -319,6 +319,19 @@ test("a book opened again starts at the place that never got through", async () 
   await box.playBook("b1");
   assert.deepEqual(w.loads.at(-1), ["Alice", 150]);
 });
+test("a place that never got through is over once the book is opened at another app's newer one", async () => {
+  const { w, box, P, B, book, places } = page();
+  w.answers["GET /api/books/b1"] = book(100);
+  await box.playBook("b1");
+  w.answers["POST /api/books/b1/place"] = down;
+  await box.keepPlace(P.queue[0].book, 150, 15, false);
+  Object.assign(B, { on: false, book: null });
+  w.answers["GET /api/books/b1"] = book(200);
+  await box.playBook("b1");
+  assert.deepEqual(w.loads.at(-1), ["Alice", 200]);
+  box.closeBooks();
+  assert.deepEqual(places().filter(([m, at]) => m === "CLOSE" && at === 150), []);
+});
 
 // ---- the real player, queue and place reports together, and another app that goes on with the book meanwhile ----
 const app = readFileSync(path.join(__dirname, "../src/tapedeck/web/app.js"), "utf8");

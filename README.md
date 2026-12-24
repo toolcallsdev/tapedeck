@@ -72,11 +72,13 @@ Free, open source and self-hosted. No Google, Spotify or Apple account.
   </tr>
 </table>
 
-Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [What's new in 0.6.2](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.2)
+Bring your music with you: paste a public YouTube Music, Spotify or Apple Music playlist link, or import a full library or Spotify history export. [How to move each one](https://gettapedeck.pages.dev/import-playlists). [What's new in 0.6.2](https://github.com/toolcallsdev/tapedeck/releases/tag/v0.6.2)
 
 Audiobooks and podcasts come from your own [Audiobookshelf](https://www.audiobookshelf.org/) server, 2.26 or newer. Connect it under **Settings › Audiobooks and podcasts**, on the iPhone under **Account › System**. Your place in a book is the same here and in Audiobookshelf's own app, and books stay out of your listening history, your recommendations and what AI agents see. Friends see them only in the Backrooms, and only if you turn that on there.
 
 On any phone, open your server's address in Safari or Chrome and add it to your Home Screen. To listen away from home, use [Tailscale](https://tailscale.com/); the Mac app walks you through it.
+
+**Guides:** [YouTube Music on a home server with Docker](https://gettapedeck.pages.dev/self-hosted-youtube-music) · [the desktop app, and who it isn't for](https://gettapedeck.pages.dev/youtube-music-desktop-app) · [YouTube Music into Navidrome](https://gettapedeck.pages.dev/youtube-music-to-navidrome) · [Tapedeck as a Spotify alternative](https://gettapedeck.pages.dev/self-hosted-spotify-alternative) · [listening together](https://gettapedeck.pages.dev/listen-together) · [Audiobookshelf beside your music](https://gettapedeck.pages.dev/audiobookshelf-with-music)
 
 ## Get Tapedeck
 
@@ -208,7 +210,9 @@ One thing to know: so that YouTube Music's own shelves fit your taste without an
 
 ## Connect an AI agent (MCP)
 
-Tapedeck serves [Model Context Protocol](https://modelcontextprotocol.io/) over Streamable HTTP at `/mcp`. Agents receive the privacy-filtered view.
+Tapedeck is also an MCP server for YouTube Music. Claude and other AI agents can search the catalog, find similar songs and save music to your library. No tool starts playback. [The guide](https://gettapedeck.pages.dev/youtube-music-mcp) says what an agent can and can't see.
+
+It serves [Model Context Protocol](https://modelcontextprotocol.io/) over Streamable HTTP at `/mcp`. Agents receive the privacy-filtered view.
 
 ```sh
 tapedeck token --show agent

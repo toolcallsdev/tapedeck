@@ -1009,7 +1009,7 @@ fn decode_track(
     let open = || match &source {
         Source::Song(s) => loop {
             let opened = open_format(s.rewind_view());
-            // Also when it opened: an MP3 whose length was being counted then has none.
+            // Also when it opened: an MP3 whose first bytes couldn't be looked at was opened as an MP4, without a length.
             if !s.shared().interrupt.swap(false, Ordering::Relaxed) {
                 break opened.map(|f| (f, None));
             }

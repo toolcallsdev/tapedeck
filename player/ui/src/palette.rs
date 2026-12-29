@@ -405,12 +405,10 @@ pub fn import_link(q: &str) -> Option<(Source, String)> {
     let (host, path) = after("https://").or_else(|| after("http://")).unwrap_or(q).split_once('/').unwrap_or_default();
     let host = host.to_ascii_lowercase();
     if ["youtube.com", "music.youtube.com", "www.youtube.com", "m.youtube.com"].contains(&host.as_str()) {
-        // The id ends at `#`, `&` or `/`, as `youtube_link` reads it: `list=` or `list=#x` has none.
-        let id = |v: &str| Some(v.split(['?', '&', '#', '/']).next()?.to_owned()).filter(|v| v.len() >= 2);
-        if let Some(list) = path.strip_prefix("browse/VL").and_then(id) {
+        if let Some(list) = path.strip_prefix("browse/VL").and_then(list_id) {
             return Some((Source::YouTube, format!("https://music.youtube.com/playlist?list={list}")));
         }
-        path.strip_prefix("playlist?")?.split('&').find_map(|p| p.strip_prefix("list=").and_then(id))?;
+        path.strip_prefix("playlist?")?.split(['?', '#']).next()?.split('&').find_map(|p| p.strip_prefix("list=").and_then(list_id))?;
         return Some((Source::YouTube, format!("https://{host}/{path}")));
     }
     let spotify = q
@@ -429,8 +427,15 @@ pub fn import_link(q: &str) -> Option<(Source, String)> {
     // The name between the kind and the id is optional, and the country may be in upper case.
     let mut seg = path.split(['?', '#']).next()?.split('/');
     let (cc, kind, first) = (seg.next()?, seg.next()?, seg.next()?);
-    let ok = cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) && matches!(kind, "playlist" | "album") && !first.is_empty();
-    ok.then(|| (Source::Apple, format!("https://{host}/{path}")))
+    let small = kind.to_ascii_lowercase();
+    let ok = cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) && matches!(small.as_str(), "playlist" | "album") && !first.is_empty();
+    ok.then(|| (Source::Apple, format!("https://{host}/{cc}/{small}{}", &path[cc.len() + 1 + kind.len()..])))
+}
+
+/// The id a playlist link has at `v`, which ends at `#`, `&` or `/`: `list=` or `list=#x` has none.
+fn list_id(v: &str) -> Option<String> {
+    let id = v.split(['?', '&', '#', '/']).next()?;
+    (id.len() >= 2 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| id.to_owned())
 }
 
 /// A pasted Spotify link (`open.spotify.com/...` or `spotify:...`), trimmed.
@@ -486,18 +491,22 @@ impl YtLink {
 pub fn youtube_link(q: &str) -> Option<YtLink> {
     let q = q.trim();
     let seg = |s: &str| s.split(['?', '&', '#', '/']).next().unwrap_or("").to_owned();
-    if q.contains("youtube.com/") || q.contains("youtu.be/") {
+    let small = q.to_ascii_lowercase(); // a host may have capitals, an id means them
+    if small.contains("youtube.com/") || small.contains("youtu.be/") {
         let param = |name: &str| {
             q.split(['?', '&']).skip(1).find_map(|p| p.strip_prefix(name)).map(seg).filter(|v| !v.is_empty())
         };
         if let Some(v) = param("v=") {
             return Some(YtLink::Song(v));
         }
-        if let Some(rest) = q.split("youtu.be/").nth(1) {
-            return Some(YtLink::Song(seg(rest))).filter(|l| !l.id().is_empty());
+        if let Some(at) = small.find("youtu.be/") {
+            return Some(YtLink::Song(seg(&q[at + "youtu.be/".len()..]))).filter(|l| !l.id().is_empty());
         }
         if let Some(rest) = q.split("/browse/").nth(1) {
-            return bare_id(&seg(rest));
+            return match rest.strip_prefix("VL") {
+                Some(list) => list_id(list).map(YtLink::Playlist),
+                None => bare_id(&seg(rest)),
+            };
         }
         if let Some(rest) = q.split("/channel/").nth(1) {
             return Some(YtLink::Artist(seg(rest))).filter(|l| !l.id().is_empty());
@@ -570,6 +579,9 @@ mod tests {
             youtube_link("UCabcdefghijklmnopqrstuv"),
             Some(YtLink::Artist("UCabcdefghijklmnopqrstuv".into()))
         );
+        assert_eq!(youtube_link("https://music.youtube.com/browse/VLPL1234567"), Some(YtLink::Playlist("PL1234567".into())));
+        assert_eq!(youtube_link("YouTu.be/dQw4w9WgXcQ?si=abc"), song("dQw4w9WgXcQ"));
+        assert_eq!(youtube_link("Music.YouTube.com/playlist?list=PLabC"), Some(YtLink::Playlist("PLabC".into())));
         // Words and other links still search.
         assert_eq!(youtube_link("don toliver"), None);
         assert_eq!(youtube_link("beyonceeeee"), None);
@@ -596,9 +608,11 @@ mod tests {
         assert_eq!(sent("HTTP://YouTube.com/playlist?list=PLabC").as_deref(), Some("https://youtube.com/playlist?list=PLabC"));
         assert_eq!(sent("https://music.youtube.com/browse/VLPLabC?si=q").as_deref(), Some("https://music.youtube.com/playlist?list=PLabC"));
         assert_eq!(sent("music.apple.com/gb/album/currents/1440838039").as_deref(), Some("https://music.apple.com/gb/album/currents/1440838039"));
+        assert_eq!(sent("Music.Apple.com/US/Album/Currents/1440838039?l=en").as_deref(), Some("https://music.apple.com/US/album/Currents/1440838039?l=en"));
         assert_eq!(src("open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"), Some(Source::Spotify));
         for other in ["notyoutube.com/playlist?list=PLabc", "https://a.example/youtube.com/playlist?list=PLabc", "https://a.example/?music.apple.com/us/album/x/1",
-            "music.youtube.com/browse/VL", "music.youtube.com/browse/MPREb_x1", "youtube.com", "ftp://youtube.com/playlist?list=PLabc"] {
+            "music.youtube.com/browse/VL", "music.youtube.com/browse/VL..", "music.youtube.com/playlist?list=é",
+            "music.youtube.com/playlist?a=1#b&list=PLabc", "music.youtube.com/browse/MPREb_x1", "youtube.com", "ftp://youtube.com/playlist?list=PLabc"] {
             assert_eq!(import_link(other), None, "{other}");
         }
         // Songs, other pages and words are not playlists.

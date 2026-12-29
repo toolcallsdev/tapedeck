@@ -1769,7 +1769,7 @@ def _youtube_bytes(rt, vid: str, start: int, end: int) -> bytes:
                 data = r.content if status == 206 else b""
             finally:
                 r.close()
-        except (requests.ConnectionError, requests.Timeout):
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
             if attempt:
                 raise
             continue

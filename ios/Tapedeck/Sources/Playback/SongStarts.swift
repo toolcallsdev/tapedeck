@@ -179,6 +179,8 @@ private final class StartListener: @unchecked Sendable {
         var again: UInt16?
         /// `listener` has been open.
         var wasOpen = false
+        /// `reopen` is closing `listener`.
+        var reopening = false
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let secret = UUID().uuidString
@@ -210,6 +212,7 @@ private final class StartListener: @unchecked Sendable {
     func reopen() {
         let old = state.withLock { s in
             s.port = nil
+            s.reopening = s.listener != nil
             return s.listener
         }
         if let old { old.cancel() } else { openIfNeeded() }
@@ -226,7 +229,7 @@ private final class StartListener: @unchecked Sendable {
         parameters.acceptLocalOnly = true
         guard let new = try? NWListener(using: parameters) else { return }
         let first = state.withLock { s in
-            guard s.listener == nil else { return false }   // the other thread was quicker
+            guard s.listener == nil, !s.files.isEmpty else { return false }   // the other thread was quicker, or cleared everything
             s.listener = new
             s.wasOpen = false
             return true
@@ -245,10 +248,11 @@ private final class StartListener: @unchecked Sendable {
             case .failed, .cancelled:   // iOS took its socket, or `reopen` closed it, or its port wasn't free
                 let openAgain = self.state.withLock { s in
                     guard s.listener === new else { return false }   // `clear` has forgotten it
-                    let wasOpen = s.wasOpen
+                    let comesBack = now == .cancelled || s.wasOpen || s.reopening
                     s.listener = nil
                     s.port = nil
-                    if now == .cancelled || wasOpen { return true }
+                    s.reopening = false
+                    if comesBack { return true }
                     s.again = nil   // someone else has that port by now: any other will do, but if that fails too, leave it
                     return again != nil
                 }

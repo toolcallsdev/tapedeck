@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 from starlette.testclient import TestClient
 
 from tapedeck import hls, server, service
@@ -258,6 +259,25 @@ def test_what_isnt_there(client):
 
 def test_a_refused_address_is_looked_up_once_more(client, youtube):
     youtube["status"] = [403]
+    assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 200
+    assert youtube["fresh"].count(True) == 1
+
+
+def test_a_line_that_breaks_in_the_middle_is_tried_once_more(client, youtube, monkeypatch):
+    class Broken(Upstream):
+        @property
+        def content(self):
+            raise requests.exceptions.ChunkedEncodingError("broke off")
+
+        @content.setter
+        def content(self, _):
+            pass
+    good, calls = server._http_get, []
+
+    def get(url, headers=None, **kw):
+        calls.append(1)
+        return Broken(headers, 206, BLOCKS, False) if len(calls) == 1 else good(url, headers=headers, **kw)
+    monkeypatch.setattr(server, "_http_get", get)
     assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 200
     assert youtube["fresh"].count(True) == 1
 

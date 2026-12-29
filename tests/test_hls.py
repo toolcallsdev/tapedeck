@@ -93,6 +93,21 @@ def test_a_file_that_cant_be_cut_up_says_so(data, tmp_path):
         hls.from_youtube(lambda a, b: data[a:b])
 
 
+def test_damaged_tables_are_neither_followed_nor_believed(tmp_path):
+    """Found by fuzzing: a frame of 2 GB was read into memory, and a table that ends too soon raised struct.error."""
+    plain = PLAIN.read_bytes()
+    at = plain.index(b"stsz") + 12  # the first frame's size; before it the count
+    path = tmp_path / "x.m4a"
+    for damage in ((at + 4, b"\x7f\xff\xff\xff"), (at, b"\xff\xff\xff\xff"), (at, b"\x00\x10\x00\x00")):
+        path.write_bytes(plain[:damage[0]] + damage[1] + plain[damage[0] + 4:])
+        with pytest.raises(hls.Unsplittable):
+            hls.from_file(path)
+    index = BLOCKS.index(b"sidx") + 28
+    cut = BLOCKS[:index - 2] + b"\xff\xff" + BLOCKS[index:]  # more blocks in the index than there are
+    with pytest.raises(hls.Unsplittable):
+        hls.from_youtube(lambda a, b: cut[:600][a:b] if a == 0 else cut[a:b])
+
+
 def test_two_who_want_the_same_wait_for_one_read():
     shelf, reads = hls.Shelf(2), []
 

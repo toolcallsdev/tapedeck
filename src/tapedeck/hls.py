@@ -5,23 +5,37 @@ it plays the first one: 12 s of silence on a 0.49 Mbps line (AVPlayer behind a t
 same song as HLS: 1 s). The playlist tells the player where everything is, so it asks for the first two seconds and plays.
 """
 import math
+import os
 import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from itertools import pairwise
 
 PIECE = 2.0             # seconds of sound in a piece
 HEAD_BYTES = 16 * 1024  # YouTube's header and index: about 1 KB, and 12 bytes more for every ten seconds
 MOOV_MAX = 32 * 1024 * 1024
+FRAMES_MAX = 2_000_000  # twelve hours of sound
 BLOCKS_KEPT = 48        # of YouTube's blocks, about 160 KB each
 SONGS_KEPT = 200
 
 
 class Unsplittable(ValueError):
     """This file isn't laid out in a way that can be cut up; the player gets it whole."""
+
+
+def _readable(fn: Callable) -> Callable:
+    """A damaged file sends a reader past its end or to a table that isn't there: then it is Unsplittable."""
+    @wraps(fn)
+    def read(*args):
+        try:
+            return fn(*args)
+        except (struct.error, IndexError, OverflowError) as e:
+            raise Unsplittable(f"damaged: {e}") from e
+    return read
 
 
 def _u32(d: bytes, i: int) -> int:
@@ -152,7 +166,7 @@ def _block_samples(block: bytes) -> tuple[list[tuple[int, int]], int, int]:
         flags, count, i = _u32(block, i) & 0xFFFFFF, _u32(block, i + 4), i + 8
         i += 4 * bool(flags & 1) + 4 * bool(flags & 4)
         step = 4 * sum(bool(flags & bit) for bit in (0x100, 0x200, 0x400, 0x800))
-        if i + step * count > len(block):
+        if count > FRAMES_MAX or i + step * count > len(block):
             raise Unsplittable("a block's table is cut off")
         for _ in range(count):
             ticks = _u32(block, i) if flags & 0x100 else usual
@@ -162,6 +176,7 @@ def _block_samples(block: bytes) -> tuple[list[tuple[int, int]], int, int]:
     return samples, at, _find(block, "mdat")[0]
 
 
+@_readable
 def from_youtube(read: Callable[[int, int], bytes]) -> Song:
     """`read(start, end)`: those bytes of YouTube's file (`end` is not in it). Now its header, its index and its first
     block are read, which the first pieces come from; another block is when a piece of it is asked for."""
@@ -188,6 +203,7 @@ def from_youtube(read: Callable[[int, int], bytes]) -> Song:
         lengths += [(min(b * frame, ticks) - a * frame) / rate for a, b in pairwise(shares)]
         offset, i = offset + size, i + 12
 
+    @_readable
     def piece(n: int) -> bytes:
         k = bisect_right(starts, n) - 1
         offset, size, shares = blocks[k]
@@ -214,6 +230,8 @@ def _file_samples(d: bytes) -> list[tuple[int, int, int]]:
 
     s = table("stsz")
     same, count = _u32(d, s + 4), _u32(d, s + 8)
+    if count > FRAMES_MAX:
+        raise Unsplittable("more frames than a song has")
     sizes = [same] * count if same else list(struct.unpack_from(f">{count}I", d, s + 12))
     s = table("stts")
     ticks: list[int] = []
@@ -231,11 +249,10 @@ def _file_samples(d: bytes) -> list[tuple[int, int, int]]:
     for k, (first, per) in enumerate(runs):
         last = runs[k + 1][0] - 1 if k + 1 < len(runs) else len(chunks)
         for offset in chunks[first - 1:last]:
-            for _ in range(per):
-                if len(out) < min(count, len(ticks)):
-                    size = sizes[len(out)]
-                    out.append((offset, size, ticks[len(out)]))
-                    offset += size
+            for _ in range(min(per, count - len(out), len(ticks) - len(out))):
+                size = sizes[len(out)]
+                out.append((offset, size, ticks[len(out)]))
+                offset += size
     return out
 
 
@@ -263,6 +280,7 @@ def _heads(f) -> tuple[bytes, list[tuple[int, bytes]]]:
     return head, blocks
 
 
+@_readable
 def from_file(path) -> Song:
     """A downloaded song."""
     with open(path, "rb") as f:
@@ -280,11 +298,14 @@ def from_file(path) -> Song:
         samples = _file_samples(head)
     if not samples or not all(ticks for _, _, ticks in samples):
         raise Unsplittable("no sound in it")
+    if max(offset + size for offset, size, _ in samples) > os.path.getsize(path):
+        raise Unsplittable("its tables point past its end")
     begins = [0]
     for _, _, ticks in samples:
         begins.append(begins[-1] + ticks)
     shares = _shares(len(samples), begins[-1] / rate, opening=True)
 
+    @_readable
     def piece(n: int) -> bytes:
         a, b = shares[n], shares[n + 1]
         sound = bytearray()

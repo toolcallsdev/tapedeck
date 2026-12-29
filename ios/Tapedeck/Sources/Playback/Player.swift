@@ -190,12 +190,19 @@ final class Player {
         guard let track = queue.current, let song = deckSong(track, playing: true) else { stop(); return }
         queueRevision += 1
         songChanged(to: track)
-        if !song.url.isFileURL { SongStarts.shared.hold() }
         music.start(song, at: 0)
-        if isPlaying { music.play() }
+        if isPlaying {
+            soundFirst()
+            music.play()
+        }
         watchStart(track)
         prepareNext()
         updateNowPlaying()
+    }
+
+    /// A song that is about to start from the network has the line to itself until it sounds.
+    private func soundFirst() {
+        if current?.book == nil, time < 0.5, music.currentURL?.isFileURL == false { SongStarts.shared.hold() }
     }
 
     /// Loads the current song again and goes on where it stood.
@@ -400,6 +407,7 @@ final class Player {
         guard current != nil else { return }
         activateAudioSession()
         if current?.book != nil { run(places.resumed(now: .now)) } else if loadFailed { reload() }
+        soundFirst()
         music.play()
         isPlaying = true
         runDemoClock()
@@ -568,6 +576,7 @@ final class Player {
     private func openBook(_ book: Book) {
         queueRevision += 1
         startCheck?.cancel()
+        SongStarts.shared.release()
         retriedAt = nil
         let effects = places.open(book, play: isPlaying, now: .now)
         songChanged(to: Track(book: book))

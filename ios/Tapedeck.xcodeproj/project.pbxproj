@@ -791,7 +791,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.2;
+				MARKETING_VERSION = 0.6.3;
 				PRODUCT_NAME = Tapedeck;
 				PROVISIONING_PROFILE_SPECIFIER = "$(TAPEDECK_CARPLAY_PROFILE_$(TAPEDECK_CARPLAY))";
 				SDKROOT = iphoneos;
@@ -822,7 +822,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.2;
+				MARKETING_VERSION = 0.6.3;
 				PRODUCT_NAME = Tapedeck;
 				PROVISIONING_PROFILE_SPECIFIER = "$(TAPEDECK_CARPLAY_PROFILE_$(TAPEDECK_CARPLAY))";
 				SDKROOT = iphoneos;

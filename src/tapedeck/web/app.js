@@ -1861,7 +1861,7 @@ $("#lib-add").addEventListener("click", (e) => { e.stopPropagation(); showMenu(e
 // The link becomes a playlist of yours. look: only list its songs, to download them (the empty Downloads page).
 function importLink(look = false) {
   const asked = TOKEN;
-  const field = h("input", { type: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+  const field = h("input", { type: "text", inputmode: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
   const wrong = h("p", { class: "sheet-bad", role: "alert", hidden: true }), go = h("button", { type: "submit", class: "pill primary" }, look ? "Open" : "Import");
   openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: async (e) => {
     e.preventDefault();
@@ -2315,10 +2315,11 @@ function downloadAll(list, label) {
 // One field: in the top bar, or at the top of the page on a phone. Results come as you type.
 const SPOTIFY = /open\.spotify\.com\/|spotify:(playlist|album|track):/;
 // What a YouTube Music (or YouTube) link opens: ["playlist", "album", "artist" or "song", its id], else null. The words Share
-// copies before the link may come with it.
+// copies before the link may come with it, and https:// may be missing.
 function ytLink(q) {
   let u;
-  try { u = new URL(/https?:\/\/\S+$/i.exec(q.trim())[0]); } catch (e) { return null; }
+  q = q.trim().replace(/(^|\s)(?=((music|www|m)\.)?(youtube\.com|youtu\.be)\/\S+$)/i, "$1https://");
+  try { u = new URL(/https?:\/\/\S+$/i.exec(q)[0]); } catch (e) { return null; }
   if (!/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname)) return null;
   const [, at, page = ""] = u.pathname.split("/"), list = at === "browse" && page.startsWith("VL") ? page.slice(2) : u.searchParams.get("list");
   // A song link that also names a mix (watch?v=…&list=RD…) is a song, not a playlist; WL/LL need a signed-in account.

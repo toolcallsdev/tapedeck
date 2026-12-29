@@ -21,7 +21,10 @@ from .models import Track, Unreachable
 
 logger = logging.getLogger(__name__)
 
-YT_LIST = re.compile(r"https://(?:music\.|www\.|m\.)?youtube\.com/(?:playlist|watch)\?[^\s]*?\blist=([\w-]{2,64})")
+# As people paste it: without https://, as a youtu.be share link, or the address bar's browse/VL… page of a playlist.
+# Without https:// it has to stand by itself, not somewhere in another site's address.
+YT_LIST = re.compile(r"(?:https?://|" + apple.ALONE + r")(?:(?:(?:music|www|m)\.)?youtube\.com/(?:(?:playlist|watch)\?[^\s?#]*?(?<=[?&])list=|browse/VL)"
+                     r"|youtu\.be/[\w-]+\?[^\s?#]*?(?<=[?&])list=)([\w-]{2,64})", re.IGNORECASE)
 IMPORT_LIMIT = 1000  # songs per import, from any source
 YT_IMPORT_LIMIT = IMPORT_LIMIT
 BATCH = 10
@@ -90,7 +93,7 @@ def read_link(link: str, ytm) -> tuple[str, str, list[Track], bool]:
         raise ValueError("Paste a YouTube Music, Spotify or Apple Music playlist link")
     source, ref = kind
     if source == "youtube":
-        if ref == "LM":
+        if ref.upper() == "LM":
             raise ValueError(YT_LIKED)
         from ytmusicapi.exceptions import (
             YTMusicError,  # here, not at import: the server loads ytmusicapi lazily

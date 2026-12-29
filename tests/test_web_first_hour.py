@@ -58,6 +58,16 @@ def test_youtube_music_links_are_recognised():
     assert got[9:] == [None] * 11
 
 
+def test_youtube_links_without_https_are_recognised():
+    got = run(fn("ytLink") + """
+    console.log(JSON.stringify([
+      "music.youtube.com/playlist?list=PLabcdefghijkl", "Listen: YouTube.com/playlist?list=PLabcdefghijkl", "youtu.be/abcdefghijk",
+      "notyoutube.com/playlist?list=PLabcdefghijkl", "evil.example/youtube.com/playlist?list=PLabcdefghijkl", "youtube.com", "why youtube.com is down",
+    ].map(ytLink)));
+    """)
+    assert got == [["playlist", "PLabcdefghijkl"], ["playlist", "PLabcdefghijkl"], ["song", "abcdefghijk"], None, None, None, None]
+
+
 def test_a_pause_after_a_space_keeps_the_space_in_the_search_field():
     src = APP.read_text()
     typed = re.search(r'^field\.addEventListener\("input".*?^}\);$', src, re.MULTILINE | re.DOTALL).group(0)

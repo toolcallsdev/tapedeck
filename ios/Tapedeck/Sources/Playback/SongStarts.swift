@@ -175,8 +175,10 @@ private final class StartListener: @unchecked Sendable {
         var files: [String: [String: Data]] = [:]
         var listener: NWListener?
         var port: UInt16?
-        /// The port it had before `reopen`: the player's queue holds addresses with it.
+        /// The port it had last. It comes back on that one, because the player's queue holds addresses with it.
         var again: UInt16?
+        /// `listener` has been open.
+        var wasOpen = false
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let secret = UUID().uuidString
@@ -207,7 +209,6 @@ private final class StartListener: @unchecked Sendable {
     /// A new listener on the same port, once the old one has let go of it.
     func reopen() {
         let old = state.withLock { s in
-            s.again = s.port ?? s.again
             s.port = nil
             return s.listener
         }
@@ -224,20 +225,34 @@ private final class StartListener: @unchecked Sendable {
         parameters.allowLocalEndpointReuse = true
         parameters.acceptLocalOnly = true
         guard let new = try? NWListener(using: parameters) else { return }
-        state.withLock { $0.listener = new }
+        let first = state.withLock { s in
+            guard s.listener == nil else { return false }   // the other thread was quicker
+            s.listener = new
+            s.wasOpen = false
+            return true
+        }
+        guard first else { return }
         new.stateUpdateHandler = { [weak self, weak new] now in
             guard let self, let new else { return }
             switch now {
-            case .ready: self.state.withLock { if $0.listener === new { $0.port = new.port?.rawValue } }
-            case .failed, .cancelled:
-                let mine = self.state.withLock { s in
+            case .ready:
+                self.state.withLock { s in
+                    guard s.listener === new, let port = new.port?.rawValue else { return }
+                    s.port = port
+                    s.again = port
+                    s.wasOpen = true
+                }
+            case .failed, .cancelled:   // iOS took its socket, or `reopen` closed it, or its port wasn't free
+                let openAgain = self.state.withLock { s in
                     guard s.listener === new else { return false }   // `clear` has forgotten it
+                    let wasOpen = s.wasOpen
                     s.listener = nil
                     s.port = nil
-                    if case .failed = now { s.again = nil }   // someone else has that port by now
-                    return true
+                    if now == .cancelled || wasOpen { return true }
+                    s.again = nil   // someone else has that port by now: any other will do, but if that fails too, leave it
+                    return again != nil
                 }
-                if mine, again != nil || now == .cancelled { self.openIfNeeded() }
+                if openAgain { self.openIfNeeded() }
             default: break
             }
         }

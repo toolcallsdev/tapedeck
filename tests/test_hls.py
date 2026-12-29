@@ -108,6 +108,38 @@ def test_damaged_tables_are_neither_followed_nor_believed(tmp_path):
         hls.from_youtube(lambda a, b: cut[:600][a:b] if a == 0 else cut[a:b])
 
 
+def test_frames_that_share_their_bytes_are_not_read_over_and_over(tmp_path):
+    """Every frame is inside the file, but all of them at the same place: a small file whose one piece would be gigabytes."""
+    plain = PLAIN.read_bytes()
+
+    def put(d, at, *numbers):
+        return d[:at] + b"".join(n.to_bytes(4, "big") for n in numbers) + d[at + 4 * len(numbers):]
+    count, sizes, runs, chunks = 200, *(plain.index(name) for name in (b"stsz", b"stsc", b"stco"))
+    bad = put(plain, sizes + 8, len(plain) // 2, count)  # one size for all frames
+    bad = put(bad, runs + 8, 1, 1, 1)                    # each frame a chunk of its own
+    room = int.from_bytes(plain[chunks - 4:chunks], "big") + 4 * count  # the table of chunks grows, and the boxes around it
+    table = put(bytes(8 + 4 * count + 8), 0, room).replace(bytes(4), b"stco", 1)
+    table = put(table, 12, count)
+    at, moov = chunks - 4, plain.index(b"moov") - 4
+    grown = len(table) - int.from_bytes(plain[at:at + 4], "big")
+    bad = put(bad[:at] + put(table, 0, len(table)) + bad[at + int.from_bytes(plain[at:at + 4], "big"):], at, len(table))
+    for name in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+        i = bad.index(name, moov) - 4
+        bad = put(bad, i, int.from_bytes(bad[i:i + 4], "big") + grown)
+    path = tmp_path / "x.m4a"
+    path.write_bytes(bad)
+    with pytest.raises(hls.Unsplittable, match="past its end"):
+        hls.from_file(path)
+
+
+def test_a_block_that_ends_too_soon_is_not_served():
+    cut = bytearray(BLOCKS[:-500])
+    cut[cut.rindex(b"mdat") - 4:cut.rindex(b"mdat")] = bytes(4)  # "to the end of the file"
+    song = hls.from_youtube(lambda a, b: bytes(cut[a:b]))
+    with pytest.raises(hls.Unsplittable):
+        song.piece(len(song.lengths) - 1)
+
+
 def test_an_index_that_points_far_away_is_not_followed():
     """Each size in the index becomes a request to YouTube, read into memory."""
     at = BLOCKS.index(b"sidx") + 28  # the first block's size
@@ -161,9 +193,9 @@ def test_two_who_want_the_same_wait_for_one_read():
 
 
 class Upstream:
-    def __init__(self, headers, status, file):
+    def __init__(self, headers, status, file, packed):
         a, b = map(int, re.match(r"bytes=(\d+)-(\d+)", headers["Range"]).groups())
-        self.status_code, self.content, self.headers = status, file[a:b + 1] if status == 206 else b"", {}
+        self.status_code, self.content, self.headers = status, file[a:b + 1] if status == 206 else b"", {"Content-Encoding": "gzip"} if packed else {}
 
     def close(self):
         pass
@@ -171,11 +203,12 @@ class Upstream:
 
 @pytest.fixture
 def youtube(monkeypatch):
-    says = {"status": [], "fresh": [], "reads": 0, "file": BLOCKS}
+    says = {"status": [], "fresh": [], "reads": 0, "file": BLOCKS, "packed": False, "streamed": True}
 
     def get(url, headers=None, **kw):
         says["reads"] += 1
-        return Upstream(headers, says["status"].pop(0) if says["status"] else 206, says["file"])
+        says["streamed"] &= kw.get("stream", False)
+        return Upstream(headers, says["status"].pop(0) if says["status"] else 206, says["file"], says["packed"])
 
     def resolve(vid, fresh=False):
         says["fresh"].append(fresh)
@@ -227,6 +260,15 @@ def test_a_refused_address_is_looked_up_once_more(client, youtube):
     youtube["status"] = [403]
     assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 200
     assert youtube["fresh"].count(True) == 1
+
+
+def test_a_compressed_refusal_is_a_refusal_too(client, youtube):
+    youtube["status"], youtube["packed"] = [403, 403], True
+    assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 502
+    assert youtube["fresh"].count(True) == 1
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False)
+    assert r.status_code == 307, "compressed sound can't be cut up"
+    assert youtube["streamed"], "an answer with the whole song must not be read before its status is known"
 
 
 def test_a_song_youtube_refuses(client, youtube):

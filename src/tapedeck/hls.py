@@ -215,6 +215,8 @@ def from_youtube(read: Callable[[int, int], bytes]) -> Song:
         samples, at, sound = _block_samples(block)
         if len(samples) != shares[-1]:
             raise Unsplittable("a block doesn't hold what the index says")
+        if sound + sum(size for size, _ in samples) > len(block):
+            raise Unsplittable("a block's sound is cut off")
         a, b = shares[n - starts[k]], shares[n - starts[k] + 1]
         sound += sum(size for size, _ in samples[:a])
         at += sum(ticks for _, ticks in samples[:a])
@@ -307,7 +309,8 @@ def from_file(path) -> Song:
         samples = _file_samples(head)
     if not samples or not all(ticks for _, _, ticks in samples):
         raise Unsplittable("no sound in it")
-    if max(offset + size for offset, size, _ in samples) > os.path.getsize(path):
+    room = os.path.getsize(path)
+    if max(offset + size for offset, size, _ in samples) > room or sum(size for _, size, _ in samples) > room:
         raise Unsplittable("its tables point past its end")
     begins = [0]
     for _, _, ticks in samples:

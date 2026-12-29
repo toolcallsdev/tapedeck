@@ -1760,18 +1760,19 @@ def _youtube_bytes(rt, vid: str, start: int, end: int) -> bytes:
     for attempt in (0, 1):
         src = resolve(vid, fresh=True) if attempt else resolve(vid)
         try:
-            r = http_get(src, headers=headers, timeout=20, proxies=config.proxies())
+            r = http_get(src, headers=headers, stream=True, timeout=20, proxies=config.proxies())
+            try:
+                status = r.status_code
+                packed = (_header(r.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity")
+                if status in (200, 416) or (status == 206 and packed):  # not a refusal: another file, or no parts of it
+                    raise hls.Unsplittable(f"YouTube doesn't give out those bytes ({status})")
+                data = r.content if status == 206 else b""
+            finally:
+                r.close()
         except (requests.ConnectionError, requests.Timeout):
             if attempt:
                 raise
             continue
-        try:
-            status = r.status_code
-            if status in (200, 416) or (_header(r.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity"):
-                raise hls.Unsplittable(f"YouTube doesn't give out those bytes ({status})")  # not a refusal: another file, or no parts
-            data = r.content
-        finally:
-            r.close()
         if status == 206:
             note(True)
             return data

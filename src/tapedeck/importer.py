@@ -21,7 +21,9 @@ from .models import Track, Unreachable
 
 logger = logging.getLogger(__name__)
 
-YT_LIST = re.compile(r"https://(?:music\.|www\.|m\.)?youtube\.com/(?:playlist|watch)\?[^\s]*?\blist=([\w-]{2,64})")
+# As people paste it: without https://, as a youtu.be share link, or the address bar's browse/VL… page of a playlist.
+YT_LIST = re.compile(r"(?<![\w.@/-])(?:https?://)?(?:(?:(?:music|www|m)\.)?youtube\.com/(?:(?:playlist|watch)\?[^\s]*?\blist=|browse/VL)"
+                     r"|youtu\.be/[\w-]+\?[^\s]*?\blist=)([\w-]{2,64})", re.IGNORECASE)
 IMPORT_LIMIT = 1000  # songs per import, from any source
 YT_IMPORT_LIMIT = IMPORT_LIMIT
 BATCH = 10

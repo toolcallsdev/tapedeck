@@ -15,7 +15,7 @@ from .models import Track, Unreachable
 
 # The name part is optional: a share link can be music.apple.com/us/playlist/pl.u-… with no name. Country codes may
 # come in upper case (US) from some share sheets.
-LINK = re.compile(r"https://(?:embed\.)?music\.apple\.com/([a-zA-Z]{2})/(playlist|album)/(?:([^/?#\s]+)/)?((?:pl\.)?[\w.-]+)")
+LINK = re.compile(r"(?<![\w.@/-])(?:https?://)?(?:embed\.)?music\.apple\.com/([a-zA-Z]{2})/(playlist|album)/(?:([^/?#\s]+)/)?((?:pl\.)?[\w.-]+)")
 SERVER_DATA = re.compile(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', re.DOTALL)
 LD_JSON = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.DOTALL)
 MAX_BYTES = 4 * 1024 * 1024

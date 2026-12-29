@@ -41,6 +41,7 @@ struct DetailTrackRow: View {
             if let inset = separator { DS.divider.frame(height: 0.5).padding(.leading, inset).padding(.trailing, 16) }
         }
         .contextMenu { BrowseMenuItems(track: track, here: here, playlists: true) }
+        .keepsStart(of: track)
     }
 
     @ViewBuilder private func leading(_ current: Bool) -> some View {

@@ -152,6 +152,7 @@ struct LibrarySongRow<Trailing: View>: View {
         }
         .padding(.leading, DS.inset)
         .padding(.trailing, DS.inset - (DS.minTap - 22) / 2)
+        .keepsStart(of: track)
     }
 }
 

@@ -126,6 +126,7 @@ struct ShortcutGrid: View {
         }
         .buttonStyle(PressScale(scale: 0.98))
         .accessibilityLabel(t.title)
+        .keepsStart(of: t)
     }
 }
 
@@ -187,6 +188,7 @@ struct ShelfCard: View {
         }
         .buttonStyle(PressScale(scale: 0.97))
         .accessibilityElement(children: .combine)
+        .keepsStart(of: track)
     }
 }
 
@@ -303,5 +305,6 @@ struct SongLine: View {
             }
         }
         .padding(.trailing, 2)
+        .keepsStart(of: track)
     }
 }

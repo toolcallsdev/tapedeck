@@ -112,7 +112,7 @@ Search results, feed items and album tracks all have this shape:
 ## Routes
 | Method | Path | Returns |
 |---|---|---|
-| GET | `/api/health` | `{ok, name:"tapedeck", version}`. No token needed; use it to detect the server. |
+| GET | `/api/health` | `{ok, name:"tapedeck", version, pieces}`. No token needed; use it to detect the server. |
 | GET | `/api/whoami` | `{scope, account, username, permissions, may, server_name, role, display_name, avatar, history_encrypted, history_locked}`; `may` is [what you may do](#what-people-may-do), to hide the rest; `role` is `owner`, `admin`, `person` or (agent token) `agent` |
 | GET | `/api/lyrics/{video_id}` | `{source, synced, lines: [{t, text}]}`; `t` is seconds, or null when not synced. Timed lyrics win (YouTube Music, then LRCLIB), then plain. 404 when none. Only title and artist go to LRCLIB. |
 | GET, PUT | `/api/permissions` | agent permissions `{library, feed, likes, download, jobs: bool, undo: "off"\|"own"\|"all"}`; PUT (owner only) changes any subset |
@@ -129,6 +129,7 @@ Search results, feed items and album tracks all have this shape:
 | GET | `/api/track/{video_id}` | Track |
 | GET | `/api/spotify?link=` | `{name, truncated, tracks}` (Spotify's own data, not matched yet) |
 | GET | `/api/stream/{video_id}` | `audio/mp4` (AAC). Supports `Range` (206). Owned songs are served from disk (from YouTube while the drive with them gives no answer), but a player (its token) that got a part of the song from YouTube in the last 6 hours keeps getting it from there: the two files differ, so parts of them can't be mixed (a request from the start gets the file when YouTube gives no answer within seconds). |
+| GET | `/api/hls/{video_id}/index.m3u8` | The same song, not encoded again, as an HLS playlist with pieces of about 2 s (`…/y/init.mp4`, `…/y/0.m4s`, …). Apple's players start much sooner with it on a slow network, because they read all of a YouTube file's headers before they play it. The addresses in it carry the query of the request, so pass the token as `?t=`. A file that can't be cut up is redirected (307) to `/api/stream`. A server has this route when `/api/health` says `pieces: true`. |
 | GET | `/api/cover?u=&s=` | JPEG or PNG, Google image hosts only |
 | GET | `/api/library?limit=200` | tapedeck's downloads, newest first, 5000 at most (owner also gets `path`). `job` is the download that added the song, to undo it: the owner gets it on every song (`null` for one an earlier Tapedeck saved, found again in the music folder), a person only on what they downloaded (else `null`), an agent never |
 | GET | `/api/likes` | `[Track]` |

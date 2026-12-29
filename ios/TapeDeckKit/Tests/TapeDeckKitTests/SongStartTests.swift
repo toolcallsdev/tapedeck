@@ -65,6 +65,18 @@ final class SongStartTests: XCTestCase {
         XCTAssertEqual(order, ["next"] + (0..<StartQueue.onScreen).map { "s\($0)" })
     }
 
+    func testAPageThatOpensComesBeforeThePagesBehindIt() {
+        var q = StartQueue()
+        for i in 0..<20 { q.appeared("home\(i)") }
+        while let id = q.next { _ = q.got(id) }
+        for i in 0..<20 { q.appeared("album\(i)", later: i == 0) }   // Home's rows stay, behind it
+        var order: [String] = []
+        while let id = q.next { order.append(id); _ = q.got(id) }
+        XCTAssertEqual(order, (0..<StartQueue.onScreen).map { "album\($0)" })
+        q.appeared("scrolled", later: true)
+        XCTAssertEqual(q.next, "scrolled")
+    }
+
     func testARowThatLeavesIsNotWantedAnyMore() {
         var q = StartQueue()
         q.appeared("a"); q.appeared("a"); q.appeared("b")

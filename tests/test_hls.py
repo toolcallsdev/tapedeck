@@ -108,6 +108,40 @@ def test_damaged_tables_are_neither_followed_nor_believed(tmp_path):
         hls.from_youtube(lambda a, b: cut[:600][a:b] if a == 0 else cut[a:b])
 
 
+def test_an_index_that_points_far_away_is_not_followed():
+    """Each size in the index becomes a request to YouTube, read into memory."""
+    at = BLOCKS.index(b"sidx") + 28  # the first block's size
+    asked = []
+
+    def read(a, b):
+        asked.append(b - a)
+        return (BLOCKS[:at] + b"\x7f\xff\xff\xff" + BLOCKS[at + 4:])[a:b]
+    with pytest.raises(hls.Unsplittable):
+        hls.from_youtube(read)
+    assert max(asked) <= hls.BLOCK_MAX
+
+
+def test_those_who_wait_for_a_read_that_fails_fail_with_it():
+    shelf, reads, errors = hls.Shelf(2), [], []
+
+    def read():
+        reads.append(1)
+        time.sleep(0.05)
+        raise OSError("down")
+
+    def ask():
+        try:
+            shelf.get("k", read)
+        except OSError as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=ask) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (len(reads), errors) == (1, ["down"] * 5)
+
+
 def test_two_who_want_the_same_wait_for_one_read():
     shelf, reads = hls.Shelf(2), []
 
@@ -127,9 +161,9 @@ def test_two_who_want_the_same_wait_for_one_read():
 
 
 class Upstream:
-    def __init__(self, headers, status):
+    def __init__(self, headers, status, file):
         a, b = map(int, re.match(r"bytes=(\d+)-(\d+)", headers["Range"]).groups())
-        self.status_code, self.content = status, BLOCKS[a:b + 1] if status == 206 else b""
+        self.status_code, self.content, self.headers = status, file[a:b + 1] if status == 206 else b"", {}
 
     def close(self):
         pass
@@ -137,11 +171,11 @@ class Upstream:
 
 @pytest.fixture
 def youtube(monkeypatch):
-    says = {"status": [], "fresh": [], "reads": 0}
+    says = {"status": [], "fresh": [], "reads": 0, "file": BLOCKS}
 
     def get(url, headers=None, **kw):
         says["reads"] += 1
-        return Upstream(headers, says["status"].pop(0) if says["status"] else 206)
+        return Upstream(headers, says["status"].pop(0) if says["status"] else 206, says["file"])
 
     def resolve(vid, fresh=False):
         says["fresh"].append(fresh)
@@ -207,6 +241,31 @@ def test_a_layout_that_cant_be_cut_up_plays_whole(client, monkeypatch):
     monkeypatch.setattr(hls, "from_youtube", lambda read: (_ for _ in ()).throw(hls.Unsplittable("odd")))
     r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False)
     assert (r.status_code, r.headers["location"]) == (307, f"/api/stream/{VID}?t={OWNER}")
+
+
+def test_another_file_of_the_song_is_not_cut_up_as_the_old_one(client, youtube):
+    last = addresses(client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").text)[-1]
+    youtube["file"] = bytes(64) + BLOCKS
+    assert client.get(last).status_code == 502
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False)
+    assert r.status_code == 307, "the old file's header was still used"
+    youtube["file"] = BLOCKS
+    assert client.get(last).status_code == 200
+
+
+def test_a_shorter_file_is_not_a_refusal(client, youtube, monkeypatch):
+    said = []
+    monkeypatch.setattr(service, "note_stream", lambda *a: said.append(a))
+    youtube["status"] = [416]
+    assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False).status_code == 307
+    assert (False,) not in [a[:1] for a in said]
+
+
+def test_a_download_that_has_just_gone_plays_from_youtube(client, youtube, tmp_path, monkeypatch):
+    monkeypatch.setattr(Log, "have", lambda self, vid: tmp_path / "gone.m4a")
+    assert client.get(f"/api/hls/{VID}/f/0.m4s?t={OWNER}").status_code == 404
+    assert youtube["fresh"] == [], "YouTube isn't asked about a library file"
+    assert "y/0.m4s" in client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").text
 
 
 def test_a_download_plays_from_the_library_and_only_the_owner_learns_of_it(client, youtube, tmp_path):

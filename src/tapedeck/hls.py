@@ -11,6 +11,7 @@ import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import wraps
 from itertools import pairwise
@@ -19,6 +20,8 @@ PIECE = 2.0             # seconds of sound in a piece
 HEAD_BYTES = 16 * 1024  # YouTube's header and index: about 1 KB, and 12 bytes more for every ten seconds
 MOOV_MAX = 32 * 1024 * 1024
 FRAMES_MAX = 2_000_000  # twelve hours of sound
+SECONDS_MAX = 24 * 3600
+BLOCK_MAX = 8 * 1024 * 1024
 BLOCKS_KEPT = 48        # of YouTube's blocks, about 160 KB each
 SONGS_KEPT = 200
 
@@ -166,7 +169,7 @@ def _block_samples(block: bytes) -> tuple[list[tuple[int, int]], int, int]:
         flags, count, i = _u32(block, i) & 0xFFFFFF, _u32(block, i + 4), i + 8
         i += 4 * bool(flags & 1) + 4 * bool(flags & 4)
         step = 4 * sum(bool(flags & bit) for bit in (0x100, 0x200, 0x400, 0x800))
-        if count > FRAMES_MAX or i + step * count > len(block):
+        if len(samples) + count > FRAMES_MAX or i + step * count > len(block):
             raise Unsplittable("a block's table is cut off")
         for _ in range(count):
             ticks = _u32(block, i) if flags & 0x100 else usual
@@ -189,19 +192,20 @@ def from_youtube(read: Callable[[int, int], bytes]) -> Song:
     first = struct.unpack_from(">Q", head, si + 20)[0] if wide else _u32(head, si + 16)
     i = si + (28 if wide else 20)
     count, i, offset = struct.unpack_from(">H", head, i + 2)[0], i + 4, stop + first
-    frame = _block_samples(read(offset, offset + _u32(head, i)))[0][0][1] if count else 0  # ticks: 1024, 2048 in HE-AAC
-    if not frame:
-        raise Unsplittable("no sound in its first block")
+    index = [struct.unpack_from(">II", head, i + 12 * k) for k in range(count)]
+    if not index or not all(0 < size <= BLOCK_MAX and ticks for size, ticks in index):
+        raise Unsplittable("the index doesn't point at blocks of sound")
+    frame = _block_samples(read(offset, offset + index[0][0]))[0][0][1]  # ticks: 1024, 2048 in HE-AAC
+    total = sum(ticks for _, ticks in index)
+    if not frame or total / frame > FRAMES_MAX or total / rate > SECONDS_MAX:
+        raise Unsplittable("no song has that much sound, or that little")
     blocks, lengths, starts = [], [], []
-    for _ in range(count):
-        size, ticks = _u32(head, i), _u32(head, i + 4)
-        if size >> 31 or not ticks:
-            raise Unsplittable("the index points at another index")
+    for size, ticks in index:
         shares = _shares(-(-ticks // frame), ticks / rate, opening=not blocks)
         starts.append(len(lengths))
         blocks.append((offset, size, shares))
         lengths += [(min(b * frame, ticks) - a * frame) / rate for a, b in pairwise(shares)]
-        offset, i = offset + size, i + 12
+        offset += size
 
     @_readable
     def piece(n: int) -> bytes:
@@ -245,6 +249,8 @@ def _file_samples(d: bytes) -> list[tuple[int, int, int]]:
     chunks = struct.unpack_from(f">{_u32(d, s + 4)}{form}", d, s + 8)
     s = table("stsc")
     runs = [struct.unpack_from(">II", d, s + 8 + 12 * k) for k in range(_u32(d, s + 4))]
+    if any(a >= b for (a, _), (b, _) in pairwise([(0, 0), *runs])):
+        raise Unsplittable("its table of chunks isn't in order")
     out: list[tuple[int, int, int]] = []
     for k, (first, per) in enumerate(runs):
         last = runs[k + 1][0] - 1 if k + 1 < len(runs) else len(chunks)
@@ -259,7 +265,7 @@ def _file_samples(d: bytes) -> list[tuple[int, int, int]]:
 def _heads(f) -> tuple[bytes, list[tuple[int, bytes]]]:
     """A file's `moov`, and each `moof` with where it is."""
     f.seek(0, 2)
-    end, i, head, blocks = f.tell(), 0, b"", []
+    end, i, head, blocks, room = f.tell(), 0, b"", [], MOOV_MAX
     while i + 8 <= end:
         f.seek(i)
         lead = f.read(16)
@@ -268,8 +274,9 @@ def _heads(f) -> tuple[bytes, list[tuple[int, bytes]]]:
         if size < 8 or i + size > end:
             break
         if kind in (b"moov", b"moof"):
-            if size > MOOV_MAX:
-                raise Unsplittable("a header too large to read")
+            room -= size
+            if room < 0:
+                raise Unsplittable("headers too large to read")
             f.seek(i)
             box = f.read(size)
             if kind == b"moov":
@@ -290,6 +297,8 @@ def from_file(path) -> Song:
         samples = []
         for at, box in blocks:
             found, _, _ = _block_samples(box + _box(b"mdat"))
+            if len(samples) + len(found) > FRAMES_MAX:
+                raise Unsplittable("more frames than a song has")
             offset = at + len(box) + 8
             for size, ticks in found:
                 samples.append((offset, size, ticks))
@@ -303,6 +312,8 @@ def from_file(path) -> Song:
     begins = [0]
     for _, _, ticks in samples:
         begins.append(begins[-1] + ticks)
+    if begins[-1] / rate > SECONDS_MAX:
+        raise Unsplittable("no song is that long")
     shares = _shares(len(samples), begins[-1] / rate, opening=True)
 
     @_readable
@@ -319,37 +330,40 @@ def from_file(path) -> Song:
 
 
 class Shelf:
-    """What was read lately, up to `most` things. Two who want the same thing at once wait for one read."""
+    """What was read lately, up to `most` things. Those who want the same thing at once share one read, also when it fails."""
 
     def __init__(self, most: int):
         self._most, self._lock = most, threading.Lock()
         self._kept: OrderedDict = OrderedDict()
-        self._reading: dict = {}
+        self._reading: dict[tuple, Future] = {}
 
     def get(self, key, read: Callable):
-        while True:
-            with self._lock:
-                if key in self._kept:
-                    self._kept.move_to_end(key)
-                    return self._kept[key]
-                done = self._reading.get(key)
-                if mine := done is None:
-                    done = self._reading[key] = threading.Event()
-            if mine:
-                break
-            done.wait()  # then look again: it is here, or the read failed and it is this one's turn
+        with self._lock:
+            if key in self._kept:
+                self._kept.move_to_end(key)
+                return self._kept[key]
+            reading = self._reading.get(key)
+            if mine := reading is None:
+                reading = self._reading[key] = Future()
+        if not mine:
+            return reading.result()
         try:
             got = read()
+        except BaseException as e:
             with self._lock:
-                self._kept[key] = got
-                while len(self._kept) > self._most:
-                    self._kept.popitem(last=False)
-            return got
-        finally:
-            with self._lock:
-                self._reading.pop(key, None)
-            done.set()
-
-    def drop(self, key) -> None:
+                del self._reading[key]
+            reading.set_exception(e)
+            raise
         with self._lock:
-            self._kept.pop(key, None)
+            del self._reading[key]
+            self._kept[key] = got
+            while len(self._kept) > self._most:
+                self._kept.popitem(last=False)
+        reading.set_result(got)
+        return got
+
+    def drop(self, *start) -> None:
+        """Forgets everything whose key starts with these."""
+        with self._lock:
+            for key in [k for k in self._kept if k[:len(start)] == start]:
+                del self._kept[key]

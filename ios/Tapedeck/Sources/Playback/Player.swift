@@ -73,6 +73,8 @@ final class Player {
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
+    /// The app was silent in the background since its last `wake`.
+    @ObservationIgnored private var mayHaveSlept = false
     /// A call or Siri stopped the song, and it goes on by itself after that.
     @ObservationIgnored private(set) var resumeAfterInterruption = false
     /// The audio session must be (re)activated before the next play: at launch, after `stop()` and after an
@@ -115,10 +117,14 @@ final class Player {
             }
         })
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if let self { self.run(self.places.background(now: .now)) } }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.run(self.places.background(now: .now))
+                if !self.isPlaying { self.mayHaveSlept = true }
+            }
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.isPlaying == false { SongStarts.shared.reopen() } }
+            MainActor.assumeIsolated { self?.wake() }
         })
         SongStarts.shared.onKept = { [weak self] id in
             guard let self, self.queue.next?.videoId == id else { return }
@@ -183,8 +189,17 @@ final class Player {
         }
     }
 
+    /// Silent in the background, iOS puts the app to sleep and takes the kept starts' socket. Play on the lock screen or in the car wakes
+    /// it without bringing it to the front.
+    private func wake() {
+        guard mayHaveSlept else { return }
+        mayHaveSlept = false
+        SongStarts.shared.reopen()
+    }
+
     /// Loads the queue's current song into the engine. It keeps playing if the player was playing.
     private func loadCurrent() {
+        wake()
         if let book = queue.current?.book { openBook(book); return }
         run(places.leave(now: .now))
         guard let track = queue.current, let song = deckSong(track, playing: true) else { stop(); return }
@@ -405,6 +420,7 @@ final class Player {
 
     func resume() {
         guard current != nil else { return }
+        wake()
         activateAudioSession()
         if current?.book != nil { run(places.resumed(now: .now)) } else if loadFailed { reload() }
         soundFirst()
@@ -424,6 +440,7 @@ final class Player {
     func halt() {
         music.pause()
         isPlaying = false
+        if UIApplication.shared.applicationState == .background { mayHaveSlept = true }
         SongStarts.shared.release()
         resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
         lastTick = nil
@@ -815,7 +832,8 @@ final class Player {
         Task {
             let (problem, reached) = (try? await Self.streamProblem(client, client.streamURL(id))) ?? ("Can't reach the server.", false)
             guard current?.videoId == id, loadFailed, isPlaying else { return }
-            if problem == nil, retriedID != id {
+            // After a kept start come the server's pieces, and after those the whole file (`deckSong`).
+            if problem == nil, retriedID != id || music.currentURL?.path().hasSuffix("index.m3u8") == true {
                 retriedID = id
                 reload()
             } else {

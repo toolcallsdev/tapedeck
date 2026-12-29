@@ -395,13 +395,20 @@ final class MusicEngine {
             return
         }
         let requested = overlap >= CrossfadeRules.minimumOverlap ? overlap : 0
-        if let p = plan, p.song.id == next.id, p.song.url == next.url, p.song.end == next.end, p.requested == requested {
+        if let p = plan, p.song.id == next.id, p.song.end == next.end, p.requested == requested,
+           p.song.url == next.url || isDue(p) {
             plan?.song.gain = next.gain
             return
         }
         disarm()
         plan = Plan(song: next, requested: requested)
         arm(at: deck.itemTime)
+    }
+
+    /// The planned song is loaded, or about to be: the same song from another address would come too late for the hand-over.
+    private func isDue(_ p: Plan) -> Bool {
+        guard !failedIDs.contains(p.id), let duration = deck.itemDuration else { return false }
+        return p.preloaded || (p.queued && duration - deck.itemTime < CrossfadeRules.prepareLead)
     }
 
     func play() { deck.play() }

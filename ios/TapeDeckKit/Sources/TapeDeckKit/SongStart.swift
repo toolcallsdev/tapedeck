@@ -94,13 +94,15 @@ public enum StartServer {
 }
 
 /// Which starts to fetch, and which to forget.
-public struct StartQueue: Sendable, Equatable {
+public struct StartQueue: Sendable {
     /// Songs on the screen that get a start: about a screenful. Each one costs the phone about 70 KB and the server a look-up at YouTube.
     public static let onScreen = 8
     public static let kept = 40
 
-    /// Songs whose rows are on the screen, the first to appear first.
-    public private(set) var shown: [String] = []
+    /// Songs whose rows are on the screen, or on a page behind it: pages in the back keep their rows. `turn` counts the moments at
+    /// which rows appeared, so a page that has just opened comes before the ones behind it, and its own rows from the top down.
+    private var rows: [(id: String, turn: Int)] = []
+    public var shown: [String] { rows.map(\.id) }
     /// The songs after and before the playing one. They come first.
     public var around: [String] = []
     /// Kept starts, the one used longest ago first.
@@ -112,13 +114,15 @@ public struct StartQueue: Sendable, Equatable {
 
     public init() {}
 
-    public mutating func appeared(_ id: String) { shown.append(id) }
-    /// A song can be on the screen twice; one row that leaves takes one of them away.
-    public mutating func left(_ id: String) { if let i = shown.firstIndex(of: id) { shown.remove(at: i) } }
+    /// `later`: some time after the row before it, so not part of the same page or scroll.
+    public mutating func appeared(_ id: String, later: Bool = false) { rows.append((id, (rows.last?.turn ?? 0) + (later ? 1 : 0))) }
+    /// A song can be on the screen twice; one row that leaves takes one of them away, the newest.
+    public mutating func left(_ id: String) { if let i = rows.lastIndex(where: { $0.id == id }) { rows.remove(at: i) } }
 
     public var next: String? {
         var seen: Set<String> = []
-        let wanted = around + shown.filter { seen.insert($0).inserted }.prefix(Self.onScreen)
+        let newest = rows.enumerated().sorted { ($1.element.turn, $0.offset) < ($0.element.turn, $1.offset) }.map(\.element.id)
+        let wanted = around + newest.filter { seen.insert($0).inserted }.prefix(Self.onScreen)
         return wanted.first { !have.contains($0) && !refused.contains($0) && !whole.contains($0) }
     }
 
@@ -128,8 +132,9 @@ public struct StartQueue: Sendable, Equatable {
     /// Returns the songs whose starts are to be forgotten.
     public mutating func got(_ id: String) -> [String] {
         used(id)
+        let inSight = Set(shown)
         var gone: [String] = []
-        while have.count > Self.kept, let i = have.firstIndex(where: { $0 != id && !around.contains($0) && !shown.contains($0) }) {
+        while have.count > Self.kept, let i = have.firstIndex(where: { $0 != id && !around.contains($0) && !inSight.contains($0) }) {
             gone.append(have.remove(at: i))
         }
         return gone

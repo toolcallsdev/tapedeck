@@ -132,6 +132,7 @@ final class Session {
         defer { end() }
         Keychain.delete()
         DownloadStore.shared.removeAll()   // songs saved for this account don't stay for the next one
+        SongStarts.shared.clear()          // they hold its token, and in the car there is no window whose player would clear them
         _ = RecentSearches.clear()         // nor what they searched for and heard
         BookStore.shared.clear()
         HomeFeedCache.clear()
@@ -148,6 +149,7 @@ final class Session {
 
     /// The server dropped this session (401): forget the token, keep the address for the next sign-in.
     func signedOut() {
+        SongStarts.shared.clear()
         HomeFeedCache.clear()
         BookStore.shared.clear()
         Keychain.delete()

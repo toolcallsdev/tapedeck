@@ -18,6 +18,7 @@ final class SongStarts {
     private let server = StartListener()
     private var fetching: Task<Void, Never>?
     private var held = false
+    private var lastAppeared = ContinuousClock.now
     /// A start has arrived: a song queued without it can be queued with it.
     var onKept: ((String) -> Void)?
 
@@ -48,12 +49,14 @@ final class SongStarts {
     func url(_ id: String, client: Client, insteadOf failed: URL?) -> URL {
         guard server.owns(failed) else { return client.streamURL(id) }
         server.reopen()
-        return client.piecesURL(id)
+        return client.piecesURL(id)   // and if they fail too, it comes here again and gets the whole file
     }
 
     func appeared(_ id: String, client: Client) {
         use(client)
-        queue.appeared(id)
+        let now = ContinuousClock.now
+        queue.appeared(id, later: lastAppeared.duration(to: now) > Self.settle)
+        lastAppeared = now
         fetch()
     }
 
@@ -136,18 +139,24 @@ final class SongStarts {
 
     /// nil: the server plays this song whole.
     nonisolated private static func start(_ url: URL, _ session: URLSession) async -> Result<SongStart?, Failure> {
-        func get(_ url: URL) async throws(Failure) -> (Data, Int) {
+        /// nil: sent on to the whole song. A Wi-Fi's sign-in page answers too, with a page or a redirect of its own; that isn't the server.
+        func get(_ url: URL) async throws(Failure) -> Data? {
             guard let (data, response) = try? await session.data(from: url, delegate: StayHere()) else { throw .unreachable }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status < 400 else { throw .refused }
-            return (data, status)
+            switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 200 where !data.isEmpty: return data
+            case 307: return nil
+            case 400...: throw .refused
+            default: throw .unreachable
+            }
         }
         do throws(Failure) {
-            let (text, status) = try await get(url)
-            if (300..<400).contains(status) { return .success(nil) }
+            guard let text = try await get(url) else { return .success(nil) }
             guard let plan = SongStart.plan(String(decoding: text, as: UTF8.self), at: url) else { throw .refused }
             var contents: [Data] = []
-            for file in plan.files { contents.append(try await get(file.url).0) }
+            for file in plan.files {
+                guard let data = try await get(file.url) else { throw .unreachable }
+                contents.append(data)
+            }
             return .success(SongStart(plan: plan, contents: contents))
         } catch { return .failure(error) }
     }
@@ -162,7 +171,13 @@ private final class StayHere: NSObject, URLSessionTaskDelegate {
 /// Hands the kept starts to AVPlayer over http on 127.0.0.1, which only this phone can reach. The address holds a secret, because other
 /// apps on the phone could ask too and the playlists hold the server's token.
 private final class StartListener: @unchecked Sendable {
-    private struct State { var files: [String: [String: Data]] = [:]; var listener: NWListener?; var port: UInt16? }
+    private struct State {
+        var files: [String: [String: Data]] = [:]
+        var listener: NWListener?
+        var port: UInt16?
+        /// The port it had before `reopen`: the player's queue holds addresses with it.
+        var again: UInt16?
+    }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let secret = UUID().uuidString
     private let queue = DispatchQueue(label: "tapedeck.song-starts")
@@ -189,16 +204,24 @@ private final class StartListener: @unchecked Sendable {
         old?.cancel()
     }
 
+    /// A new listener on the same port, once the old one has let go of it.
     func reopen() {
-        let old = state.withLock { s in defer { s.listener = nil; s.port = nil }; return s.listener }
-        old?.cancel()
-        if state.withLock({ !$0.files.isEmpty }) { open() }
+        let old = state.withLock { s in
+            s.again = s.port ?? s.again
+            s.port = nil
+            return s.listener
+        }
+        if let old { old.cancel() } else { openIfNeeded() }
     }
+
+    private func openIfNeeded() { if state.withLock({ !$0.files.isEmpty }) { open() } }
 
     private func open() {
         guard state.withLock({ $0.listener == nil }) else { return }
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let again = state.withLock { $0.again }
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: again.flatMap(NWEndpoint.Port.init) ?? .any)
+        parameters.allowLocalEndpointReuse = true
         parameters.acceptLocalOnly = true
         guard let new = try? NWListener(using: parameters) else { return }
         state.withLock { $0.listener = new }
@@ -206,7 +229,15 @@ private final class StartListener: @unchecked Sendable {
             guard let self, let new else { return }
             switch now {
             case .ready: self.state.withLock { if $0.listener === new { $0.port = new.port?.rawValue } }
-            case .failed, .cancelled: self.state.withLock { if $0.listener === new { $0.listener = nil; $0.port = nil } }
+            case .failed, .cancelled:
+                let mine = self.state.withLock { s in
+                    guard s.listener === new else { return false }   // `clear` has forgotten it
+                    s.listener = nil
+                    s.port = nil
+                    if case .failed = now { s.again = nil }   // someone else has that port by now
+                    return true
+                }
+                if mine, again != nil || now == .cancelled { self.openIfNeeded() }
             default: break
             }
         }
@@ -249,7 +280,7 @@ private struct KeepsStart: ViewModifier {
         guard new != shown else { return }
         if let shown { SongStarts.shared.left(shown) }
         shown = nil
-        guard let new, session.demoFeed == nil, let client = session.client else { return }
+        guard let new, session.demoFeed == nil, let client = session.client, DownloadStore.shared.file(for: new) == nil else { return }
         shown = new
         SongStarts.shared.appeared(new, client: client)
     }

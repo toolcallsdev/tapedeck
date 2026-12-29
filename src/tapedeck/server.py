@@ -1686,13 +1686,19 @@ def _hls(request):
     try:
         if part == "index.m3u8":
             kind, src = d.stream_source(vid)
-            folder, song = ("f", _hls_file(src)) if kind == "file" else ("y", _hls_youtube(request, vid))
+            folder, song = "f", None
+            if kind == "file":
+                with contextlib.suppress(NotFound):  # gone just now: YouTube has it
+                    song = _hls_file(src)
+            if song is None:
+                folder, song = "y", _hls_youtube(request, vid)
             text = song.playlist(folder, f"?{request.url.query}" if request.url.query else "")
             return Response(text, media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "private, max-age=3600"})
         folder, _, name = part.partition("/")
         if folder == "f":
-            kind, src = d.stream_source(vid)
-            if kind != "file":
+            service.check_video_id(vid)
+            src = d.scope == "owner" and music_drive_answers() and d.log.have(vid)  # as stream_source, without asking YouTube
+            if not src:
                 raise NotFound("that file is gone")
             song = _hls_file(src)
         elif folder == "y":
@@ -1706,10 +1712,16 @@ def _hls(request):
             m = re.fullmatch(r"(\d{1,6})\.m4s", name)
             if not m or int(m[1]) >= len(song.lengths):
                 raise NotFound("no such piece")
-            data = song.piece(int(m[1]))
+            try:
+                data = song.piece(int(m[1]))
+            except OSError as e:
+                if folder == "f":
+                    raise NotFound("that file is gone") from e
+                raise
     except hls.Unsplittable:
         logger.info("%s can't be cut up; it plays whole", vid, exc_info=True)
-        _hls_songs.drop((id(_rt(request)), vid))  # YouTube may have another file of it by now
+        for shelf in (_hls_songs, _hls_blocks):  # YouTube may have another file of it by now
+            shelf.drop(id(_rt(request)), vid)
         if part == "index.m3u8":
             return RedirectResponse(whole, 307)
         return ok({"error": "This song can't be played in pieces"}, 502)
@@ -1719,8 +1731,11 @@ def _hls(request):
 
 
 def _hls_file(path) -> hls.Song:
-    st = os.stat(path)
-    return _hls_songs.get((str(path), st.st_mtime_ns, st.st_size), lambda: hls.from_file(path))
+    try:
+        st = os.stat(path)
+        return _hls_songs.get((str(path), st.st_mtime_ns, st.st_size), lambda: hls.from_file(path))
+    except OSError as e:
+        raise NotFound("that file is gone") from e
 
 
 class _Refused(Exception):
@@ -1731,7 +1746,7 @@ def _hls_youtube(request, vid: str) -> hls.Song:
     rt = _rt(request)
 
     def read(start: int, end: int) -> bytes:
-        return _hls_blocks.get((id(rt), vid, start), lambda: _youtube_bytes(rt, vid, start, end))
+        return _hls_blocks.get((id(rt), vid, start, end), lambda: _youtube_bytes(rt, vid, start, end))
     return _hls_songs.get((id(rt), vid), lambda: hls.from_youtube(read))
 
 
@@ -1751,7 +1766,10 @@ def _youtube_bytes(rt, vid: str, start: int, end: int) -> bytes:
                 raise
             continue
         try:
-            status, data = r.status_code, r.content
+            status = r.status_code
+            if status in (200, 416) or (_header(r.headers, "Content-Encoding") or "identity").strip().lower() not in ("", "identity"):
+                raise hls.Unsplittable(f"YouTube doesn't give out those bytes ({status})")  # not a refusal: another file, or no parts
+            data = r.content
         finally:
             r.close()
         if status == 206:

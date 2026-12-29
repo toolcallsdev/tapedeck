@@ -3115,7 +3115,9 @@ impl App {
             return Task::none();
         }
         self.palette.spotify = None;
-        self.palette.link = palette::youtube_link(&q);
+        // An importable link is read in its whole form, so that both agree on what it is.
+        let whole = self.palette.import.as_ref().filter(|(s, _)| *s == palette::Source::YouTube).map_or(q.as_str(), |(_, l)| l);
+        self.palette.link = palette::youtube_link(whole);
         if self.palette.link.is_some() && q.contains('/') {
             // A full YouTube Music link: nothing to search for.
             self.search = Load::Idle;
@@ -10317,6 +10319,13 @@ mod tests {
             ("https://open.spotify.com/album/1A2GTWGtFfWp7KSQTwWOyo", Some("Download all")),
             ("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb", None),
             ("https://music.apple.com/gb/album/currents/1440838039", None),
+            // As people paste them: no https://, capitals, the page of a playlist, and ids of any length.
+            ("music.youtube.com/playlist?list=PLx1y2&si=q", Some("Open")),
+            ("HTTPS://MUSIC.YOUTUBE.COM/playlist?list=PLx1y2", Some("Open")),
+            ("https://music.youtube.com/browse/VLPLabC?si=q", Some("Open")),
+            ("https://music.youtube.com/browse/VLPL1234567", Some("Open")),
+            ("music.apple.com/gb/album/currents/1440838039", None),
+            ("Music.Apple.com/US/Album/currents/1440838039", None),
         ] {
             let (mut app, _) = test_app();
             let _ = app.update(Message::CommandPalette(true));

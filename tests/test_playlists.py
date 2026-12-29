@@ -117,6 +117,7 @@ def test_apple_page_without_data_says_so():
     ("(music.youtube.com/playlist?list=PLabc_123-XYZ)", ("youtube", "PLabc_123-XYZ")),
     ("Music.Apple.com/US/Album/some-album/1440857781", ("apple", "Music.Apple.com/US/Album/some-album/1440857781")),
     ("https://evil.example/?youtube.com/playlist?list=PLabc", None),
+    ("https://youtube.com/playlist?v=1&x-list=PLabc", None),
     ("https://evil.example/a+youtube.com/playlist?list=PLabc", None),
     ("https://evil.example/?u=music.apple.com/us/album/x/123", None),
     ("https://user:music.apple.com/us/album/x/123", None),

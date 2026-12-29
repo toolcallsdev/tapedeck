@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 # As people paste it: without https://, as a youtu.be share link, or the address bar's browse/VL… page of a playlist.
 # Without https:// it has to stand by itself, not somewhere in another site's address.
-YT_LIST = re.compile(r"(?:https?://|" + apple.ALONE + r")(?:(?:(?:music|www|m)\.)?youtube\.com/(?:(?:playlist|watch)\?[^\s?#]*?\blist=|browse/VL)"
-                     r"|youtu\.be/[\w-]+\?[^\s?#]*?\blist=)([\w-]{2,64})", re.IGNORECASE)
+YT_LIST = re.compile(r"(?:https?://|" + apple.ALONE + r")(?:(?:(?:music|www|m)\.)?youtube\.com/(?:(?:playlist|watch)\?[^\s?#]*?(?<=[?&])list=|browse/VL)"
+                     r"|youtu\.be/[\w-]+\?[^\s?#]*?(?<=[?&])list=)([\w-]{2,64})", re.IGNORECASE)
 IMPORT_LIMIT = 1000  # songs per import, from any source
 YT_IMPORT_LIMIT = IMPORT_LIMIT
 BATCH = 10

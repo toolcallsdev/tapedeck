@@ -99,8 +99,14 @@ final class QueueDeck: MusicDeck {
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .pause
+        // An Apple TV would otherwise fetch the song itself, and can't: its start is on this phone (SongStarts). The sound still goes there.
+        player.allowsExternalPlayback = false
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] t in
-            MainActor.assumeIsolated { if t.seconds.isFinite { self?.onTick?(t.seconds) } }
+            MainActor.assumeIsolated {
+                guard let self, t.seconds.isFinite else { return }
+                if t.seconds > 0, let item = self.player.currentItem, item.preferredForwardBufferDuration > 0 { item.preferredForwardBufferDuration = 0 }
+                self.onTick?(t.seconds)
+            }
         }
         // An AVQueuePlayer removes a finished item, but whether it has already done so when this arrives varies run to run,
         // so the ended song is identified by the notification's object, never by currentItem, and the deck hides it from
@@ -218,7 +224,10 @@ final class QueueDeck: MusicDeck {
         player.pause()
         player.removeAllItems()
         entries.removeAll()
-        player.insert(item(song), after: nil)
+        let new = item(song)
+        // The first second is enough to start with (by itself it waits for about three); `onTick`'s observer lets it load ahead again.
+        if !song.exact { new.preferredForwardBufferDuration = 1 }
+        player.insert(new, after: nil)
         manualChange = false
     }
 
@@ -316,6 +325,8 @@ final class MusicEngine {
     @ObservationIgnored private var failedIDs: Set<String> = []
     /// The current song has made a sound. Until then, leaving the deck means it failed, not that it ended.
     @ObservationIgnored private var started = false
+    /// When the listener's song was handed to the deck, until its first sound is logged.
+    @ObservationIgnored private var startedAt: Double?
 
     init(decks: [MusicDeck]? = nil, scheduleFadeTimer: Bool = true,
          clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
@@ -358,6 +369,7 @@ final class MusicEngine {
         plan = nil
         failedIDs = []
         started = false
+        startedAt = seconds > 0 ? nil : clock()
         gain = song.gain
         deck.load(song)
         deck.pausesAtEnd = true
@@ -567,6 +579,11 @@ final class MusicEngine {
             return
         }
         if t > 0, deck.isReady { started = true }   // not ready: a late tick of the song before this one
+        if let at = startedAt, started {
+            startedAt = nil
+            let from = currentURL?.isFileURL == true ? "file" : currentURL?.host() == "127.0.0.1" ? "kept start" : "network"
+            logger.info("first sound ms=\(Int(1000 * (self.clock() - at - t)), privacy: .public) from=\(from, privacy: .public)")
+        }
         if let a = awaitingTick, a.to == id, !log.isEmpty {
             let gap = 1000 * ((clock() - a.hostAtEnd) - t)
             let done = TransitionRecord(from: a.from, to: a.to, kind: a.kind, gapMs: gap, overlapMs: nil)

@@ -200,4 +200,6 @@ public struct Health: Codable, Sendable {
     public var ok: Bool
     public var name: String
     public var version: String?
+    /// It serves songs in pieces (`Client.piecesURL`). Servers before 0.6.3 don't say.
+    public var pieces: Bool?
 }

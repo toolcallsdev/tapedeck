@@ -117,6 +117,13 @@ final class Player {
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if let self { self.run(self.places.background(now: .now)) } }
         })
+        observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.isPlaying == false { SongStarts.shared.reopen() } }
+        })
+        SongStarts.shared.onKept = { [weak self] id in
+            guard let self, self.queue.next?.videoId == id else { return }
+            self.prepareNext()
+        }
         speed = defaults.object(forKey: Self.speedKey) as? Double ?? 1
         run(places.setSpeed(speed))
         setupRemoteCommands()
@@ -183,6 +190,7 @@ final class Player {
         guard let track = queue.current, let song = deckSong(track, playing: true) else { stop(); return }
         queueRevision += 1
         songChanged(to: track)
+        if !song.url.isFileURL { SongStarts.shared.hold() }
         music.start(song, at: 0)
         if isPlaying { music.play() }
         watchStart(track)
@@ -218,7 +226,9 @@ final class Player {
     private func deckSong(_ track: Track, playing: Bool) -> DeckSong? {
         guard let id = track.videoId, !id.isEmpty, let client else { return nil }
         let cached = DownloadStore.shared.file(for: id) ?? (playing ? cache.file(for: id) : cache.peek(id))   // a download plays first
-        return DeckSong(id: id, url: cached ?? client.streamURL(id), end: StreamEndRules.end(serverDuration: track.duration))
+        let starts = SongStarts.shared
+        let stream = id == retriedID ? starts.url(id, client: client, insteadOf: music.currentURL) : starts.url(id, client: client)
+        return DeckSong(id: id, url: cached ?? stream, end: StreamEndRules.end(serverDuration: track.duration))
     }
 
     /// Tells the engine which song follows the current one. Runs after every change to the queue or the audio route.
@@ -226,6 +236,7 @@ final class Player {
         guard current?.book == nil else { return }   // a book has files of its own, and no fade at its end
         askLength(queue.current)
         askLength(queue.next)
+        keepStarts()
         guard music.currentID != nil, !loadFailed else { return }
         let crossfade = PlaybackSettings.crossfade(defaults)
         guard crossfade > 0 || PlaybackSettings.isGapless(defaults), let next = queue.next, let song = deckSong(next, playing: false) else {
@@ -235,6 +246,14 @@ final class Player {
         let overlap = CrossfadeRules.overlap(trigger: .naturalEnd, setting: crossfade, outgoingDuration: duration,
                                              incomingDuration: Double(next.duration ?? 0), incomingReady: true, airPlay: Self.onAirPlay)
         music.prepare(next: song, overlap: overlap)
+    }
+
+    /// Next, and Next again, start at once too.
+    private func keepStarts() {
+        guard !Self.demo, let client else { return }
+        let ids = ([queue.next].compactMap { $0 } + upcoming.prefix(2)).compactMap(\.videoId)
+        var seen: Set<String> = []
+        SongStarts.shared.follow(ids.filter { seen.insert($0).inserted && DownloadStore.shared.file(for: $0) == nil }, client: client)
     }
 
     /// The server lists some songs without a length (a Home row, a like imported by an older server), and the stream's header can
@@ -344,7 +363,10 @@ final class Player {
             seekTarget = nil
         }
         if isPlaying, let last = lastTick, seconds > last, seconds - last < 5 { songListened += seconds - last }
-        if isPlaying, seconds > 0.5 { startCheck?.cancel() }
+        if isPlaying, seconds > 0.5 {
+            startCheck?.cancel()
+            SongStarts.shared.release()
+        }
         lastTick = seconds
         time = seconds
         // The first sound can come seconds after Play, and a song can wait for the network: the lock screen counted on meanwhile.
@@ -361,13 +383,13 @@ final class Player {
 
     /// Once a streamed song has played for 10 s it is fetched again, over Wi-Fi only, and kept (see `StreamCache`).
     private func fillCacheIfDue(_ track: Track) {
-        guard !cacheRequested, let id = track.videoId, let streamed = music.currentURL else { return }
+        guard !cacheRequested, let id = track.videoId, let client, let streamed = music.currentURL else { return }
         let limit = PlaybackSettings.cacheLimit(defaults)
         guard CacheRules.shouldCache(playedSeconds: songListened, isStream: !streamed.isFileURL,
                                      isCached: cache.peek(id) != nil, limitMB: limit) else { return }
         cacheRequested = true
         let protected = Set([queue.current?.videoId, queue.next?.videoId].compactMap { $0 })
-        cache.fill(key: id, from: streamed, limitMB: limit, protected: protected)
+        cache.fill(key: id, from: client.streamURL(id), limitMB: limit, protected: protected)
     }
 
     // MARK: Transport
@@ -394,6 +416,7 @@ final class Player {
     func halt() {
         music.pause()
         isPlaying = false
+        SongStarts.shared.release()
         resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
         lastTick = nil
         run(places.paused(now: .now))
@@ -449,6 +472,7 @@ final class Player {
         chapterIndex = nil
         queue.clear()
         cache.clear(protected: [])
+        SongStarts.shared.clear()
         current = nil
         isPlaying = false
         time = 0

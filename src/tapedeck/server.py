@@ -33,7 +33,13 @@ from starlette.datastructures import Headers, QueryParams
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
@@ -45,6 +51,7 @@ from . import (
     config,
     discreet,
     exports,
+    hls,
     http_pool,
     sealed,
     service,
@@ -162,7 +169,7 @@ class _SelectiveGZip:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
-        if scope["type"] == "http" and (path.startswith("/api/stream/") or path.startswith("/api/books/") and "/audio/" in path):
+        if scope["type"] == "http" and (path.startswith("/api/stream/") or path.endswith((".m4s", "/init.mp4")) or path.startswith("/api/books/") and "/audio/" in path):
             await self.app(scope, receive, send)
             return
         await self.gzip(scope, receive, send)
@@ -1396,7 +1403,7 @@ def r_logout(request):
 
 
 def r_health(request):
-    out = {"ok": True, "name": "tapedeck", "version": __version__}
+    out = {"ok": True, "name": "tapedeck", "version": __version__, "pieces": True}  # pieces: it has /api/hls
     if platform.system() == "Darwin":  # the phone app then says "Your Mac is asleep or off" when it can't reach us
         out["host"] = "mac"
     return ok(out)
@@ -1658,6 +1665,100 @@ def _from_youtube(request, vid: str, player: int, src: str | None = None, quick:
         return Response(status_code=status, headers=out, media_type="audio/mp4")
 
     return _relay(up, status, "audio/mp4", out, decode=encoded)
+
+
+# ---- the same song in pieces (hls.py), for players that start sooner that way -------------------
+# "y" pieces are cut from YouTube's file and "f" pieces from the library's: a download that lands while the song plays
+# is cut up differently, so a player goes on with the pieces its playlist named.
+_hls_songs, _hls_blocks = hls.Shelf(hls.SONGS_KEPT), hls.Shelf(hls.BLOCKS_KEPT)
+
+
+async def r_hls(request):
+    import anyio
+    return await anyio.to_thread.run_sync(_hls, request, limiter=request.app.state.stream_slots)
+
+
+def _hls(request):
+    vid, part = request.path_params["id"], request.path_params["part"]
+    _note(request)
+    d = deck(request)
+    whole = f"/api/stream/{vid}" + (f"?{request.url.query}" if request.url.query else "")
+    try:
+        if part == "index.m3u8":
+            kind, src = d.stream_source(vid)
+            folder, song = ("f", _hls_file(src)) if kind == "file" else ("y", _hls_youtube(request, vid))
+            text = song.playlist(folder, f"?{request.url.query}" if request.url.query else "")
+            return Response(text, media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "private, max-age=3600"})
+        folder, _, name = part.partition("/")
+        if folder == "f":
+            kind, src = d.stream_source(vid)
+            if kind != "file":
+                raise NotFound("that file is gone")
+            song = _hls_file(src)
+        elif folder == "y":
+            service.check_video_id(vid)
+            song = _hls_youtube(request, vid)
+        else:
+            raise NotFound("no such piece")
+        if name == "init.mp4":
+            data = song.init
+        else:
+            m = re.fullmatch(r"(\d{1,6})\.m4s", name)
+            if not m or int(m[1]) >= len(song.lengths):
+                raise NotFound("no such piece")
+            data = song.piece(int(m[1]))
+    except hls.Unsplittable:
+        logger.info("%s can't be cut up; it plays whole", vid, exc_info=True)
+        _hls_songs.drop((id(_rt(request)), vid))  # YouTube may have another file of it by now
+        if part == "index.m3u8":
+            return RedirectResponse(whole, 307)
+        return ok({"error": "This song can't be played in pieces"}, 502)
+    except _Refused as e:
+        return ok({"error": str(e)}, 502)
+    return Response(data, media_type="audio/mp4", headers={"Cache-Control": "private, max-age=3600"})
+
+
+def _hls_file(path) -> hls.Song:
+    st = os.stat(path)
+    return _hls_songs.get((str(path), st.st_mtime_ns, st.st_size), lambda: hls.from_file(path))
+
+
+class _Refused(Exception):
+    """YouTube won't hand out this song's audio."""
+
+
+def _hls_youtube(request, vid: str) -> hls.Song:
+    rt = _rt(request)
+
+    def read(start: int, end: int) -> bytes:
+        return _hls_blocks.get((id(rt), vid, start), lambda: _youtube_bytes(rt, vid, start, end))
+    return _hls_songs.get((id(rt), vid), lambda: hls.from_youtube(read))
+
+
+def _youtube_bytes(rt, vid: str, start: int, end: int) -> bytes:
+    """Bytes `start` to `end` (not in it) of YouTube's file of a song, with a new address when the known one is refused."""
+    is_default = rt is service.default_runtime()
+    resolve = service.resolve_stream if is_default else rt.streams.resolve
+    note = service.note_stream if is_default else rt.streams.note_stream
+    http_get = _http_get if is_default else (rt.streams._http_get_fn or rt.covers.http_session().get)
+    headers = {"User-Agent": config.UA, "Range": f"bytes={start}-{end - 1}", "Accept-Encoding": "identity"}
+    for attempt in (0, 1):
+        src = resolve(vid, fresh=True) if attempt else resolve(vid)
+        try:
+            r = http_get(src, headers=headers, timeout=20, proxies=config.proxies())
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt:
+                raise
+            continue
+        try:
+            status, data = r.status_code, r.content
+        finally:
+            r.close()
+        if status == 206:
+            note(True)
+            return data
+    note(False, f"audio fetch answered {status}")
+    raise _Refused(f"YouTube refused the audio ({status}); the server's network may be blocked")
 
 
 def _stream_chunks(up, size: int = 64 * 1024, decode: bool = False):
@@ -2009,6 +2110,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/downloads", r_download, methods=["POST"]),
         Route("/api/jobs/{id:int}/undo", r_undo, methods=["POST"]),
         Route("/api/stream/{id}", r_stream, methods=get),
+        Route("/api/hls/{id}/{part:path}", r_hls, methods=get),
         Route("/api/cover", r_cover, methods=get),
         *social_routes,
         Route("/mcp", lazy_mcp),

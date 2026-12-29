@@ -1,0 +1,216 @@
+"""A song in pieces (hls.py): the same sound as the file it is cut from, and only what is asked for is read."""
+import re
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from starlette.testclient import TestClient
+
+from tapedeck import hls, server, service
+from tapedeck.library import Log
+from tapedeck.server import create_app
+
+OWNER, AGENT = "o" * 20, "a" * 20
+VID = "aaaaaaaaaaa"
+DATA = Path(__file__).parent / "data"
+BLOCKS = (DATA / "tone-blocks.m4a").read_bytes()  # ten seconds to a block with an index in front, as YouTube has it
+PLAIN = DATA / "tone.m4a"                         # an ordinary m4a, as a download is once ffmpeg has been over it
+
+
+def frames(piece: bytes) -> tuple[list[bytes], int, int]:
+    """(each AAC frame, first tick, ticks in all) of one piece."""
+    samples, at, i = hls._block_samples(piece)
+    out = []
+    for size, _ in samples:
+        out.append(piece[i:i + size])
+        i += size
+    assert i == len(piece), "the table and the sound have different lengths"
+    return out, at, sum(ticks for _, ticks in samples)
+
+
+def sound_of(song: hls.Song) -> list[bytes]:
+    out, clock = [], 0
+    for n in range(len(song.lengths)):
+        got, at, ticks = frames(song.piece(n))
+        assert at == clock, f"piece {n} starts at another time than the one before it ends"
+        clock += ticks
+        out += got
+    return out
+
+
+def blocks_frames() -> list[bytes]:
+    out, moof = [], b""
+    for kind, start, _, end in hls._boxes(BLOCKS):
+        if kind == b"moof":
+            moof = BLOCKS[start:end]
+        elif kind == b"mdat":
+            out += frames(moof + BLOCKS[start:end])[0]
+    return out
+
+
+def test_pieces_hold_every_frame_of_youtubes_file():
+    song = hls.from_youtube(lambda a, b: BLOCKS[a:b])
+    assert sound_of(song) == blocks_frames()
+    assert sum(song.lengths) == pytest.approx(25, abs=0.1)
+    assert max(song.lengths) < 2.1
+    assert max(song.lengths[:2]) < 1.1
+
+
+@pytest.mark.parametrize("name", ["tone.m4a", "tone-blocks.m4a"])
+def test_pieces_hold_every_frame_of_a_download(name):
+    song = hls.from_file(DATA / name)
+    assert sound_of(song) == blocks_frames()
+    assert sum(song.lengths) == pytest.approx(25, abs=0.1)
+
+
+def test_the_first_piece_needs_only_the_first_block():
+    asked = []
+    song = hls.from_youtube(lambda a, b: asked.append((a, b)) or BLOCKS[a:b])
+    song.piece(0)
+    second = [start for kind, start, _, _ in hls._boxes(BLOCKS) if kind == b"moof"][1]
+    assert max(end for start, end in asked if start) == second
+
+
+def test_tags_and_cover_stay_out_of_the_header(tmp_path):
+    from mutagen.mp4 import MP4, MP4Cover
+    path = tmp_path / "song.m4a"
+    path.write_bytes(PLAIN.read_bytes())
+    m = MP4(path)
+    m["covr"] = [MP4Cover(b"\xff\xd8" + bytes(200_000), MP4Cover.FORMAT_JPEG)]
+    m.save()
+    song = hls.from_file(path)
+    assert len(song.init) < 1500
+    assert sound_of(song) == blocks_frames()
+
+
+@pytest.mark.parametrize("data", [b"", b"not a song at all", BLOCKS[:400], PLAIN.read_bytes()[:5000]])
+def test_a_file_that_cant_be_cut_up_says_so(data, tmp_path):
+    (tmp_path / "x.m4a").write_bytes(data)
+    with pytest.raises(hls.Unsplittable):
+        hls.from_file(tmp_path / "x.m4a")
+    with pytest.raises(hls.Unsplittable):
+        hls.from_youtube(lambda a, b: data[a:b])
+
+
+def test_two_who_want_the_same_wait_for_one_read():
+    shelf, reads = hls.Shelf(2), []
+
+    def read():
+        reads.append(1)
+        time.sleep(0.05)
+        return "x"
+    threads = [threading.Thread(target=shelf.get, args=("k", read)) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(reads) == 1
+    with pytest.raises(OSError):
+        shelf.get("bad", lambda: (_ for _ in ()).throw(OSError()))
+    assert shelf.get("bad", lambda: "now") == "now"
+
+
+class Upstream:
+    def __init__(self, headers, status):
+        a, b = map(int, re.match(r"bytes=(\d+)-(\d+)", headers["Range"]).groups())
+        self.status_code, self.content = status, BLOCKS[a:b + 1] if status == 206 else b""
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def youtube(monkeypatch):
+    says = {"status": [], "fresh": [], "reads": 0}
+
+    def get(url, headers=None, **kw):
+        says["reads"] += 1
+        return Upstream(headers, says["status"].pop(0) if says["status"] else 206)
+
+    def resolve(vid, fresh=False):
+        says["fresh"].append(fresh)
+        return "https://upstream.invalid/a"
+    monkeypatch.setattr(service, "resolve_stream", resolve)
+    monkeypatch.setattr(server, "_http_get", get)
+    monkeypatch.setattr(server, "_hls_songs", hls.Shelf(9))
+    monkeypatch.setattr(server, "_hls_blocks", hls.Shelf(9))
+    return says
+
+
+@pytest.fixture
+def client(deck_env, youtube):
+    with TestClient(create_app({"owner": OWNER, "agent": AGENT}, prewarm=False), raise_server_exceptions=False) as c:
+        yield c
+
+
+def addresses(playlist: str) -> list[str]:
+    found = re.findall(r'URI="([^"]+)"', playlist) + [line for line in playlist.splitlines() if line and line[0] != "#"]
+    return [f"/api/hls/{VID}/{a}" for a in found]
+
+
+def test_a_player_can_follow_the_playlist(client):
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}")
+    assert (r.status_code, r.headers["content-type"]) == (200, "application/vnd.apple.mpegurl")
+    init, *pieces = addresses(r.text)
+    assert client.get(init).content.startswith(b"\x00\x00\x00")
+    got = []
+    for a in pieces:
+        p = client.get(a)
+        assert (p.status_code, p.headers.get("content-encoding")) == (200, None)
+        got += frames(p.content)[0]
+    assert got == blocks_frames()
+
+
+def test_no_token_no_song(client):
+    for part in ("index.m3u8", "y/init.mp4", "y/0.m4s", "f/0.m4s"):
+        assert client.get(f"/api/hls/{VID}/{part}").status_code == 401
+
+
+def test_what_isnt_there(client):
+    for part in ("y/99.m4s", "y/-1.m4s", "y/x", "z/0.m4s", "f/0.m4s", "y/../../etc"):
+        assert client.get(f"/api/hls/{VID}/{part}?t={OWNER}").status_code == 404, part
+    assert client.get(f"/api/hls/nope/index.m3u8?t={OWNER}").status_code == 400
+    assert client.get(f"/api/hls/nope/y/0.m4s?t={OWNER}").status_code == 400
+
+
+def test_a_refused_address_is_looked_up_once_more(client, youtube):
+    youtube["status"] = [403]
+    assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 200
+    assert youtube["fresh"].count(True) == 1
+
+
+def test_a_song_youtube_refuses(client, youtube):
+    youtube["status"] = [403, 403]
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}")
+    assert r.status_code == 502
+    assert "refused" in r.json()["error"]
+    assert client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").status_code == 200, "a refusal must not stick"
+
+
+def test_a_layout_that_cant_be_cut_up_plays_whole(client, monkeypatch):
+    monkeypatch.setattr(hls, "from_youtube", lambda read: (_ for _ in ()).throw(hls.Unsplittable("odd")))
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False)
+    assert (r.status_code, r.headers["location"]) == (307, f"/api/stream/{VID}?t={OWNER}")
+
+
+def test_a_download_plays_from_the_library_and_only_the_owner_learns_of_it(client, youtube, tmp_path):
+    path = tmp_path / "lib" / "Someone" / "Singles" / "Song.m4a"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(PLAIN.read_bytes())
+    log = Log()
+    log.add(log.new_job(label="Song"), VID, None, path, {"title": "Song", "artist": "Someone", "album": "Singles"})
+    mine = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}").text
+    assert "f/0.m4s" in mine
+    assert youtube["reads"] == 0
+    got = [f for a in addresses(mine)[1:] for f in frames(client.get(a).content)[0]]
+    assert got == blocks_frames()
+    assert "y/0.m4s" in client.get(f"/api/hls/{VID}/index.m3u8?t={AGENT}").text
+    assert client.get(f"/api/hls/{VID}/f/0.m4s?t={AGENT}").status_code == 404
+    assert client.get(f"/api/hls/{VID}/y/0.m4s?t={OWNER}").status_code == 200, "a song goes on from where its playlist said"
+
+
+def test_the_playlist_is_small_on_the_wire(client):
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", headers={"Accept-Encoding": "gzip"})
+    assert r.headers["content-encoding"] == "gzip"
+    assert int(r.headers["content-length"]) < 400

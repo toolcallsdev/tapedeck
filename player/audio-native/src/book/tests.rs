@@ -575,6 +575,24 @@ fn an_mp3_song_says_its_length_and_seeks() {
     rig.wait("the tone", 5.0, |r| r.p.position() > 30.1 && r.tone_after().is_some());
 }
 
+/// A jump in the moment the first bytes of an MP3 song come in: it was taken for an MP4, and had no length.
+#[test]
+fn a_jump_while_an_mp3_song_opens_leaves_it_its_length() {
+    let (_server, url) = Server::of(mp3_file(10.0, 5.0)).start();
+    let mut rig = Rig::new(false);
+    let mut without = Vec::new();
+    for n in 0..300 {
+        rig.p.load(&url);
+        std::thread::sleep(Duration::from_micros(n * 10));
+        rig.p.seek(2.0);
+        rig.wait("sound from 2 s", 5.0, |r| r.p.position() > 2.0);
+        if rig.p.duration().is_none_or(|d| (d - 10.0).abs() > 0.1) {
+            without.push((n, rig.p.duration()));
+        }
+    }
+    assert!(without.is_empty(), "{} of 300 have the wrong length: {:?}", without.len(), &without[..without.len().min(5)]);
+}
+
 // ---- The container says one thing, the decoder gives another ----
 
 /// `file` with the one place that has `from` changed to `to`.

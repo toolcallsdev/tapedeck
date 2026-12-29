@@ -1008,9 +1008,10 @@ fn decode_track(
     // A seek while the song's header is on its way interrupts that too. The header is needed for any place: read on.
     let open = || match &source {
         Source::Song(s) => loop {
-            match open_format(s.rewind_view()) {
-                Err(_) if s.shared().interrupt.swap(false, Ordering::Relaxed) => {}
-                opened => break opened.map(|f| (f, None)),
+            let opened = open_format(s.rewind_view());
+            // Also when it opened: an MP3 whose length was being counted then has none.
+            if !s.shared().interrupt.swap(false, Ordering::Relaxed) {
+                break opened.map(|f| (f, None));
             }
         },
         Source::Book(s) => Book::open(s.clone()).map(|(f, b)| (f, Some(b))),

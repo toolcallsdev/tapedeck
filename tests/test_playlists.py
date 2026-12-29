@@ -114,6 +114,12 @@ def test_apple_page_without_data_says_so():
     ("https://youtu.be/dQw4w9WgXcQ?si=x&list=PLabc_123-XYZ", ("youtube", "PLabc_123-XYZ")),
     ("https://music.youtube.com/browse/VLPLabc_123-XYZ", ("youtube", "PLabc_123-XYZ")),
     ("music.apple.com/gb/album/some-album/1440857781", ("apple", "music.apple.com/gb/album/some-album/1440857781")),
+    ("(music.youtube.com/playlist?list=PLabc_123-XYZ)", ("youtube", "PLabc_123-XYZ")),
+    ("Music.Apple.com/US/Album/some-album/1440857781", ("apple", "Music.Apple.com/US/Album/some-album/1440857781")),
+    ("https://evil.example/?youtube.com/playlist?list=PLabc", None),
+    ("https://evil.example/a+youtube.com/playlist?list=PLabc", None),
+    ("https://evil.example/?u=music.apple.com/us/album/x/123", None),
+    ("https://user:music.apple.com/us/album/x/123", None),
     ("https://youtu.be/dQw4w9WgXcQ", None),
     ("https://notyoutube.com/playlist?list=PLabc", None),
     ("https://example.com/youtube.com/playlist?list=PLabc", None),
@@ -123,6 +129,23 @@ def test_apple_page_without_data_says_so():
 ])
 def test_link_kinds(link, want):
     assert importer.classify(link) == want
+
+
+def test_a_long_text_of_almost_links_is_read_at_once():
+    began = time.monotonic()
+    for part in ("!youtube.com/playlist?", " youtube.com/watch?", " youtu.be/a?", " https://youtube.com/playlist?", " music.apple.com/us/album/"):
+        assert importer.classify(part * 6000) is None
+    assert time.monotonic() - began < 1
+
+
+def test_apple_links_are_fetched_in_lower_case():
+    assert apple.parse_link("Music.Apple.com/US/Album/Some-Album/1440857781") == "https://music.apple.com/us/album/Some-Album/1440857781"
+
+
+@pytest.mark.parametrize("ref", ["LM", "lm"])
+def test_liked_music_says_why_its_link_cant_be_read(ref):
+    with pytest.raises(ValueError, match="Liked Music is private"):
+        importer.read_link(f"music.youtube.com/playlist?list={ref}", None)
 
 
 class FakeYTM:

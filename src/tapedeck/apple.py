@@ -15,7 +15,9 @@ from .models import Track, Unreachable
 
 # The name part is optional: a share link can be music.apple.com/us/playlist/pl.u-… with no name. Country codes may
 # come in upper case (US) from some share sheets.
-LINK = re.compile(r"(?<![\w.@/-])(?:https?://)?(?:embed\.)?music\.apple\.com/([a-zA-Z]{2})/(playlist|album)/(?:([^/?#\s]+)/)?((?:pl\.)?[\w.-]+)")
+ALONE = r"""(?<![^\s(<\[{"'])"""  # nothing before it, or a space, bracket or quote
+LINK = re.compile(r"(?:https?://|" + ALONE + r")(?:embed\.)?music\.apple\.com/([a-z]{2})/(playlist|album)/(?:([^/?#\s]+)/)?((?:pl\.)?[\w.-]+)",
+                  re.IGNORECASE)
 SERVER_DATA = re.compile(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', re.DOTALL)
 LD_JSON = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.DOTALL)
 MAX_BYTES = 4 * 1024 * 1024
@@ -48,7 +50,7 @@ def parse_link(text: str) -> str | None:
     cc, kind, slug, ident = m.groups()
     if unquote(slug or "") in (".", "..") or unquote(ident) in (".", ".."):
         return None
-    return f"https://music.apple.com/{cc.lower()}/{kind}/" + (f"{slug}/" if slug else "") + ident
+    return f"https://music.apple.com/{cc.lower()}/{kind.lower()}/" + (f"{slug}/" if slug else "") + ident
 
 
 def _collect_sections(o, out: list[dict]) -> None:

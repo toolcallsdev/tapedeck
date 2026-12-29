@@ -1861,7 +1861,7 @@ $("#lib-add").addEventListener("click", (e) => { e.stopPropagation(); showMenu(e
 // The link becomes a playlist of yours. look: only list its songs, to download them (the empty Downloads page).
 function importLink(look = false) {
   const asked = TOKEN;
-  const field = h("input", { type: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+  const field = h("input", { type: "text", inputmode: "url", class: "field", required: true, placeholder: "https://", "aria-label": "Playlist link", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
   const wrong = h("p", { class: "sheet-bad", role: "alert", hidden: true }), go = h("button", { type: "submit", class: "pill primary" }, look ? "Open" : "Import");
   openSheet("Import from a link", h("form", { class: "sheet-b", onsubmit: async (e) => {
     e.preventDefault();

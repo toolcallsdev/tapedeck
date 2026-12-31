@@ -208,7 +208,7 @@ def from_youtube(read: Callable[[int, int], bytes]) -> Song:
     for _, ticks in first_samples:
         first_begins.append(first_begins[-1] + ticks)
     total = first_begins[-1] + sum(ticks for _, ticks in index[1:])
-    if not frame or len(first_samples) > FRAMES_MAX or total / frame > FRAMES_MAX or total / rate > SECONDS_MAX:
+    if total / frame > FRAMES_MAX or total / rate > SECONDS_MAX:
         raise Unsplittable("no song has that much sound, or that little")
     blocks, lengths, starts = [], [], []
     for k, (size, ticks) in enumerate(index):

@@ -866,6 +866,9 @@ final class Player {
             if let problem = said.problem {
                 self.streamFailed(track, problem, reached: said.reached)
             } else if pieces {
+                // `streamProblem` shares the server's lookup with the playlist; give HLS a moment to sound once it unblocks.
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
                 self.retriedID = id
                 self.reload()
             }

@@ -139,23 +139,28 @@ final class SongStarts {
 
     /// nil: the server plays this song whole.
     nonisolated private static func start(_ url: URL, _ session: URLSession) async -> Result<SongStart?, Failure> {
-        /// nil: sent on to the whole song. A Wi-Fi's sign-in page answers too, with a page or a redirect of its own; that isn't the server.
-        func get(_ url: URL) async throws(Failure) -> Data? {
+        enum Answer { case data(Data), redirect, whole }
+        /// `.redirect`: sent on to the whole song. A Wi-Fi's sign-in page answers too, with a page or a redirect of its own; that isn't the server.
+        func get(_ url: URL, piece: Bool = false) async throws(Failure) -> Answer {
             guard let (data, response) = try? await session.data(from: url, delegate: StayHere()) else { throw .unreachable }
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-            case 200 where !data.isEmpty: return data
-            case 307: return nil
+            case 200 where !data.isEmpty: return .data(data)
+            case 307: return .redirect
+            case 502 where piece: return .whole
             case 400...: throw .refused
             default: throw .unreachable
             }
         }
         do throws(Failure) {
-            guard let text = try await get(url) else { return .success(nil) }
+            guard case .data(let text) = try await get(url) else { return .success(nil) }
             guard let plan = SongStart.plan(String(decoding: text, as: UTF8.self), at: url) else { throw .refused }
             var contents: [Data] = []
             for file in plan.files {
-                guard let data = try await get(file.url) else { throw .unreachable }
-                contents.append(data)
+                switch try await get(file.url, piece: true) {
+                case .data(let data): contents.append(data)
+                case .whole: return .success(nil)
+                case .redirect: throw .unreachable
+                }
             }
             return .success(SongStart(plan: plan, contents: contents))
         } catch { return .failure(error) }

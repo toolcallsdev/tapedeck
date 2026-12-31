@@ -851,17 +851,24 @@ final class Player {
         }
     }
 
-    /// A stream that hasn't produced half a second of audio 20 s after it started is checked once. Without a connection it is left
-    /// alone: the song may still start when the signal is back.
+    /// A stream that hasn't produced half a second of audio after it started is checked once. Without a connection it is left
+    /// alone: the song may still start when the signal is back. If HLS pieces stalled while the whole stream answers fine, step
+    /// down through `deckSong` (kept start -> server pieces -> whole file) instead of hanging at 0:00.
     private func watchStart(_ track: Track) {
         startCheck?.cancel()
         guard !Self.demo, let id = track.videoId, let client, music.currentURL?.isFileURL == false else { return }
+        let pieces = music.currentURL?.path().hasSuffix("index.m3u8") == true
         startCheck = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(pieces ? 10 : 20))
             guard !Task.isCancelled, let self, self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            guard let said = try? await Self.streamProblem(client, client.streamURL(id)), let problem = said.problem, !Task.isCancelled,
+            guard let said = try? await Self.streamProblem(client, client.streamURL(id)), !Task.isCancelled,
                   self.current?.videoId == id, self.isPlaying, self.time < 0.5 else { return }
-            self.streamFailed(track, problem, reached: said.reached)
+            if let problem = said.problem {
+                self.streamFailed(track, problem, reached: said.reached)
+            } else if pieces {
+                self.retriedID = id
+                self.reload()
+            }
         }
     }
 

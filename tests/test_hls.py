@@ -350,3 +350,52 @@ def test_the_playlist_is_small_on_the_wire(client):
     r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", headers={"Accept-Encoding": "gzip"})
     assert r.headers["content-encoding"] == "gzip"
     assert int(r.headers["content-length"]) < 400
+
+
+def _primed_blocks(priming: int = 1600, only_first: bool = False) -> bytes:
+    """Copy of BLOCKS with `priming` ticks subtracted from sidx[0]'s subsegment_duration (as YouTube Music's elst does)."""
+    si, _ = hls._find(BLOCKS, "sidx")
+    wide = BLOCKS[si] > 0
+    count_at = si + (28 if wide else 20) + 2
+    first_ticks_at = count_at + 2 + 4
+    ticks = hls._u32(BLOCKS, first_ticks_at)
+    out = bytearray(BLOCKS)
+    out[first_ticks_at:first_ticks_at + 4] = (ticks - priming).to_bytes(4, "big")
+    if only_first:
+        out[count_at:count_at + 2] = (1).to_bytes(2, "big")
+    return bytes(out)
+
+
+def test_priming_delay_in_first_block_index_still_plays(client, youtube):
+    """YouTube Music AAC tracks have an elst priming delay (typically 1600 ticks) subtracted from sidx[0],
+    so ceil(sidx[0]/1024) is one frame short of block 0's real sample count."""
+    primed = _primed_blocks(1600)
+    song = hls.from_youtube(lambda a, b: primed[a:b])
+    assert sound_of(song) == blocks_frames()
+    youtube["file"] = primed
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}")
+    assert r.status_code == 200
+    got = []
+    for a in addresses(r.text)[1:]:
+        p = client.get(a)
+        assert p.status_code == 200, a
+        got += frames(p.content)[0]
+    assert got == blocks_frames()
+
+
+def test_one_block_primed_song_keeps_all_frames():
+    primed = _primed_blocks(1600, only_first=True)
+    song = hls.from_youtube(lambda a, b: primed[a:b])
+    moofs = [start for kind, start, _, _ in hls._boxes(BLOCKS) if kind == b"moof"]
+    first_only = frames(BLOCKS[moofs[0]:moofs[1]])[0]
+    assert sound_of(song) == first_only
+
+
+def test_truncated_first_block_redirects_on_playlist_instead_of_502(client, youtube):
+    moofs = [start for kind, start, _, _ in hls._boxes(BLOCKS) if kind == b"moof"]
+    cut = bytearray(BLOCKS[:moofs[1] - 500])
+    mdat = cut.index(b"mdat", moofs[0])
+    cut[mdat - 4:mdat] = bytes(4)
+    youtube["file"] = bytes(cut)
+    r = client.get(f"/api/hls/{VID}/index.m3u8?t={OWNER}", follow_redirects=False)
+    assert (r.status_code, r.headers.get("location")) == (307, f"/api/stream/{VID}?t={OWNER}")

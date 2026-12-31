@@ -201,41 +201,65 @@ def _visitor(force: bool = False) -> str | None:
             raise flight.error
 
 
+def _drop_visitor(bad: str) -> None:
+    """Drop `bad` if it is still the cached visitor id, so concurrent callers don't clobber a good replacement."""
+    global _visitor_flight
+    with _fast_lock:
+        if _fast["visitor"] == bad:
+            _fast["session"], _fast["visitor"], _fast["at"] = None, None, 0.0
+            _fast["gen"] += 1
+            _visitor_flight = None
+
+
+def _capped_experiment(url: str) -> bool:
+    """2026-12-30: YouTube experiment `fexp=52227522` on VISIONOS visitorData returns HTTP 403 on `Range: bytes=0-`
+    and any byte range past ~1 MB (~60 s) for YouTube Music tracks; rotating visitorData clears it."""
+    from urllib.parse import parse_qs, urlparse
+    return any("52227522" in v.split(",") for v in parse_qs(urlparse(url).query).get("fexp", ()))
+
+
 def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
     """(m4a URL, length in seconds) from one player call, or None to fall back to yt-dlp. Raises Blocked on a bot check."""
-    vd = _visitor()
-    if not vd:
-        return None
-    body = {"context": {"client": {**_VISION, "visitorData": vd}}, "videoId": video_id,
-            "contentCheckOk": True, "racyCheckOk": True}
-    headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
-               "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
-    resp = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies())
-    try:
-        j = resp.json()
-    finally:
-        close = getattr(resp, "close", None)
-        if callable(close):
-            close()
-    if not isinstance(j, dict):
-        return None
-    status = j.get("playabilityStatus")
-    if not isinstance(status, dict):
-        status = {}
-    if status.get("status") != "OK":
-        reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
-        if _bot_check(reason):
-            raise Blocked()
-        if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
-            raise Gone("This song isn't on YouTube anymore.")
-        return None
-    streaming = j.get("streamingData")
-    formats = streaming.get("adaptiveFormats") if isinstance(streaming, dict) else None
-    for f in formats or []:
-        if isinstance(f, dict) and f.get("itag") == 140 and isinstance(f.get("url"), str) and f["url"]:
-            ms = f.get("approxDurationMs")
-            return f["url"], (int(ms) / 1000 if ms and str(ms).isdigit() else None)
-    return None  # signed (cipher) URLs or no m4a: yt-dlp knows how to handle those
+    for _ in range(5):
+        vd = _visitor()
+        if not vd:
+            return None
+        body = {"context": {"client": {**_VISION, "visitorData": vd}}, "videoId": video_id,
+                "contentCheckOk": True, "racyCheckOk": True}
+        headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
+                   "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
+        resp = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies())
+        try:
+            j = resp.json()
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(j, dict):
+            return None
+        status = j.get("playabilityStatus")
+        if not isinstance(status, dict):
+            status = {}
+        if status.get("status") != "OK":
+            reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
+            if _bot_check(reason):
+                raise Blocked()
+            if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
+                raise Gone("This song isn't on YouTube anymore.")
+            return None
+        streaming = j.get("streamingData")
+        formats = streaming.get("adaptiveFormats") if isinstance(streaming, dict) else None
+        for f in formats or []:
+            if isinstance(f, dict) and f.get("itag") == 140 and isinstance(f.get("url"), str) and f["url"]:
+                if _capped_experiment(f["url"]):
+                    logger.info("fast resolve hit range-capped fexp=52227522; rotating visitor id")
+                    _drop_visitor(vd)
+                    break
+                ms = f.get("approxDurationMs")
+                return f["url"], (int(ms) / 1000 if ms and str(ms).isdigit() else None)
+        else:
+            return None  # signed (cipher) URLs or no m4a: yt-dlp knows how to handle those
+    return None
 
 
 def resolve(video_id: str, *, use_fast: bool = True) -> str:

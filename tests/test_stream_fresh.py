@@ -72,3 +72,92 @@ def test_a_visitor_fetched_across_a_reset_is_not_kept(monkeypatch):
     monkeypatch.setattr(stream, "_session", lambda: Old())
     assert stream._visitor() == "from-old-session"  # this caller still gets an answer
     assert stream._fast["visitor"] is None  # but it isn't cached for the next song
+
+
+def test_fast_resolve_rotates_past_range_capped_experiment(monkeypatch):
+    """YouTube experiment fexp=52227522 caps range requests at ~1 MB (403 on bytes=0- and past 60 s)."""
+    _cached(monkeypatch)
+    monkeypatch.setitem(stream._fast, "visitor", "bad-visitor")
+    visitors = iter(["good-visitor"])
+    calls = []
+
+    class FakeResp:
+        def __init__(self, url):
+            self._url = url
+
+        def json(self):
+            return {"playabilityStatus": {"status": "OK"},
+                    "streamingData": {"adaptiveFormats": [{"itag": 140, "url": self._url, "approxDurationMs": "115428"}]}}
+
+        def close(self):
+            pass
+
+    class FakeSession:
+        def get(self, url, **kw):
+            class Page:
+                text = f'"VISITOR_DATA":"{next(visitors)}"'
+
+                def close(self):
+                    pass
+            return Page()
+
+        def post(self, url, json=None, **kw):
+            vd = json["context"]["client"]["visitorData"]
+            calls.append(vd)
+            fexp = "51565115,52227522" if vd == "bad-visitor" else "51565116"
+            return FakeResp(f"https://rr5.googlevideo.com/videoplayback?itag=140&fexp={fexp}&c=VISIONOS")
+
+    monkeypatch.setattr(stream, "_session", lambda: FakeSession())
+    got = stream.fast_resolve("y94MLroPZDw")
+    assert got is not None
+    assert "52227522" not in got[0]
+    assert calls == ["bad-visitor", "good-visitor"]
+    assert stream._fast["visitor"] == "good-visitor"
+
+
+def test_fast_resolve_returns_none_and_clears_visitor_when_all_attempts_capped(monkeypatch):
+    _cached(monkeypatch)
+    monkeypatch.setitem(stream._fast, "visitor", "bad-0")
+    monkeypatch.setitem(stream._fast, "reset_at", 12345.0)
+    visitors = iter(["bad-1", "bad-2", "bad-3", "bad-4"])
+    calls = []
+
+    class FakeResp:
+        def json(self):
+            return {"playabilityStatus": {"status": "OK"},
+                    "streamingData": {"adaptiveFormats": [{
+                        "itag": 140,
+                        "url": "https://rr5.googlevideo.com/videoplayback?itag=140&fexp=51565115,52227522&c=VISIONOS",
+                        "approxDurationMs": "115428",
+                    }]}}
+
+        def close(self):
+            pass
+
+    class FakeSession:
+        def get(self, url, **kw):
+            class Page:
+                text = f'"VISITOR_DATA":"{next(visitors)}"'
+
+                def close(self):
+                    pass
+            return Page()
+
+        def post(self, url, json=None, **kw):
+            calls.append(json["context"]["client"]["visitorData"])
+            return FakeResp()
+
+    monkeypatch.setattr(stream, "_session", lambda: FakeSession())
+    assert stream.fast_resolve("y94MLroPZDw") is None
+    assert calls == ["bad-0", "bad-1", "bad-2", "bad-3", "bad-4"]
+    assert stream._fast["visitor"] is None
+    assert stream._fast["reset_at"] == 12345.0
+
+
+def test_drop_visitor_does_not_clobber_newer_visitor(monkeypatch):
+    _cached(monkeypatch)
+    monkeypatch.setitem(stream._fast, "visitor", "good-visitor")
+    stream._drop_visitor("stale-bad-visitor")
+    assert stream._fast["visitor"] == "good-visitor"
+    stream._drop_visitor("good-visitor")
+    assert stream._fast["visitor"] is None

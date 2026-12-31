@@ -195,16 +195,32 @@ def from_youtube(read: Callable[[int, int], bytes]) -> Song:
     index = [struct.unpack_from(">II", head, i + 12 * k) for k in range(count)]
     if not index or not all(0 < size <= BLOCK_MAX and ticks for size, ticks in index):
         raise Unsplittable("the index doesn't point at blocks of sound")
-    frame = _block_samples(read(offset, offset + index[0][0]))[0][0][1]  # ticks: 1024, 2048 in HE-AAC
-    total = sum(ticks for _, ticks in index)
-    if not frame or total / frame > FRAMES_MAX or total / rate > SECONDS_MAX:
+    first_block = read(offset, offset + index[0][0])
+    first_samples, _, first_sound = _block_samples(first_block)
+    if not first_samples or not all(ticks for _, ticks in first_samples):
+        raise Unsplittable("no sound in the first block")
+    if first_sound + sum(size for size, _ in first_samples) > len(first_block):
+        raise Unsplittable("the first block's sound is cut off")
+    frame = first_samples[0][1]  # ticks: 1024, 2048 in HE-AAC
+    # YouTube Music AAC tracks carry an `elst` priming offset (typically 1600 ticks) that `sidx[0]` subtracts from
+    # its presentation duration while block 0's `trun` still holds every frame. Use the parsed first block directly.
+    first_begins = [0]
+    for _, ticks in first_samples:
+        first_begins.append(first_begins[-1] + ticks)
+    total = first_begins[-1] + sum(ticks for _, ticks in index[1:])
+    if not frame or len(first_samples) > FRAMES_MAX or total / frame > FRAMES_MAX or total / rate > SECONDS_MAX:
         raise Unsplittable("no song has that much sound, or that little")
     blocks, lengths, starts = [], [], []
-    for size, ticks in index:
-        shares = _shares(-(-ticks // frame), ticks / rate, opening=not blocks)
+    for k, (size, ticks) in enumerate(index):
+        if k == 0:
+            shares = _shares(len(first_samples), first_begins[-1] / rate, opening=True)
+            part_lengths = [(first_begins[b] - first_begins[a]) / rate for a, b in pairwise(shares)]
+        else:
+            shares = _shares(-(-ticks // frame), ticks / rate, opening=False)
+            part_lengths = [(min(b * frame, ticks) - a * frame) / rate for a, b in pairwise(shares)]
         starts.append(len(lengths))
         blocks.append((offset, size, shares))
-        lengths += [(min(b * frame, ticks) - a * frame) / rate for a, b in pairwise(shares)]
+        lengths += part_lengths
         offset += size
 
     @_readable

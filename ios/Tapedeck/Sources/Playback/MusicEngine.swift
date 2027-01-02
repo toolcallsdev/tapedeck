@@ -1,6 +1,7 @@
 import AVFoundation
 import Observation
 import os
+import TapeDeckKit
 
 // Ported from an earlier iPhone player's MusicEngine.swift. Changed: a song carries the item time it ends at (`DeckSong.end`), because the
 // server's YouTube streams claim twice their real length; the deck stops each item there so the queue player hands over on time.
@@ -30,6 +31,10 @@ protocol MusicDeck: AnyObject {
     var itemTime: Double { get }
     var itemDuration: Double? { get }           // the song's end if known, else the item's duration once numeric
     var pausesAtEnd: Bool { get set }           // actionAtItemEnd .pause when true, .advance when false
+    /// Whether the real-time equalizer tap should be attached to items on this deck (`false` = `audioMix = nil`).
+    var equalizerEnabled: Bool { get set }
+    /// The currently playing `AVPlayerItem` when backed by AVQueuePlayer (nil for test fakes).
+    var currentItem: AVPlayerItem? { get }
     /// The last item that failed did so because iOS restarted its media service: its file or stream is fine.
     var servicesWereReset: Bool { get }
     /// Reported by the deck: a 0.5 s tick of the current item, the id of an item that played to its end, an item that failed,
@@ -47,6 +52,14 @@ protocol MusicDeck: AnyObject {
     func seek(to seconds: Double)
     func setEnd(_ seconds: Double, of id: String)   // where a song already in the deck ends
     func clear()
+}
+
+extension MusicDeck {
+    var equalizerEnabled: Bool {
+        get { false }
+        set {}
+    }
+    var currentItem: AVPlayerItem? { nil }
 }
 
 enum TransitionKind: String, Sendable { case gapless, crossfade, plain, cut }
@@ -79,6 +92,7 @@ final class QueueDeck: MusicDeck {
         var failed = false
     }
     private var entries: [ObjectIdentifier: Entry] = [:]
+    private var eqAttachTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     /// The item whose end the engine is hearing about right now. The player may or may not have moved past it yet, so the
     /// deck reports its queue without it: the same view an already-advanced AVQueuePlayer gives.
     private var finishing: ObjectIdentifier?
@@ -170,6 +184,13 @@ final class QueueDeck: MusicDeck {
         get { player.actionAtItemEnd == .pause }
         set { player.actionAtItemEnd = newValue ? .pause : .advance }
     }
+    var currentItem: AVPlayerItem? { player.currentItem }
+    var equalizerEnabled = false {
+        didSet {
+            guard equalizerEnabled != oldValue else { return }
+            syncEqualizerMixes()
+        }
+    }
 
     func setBoundary(at seconds: Double?) {
         if let boundaryObserver { player.removeTimeObserver(boundaryObserver); self.boundaryObserver = nil }
@@ -185,12 +206,46 @@ final class QueueDeck: MusicDeck {
         item.allowedAudioSpatializationFormats = .monoStereoAndMultichannel
         if let end = song.end { item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 600) }
         let status = item.observe(\.status, options: [.new]) { [weak self, weak item] _, _ in
-            guard let item, item.status == .failed else { return }
-            let key = ObjectIdentifier(item), reset = Self.meansReset(item.error)
-            Task { @MainActor in self?.reportFailure(key, reset: reset) }
+            guard let item else { return }
+            let itemStatus = item.status
+            let key = ObjectIdentifier(item)
+            if itemStatus == .failed {
+                let reset = Self.meansReset(item.error)
+                Task { @MainActor in self?.reportFailure(key, reset: reset) }
+            } else if itemStatus == .readyToPlay {
+                Task { @MainActor [weak self, weak item] in
+                    guard let self, let item, self.equalizerEnabled, item.audioMix == nil else { return }
+                    self.attachEqualizerIfEnabled(to: item)
+                }
+            }
         }
         entries[ObjectIdentifier(item)] = Entry(item: item, id: song.id, end: song.end, exact: song.exact, status: status)
+        if equalizerEnabled {
+            attachEqualizerIfEnabled(to: item)
+        }
         return item
+    }
+
+    private func syncEqualizerMixes() {
+        if !equalizerEnabled {
+            for task in eqAttachTasks.values { task.cancel() }
+            eqAttachTasks.removeAll()
+            for entry in entries.values {
+                EqualizerAudioTap.detach(from: entry.item)
+            }
+            return
+        }
+        for entry in entries.values {
+            attachEqualizerIfEnabled(to: entry.item)
+        }
+    }
+
+    private func attachEqualizerIfEnabled(to item: AVPlayerItem) {
+        let key = ObjectIdentifier(item)
+        eqAttachTasks[key]?.cancel()
+        eqAttachTasks[key] = EqualizerAudioTap.attach(to: item) { [weak self] in
+            self?.equalizerEnabled == true
+        }
     }
 
     /// Tells `onItemEnd` about an item once, whether it came from `didPlayToEndTimeNotification` or `currentItem` KVO.
@@ -215,6 +270,10 @@ final class QueueDeck: MusicDeck {
     /// Entries of items that left the queue (played or removed) are dropped.
     private func prune() {
         let live = Set(player.items().map(ObjectIdentifier.init))
+        for (key, task) in eqAttachTasks where !live.contains(key) {
+            task.cancel()
+        }
+        eqAttachTasks = eqAttachTasks.filter { live.contains($0.key) }
         entries = entries.filter { live.contains($0.key) }
     }
 
@@ -223,6 +282,8 @@ final class QueueDeck: MusicDeck {
         manualChange = true
         player.pause()
         player.removeAllItems()
+        for task in eqAttachTasks.values { task.cancel() }
+        eqAttachTasks.removeAll()
         entries.removeAll()
         let new = item(song)
         // The first second is enough to start with (by itself it waits for about three); `onTick`'s observer lets it load ahead again.
@@ -268,6 +329,8 @@ final class QueueDeck: MusicDeck {
         manualChange = true
         player.pause()
         player.removeAllItems()
+        for task in eqAttachTasks.values { task.cancel() }
+        eqAttachTasks.removeAll()
         entries.removeAll()
         setBoundary(at: nil)
         manualChange = false
@@ -284,6 +347,12 @@ final class MusicEngine {
         var song: DeckSong
         /// Seconds of fade asked for; 0 for a gapless hand-over.
         let requested: Double
+        /// Optional silence-trimmed cue points (local/cached files).
+        let cue: CrossfadeCue?
+        /// Effective fade duration once bounded by `CrossfadeTransitionPlan` (equals `requested` when no cue).
+        var effectiveOverlap: Double
+        /// Seconds into the incoming track where the fade starts (leading silence trim).
+        var incomingMixIn: Double = 0
         /// The song sits in the active deck's queue (gapless).
         var queued = false
         /// Item time on the current song where the fade starts, once a boundary is set there.
@@ -293,9 +362,19 @@ final class MusicEngine {
         /// The song was not ready when the fade was due, so it starts when the current one ends.
         var skipped = false
         var id: String { song.id }
+
+        init(song: DeckSong, requested: Double, cue: CrossfadeCue? = nil) {
+            self.song = song
+            self.requested = requested
+            self.cue = cue
+            self.effectiveOverlap = requested
+        }
     }
-    private struct Fade { let from: String, to: String, overlap: Double, outgoingGain: Float; var lastLoggedAt = -1.0 }
-    private struct Pending { let next: DeckSong?; let overlap: Double }
+    private struct Fade {
+        let from: String, to: String, overlap: Double, outgoingGain: Float, incomingMixIn: Double
+        var lastLoggedAt = -1.0
+    }
+    private struct Pending { let next: DeckSong?; let overlap: Double; let cue: CrossfadeCue? }
     private enum FadeEnd { case complete, cut }
 
     @ObservationIgnored private let decks: [MusicDeck]
@@ -352,10 +431,28 @@ final class MusicEngine {
     var outputVolume: Float { deck.volume }
     /// The current song's length as the deck knows it (its end time, else the item's duration).
     var itemDuration: Double? { deck.itemDuration }
+    /// The active `AVPlayerItem`, if backed by `QueueDeck`.
+    var currentItem: AVPlayerItem? { deck.currentItem }
 
     /// How fast everything plays: a book's speed, 1 for songs.
     var rate: Float = 1 {
         didSet { for d in decks { d.rate = rate } }
+    }
+
+    /// Enables or bypasses (`audioMix = nil`) the real-time equalizer tap across both decks.
+    func setEqualizerEnabled(_ enabled: Bool) {
+        for d in decks { d.equalizerEnabled = enabled }
+    }
+
+    /// Updates the current song's ReplayGain / normalization gain live without reloading the stream.
+    func setCurrentGain(_ newGain: Float) {
+        gain = newGain
+        applyVolume()
+    }
+
+    /// Updates the queued/planned next song's gain live.
+    func setNextGain(_ newGain: Float) {
+        plan?.song.gain = newGain
     }
 
     // MARK: Transport
@@ -382,10 +479,10 @@ final class MusicEngine {
 
     /// The song to play after this one, or nil for none, and the seconds the two should sound together (0 = a gapless hand-over).
     /// Called again after every queue change, so it replaces the last answer. While a fade runs the answer waits for its end.
-    func prepare(next: DeckSong?, overlap: Double) {
+    func prepare(next: DeckSong?, overlap: Double, cue: CrossfadeCue? = nil) {
         guard currentID != nil else { return }
         if isFading {
-            pending = Pending(next: next, overlap: overlap)
+            pending = Pending(next: next, overlap: overlap, cue: cue)
             return
         }
         guard let next else {
@@ -395,13 +492,15 @@ final class MusicEngine {
             return
         }
         let requested = overlap >= CrossfadeRules.minimumOverlap ? overlap : 0
+        let resolvedCue = requested > 0 ? cue : nil
         if let p = plan, p.song.id == next.id, p.song.end == next.end, p.requested == requested,
+           p.cue == resolvedCue,
            p.song.url == next.url || isDue(p) {
             plan?.song.gain = next.gain
             return
         }
         disarm()
-        plan = Plan(song: next, requested: requested)
+        plan = Plan(song: next, requested: requested, cue: resolvedCue)
         arm(at: deck.itemTime)
     }
 
@@ -469,8 +568,26 @@ final class MusicEngine {
         if p.requested > 0 {
             deck.pausesAtEnd = true
             guard let duration = deck.itemDuration else { return }
-            if let start = CrossfadeRules.fadeStart(duration: duration, overlap: p.requested, armedAt: time) {
+            if let cue = p.cue {
+                let transition = CrossfadeTransitionPlan.make(
+                    cue: cue,
+                    outgoingDuration: duration,
+                    incomingDuration: p.song.end ?? 0,
+                    fadeDuration: p.requested
+                )
+                if transition.fadeDuration >= CrossfadeRules.minimumOverlap, time < transition.fadeStart {
+                    p.fadeAt = transition.fadeStart
+                    p.effectiveOverlap = transition.fadeDuration
+                    p.incomingMixIn = transition.incomingMixIn
+                    plan = p
+                    deck.setBoundary(at: transition.fadeStart)
+                    preloadIfDue()
+                    return
+                }
+            } else if let start = CrossfadeRules.fadeStart(duration: duration, overlap: p.requested, armedAt: time) {
                 p.fadeAt = start
+                p.effectiveOverlap = p.requested
+                p.incomingMixIn = 0
                 plan = p
                 deck.setBoundary(at: start)
                 preloadIfDue()
@@ -484,6 +601,7 @@ final class MusicEngine {
         p.queued = true
         p.fadeAt = nil
         p.preloaded = false
+        p.incomingMixIn = 0
         plan = p
     }
 
@@ -492,6 +610,7 @@ final class MusicEngine {
         guard !isFading, var p = plan, !p.queued, !p.preloaded, let at = p.fadeAt,
               deck.itemTime >= at - CrossfadeRules.prepareLead else { return }
         idle.load(p.song)
+        if p.incomingMixIn > 0 { idle.seek(to: p.incomingMixIn) }
         idle.volume = 0
         idle.pausesAtEnd = true
         p.preloaded = true
@@ -505,6 +624,7 @@ final class MusicEngine {
         deck.setBoundary(at: nil)
         if !p.preloaded {   // the lead-time load never ran (the clock jumped); load now and see whether it is ready
             idle.load(p.song)
+            if p.incomingMixIn > 0 { idle.seek(to: p.incomingMixIn) }
             idle.pausesAtEnd = true
             p.preloaded = true
         }
@@ -529,7 +649,7 @@ final class MusicEngine {
         deck.pausesAtEnd = true
         awaitingTick = nil
         isFading = true
-        fade = Fade(from: from, to: p.id, overlap: p.requested, outgoingGain: outgoingGain)
+        fade = Fade(from: from, to: p.id, overlap: p.effectiveOverlap, outgoingGain: outgoingGain, incomingMixIn: p.incomingMixIn)
         append(TransitionRecord(from: from, to: p.id, kind: .crossfade, gapMs: nil, overlapMs: nil))
         if scheduleFadeTimer {
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -545,13 +665,13 @@ final class MusicEngine {
     /// Sets both volumes from how far the incoming song has played; ends the fade when it has played the overlap.
     private func updateFade() {
         guard isFading, var f = fade else { return }
-        let t = deck.itemTime
-        let progress = min(max(t / f.overlap, 0), 1)
+        let elapsed = max(0, deck.itemTime - f.incomingMixIn)
+        let progress = min(max(elapsed / f.overlap, 0), 1)
         let g = CrossfadeRules.gains(progress: progress)
         idle.volume = g.outgoing * f.outgoingGain      // the idle deck is the outgoing one
         deck.volume = g.incoming * gain
-        if t - f.lastLoggedAt >= 0.5 || progress >= 1 {
-            f.lastLoggedAt = t
+        if elapsed - f.lastLoggedAt >= 0.5 || progress >= 1 {
+            f.lastLoggedAt = elapsed
             fade = f
         }
         if progress >= 1 { endFade(.complete) }
@@ -562,7 +682,7 @@ final class MusicEngine {
         guard isFading, let f = fade else { return }
         fadeTimer?.invalidate()
         fadeTimer = nil
-        let overlapMs = 1000 * deck.itemTime
+        let overlapMs = 1000 * max(0, deck.itemTime - f.incomingMixIn)
         idle.clear()
         isFading = false
         fade = nil
@@ -573,7 +693,7 @@ final class MusicEngine {
         }
         let waiting = pending
         pending = nil
-        if applyPending, let waiting { prepare(next: waiting.next, overlap: waiting.overlap) }
+        if applyPending, let waiting { prepare(next: waiting.next, overlap: waiting.overlap, cue: waiting.cue) }
     }
 
     // MARK: Hearing the decks

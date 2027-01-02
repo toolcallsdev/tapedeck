@@ -132,6 +132,55 @@ final class OfflineIndexTests: XCTestCase {
         XCTAssertEqual(OfflineSize.text(12_400_000), "12 MB")
         XCTAssertEqual(OfflineSize.text(1_340_000_000), "1.3 GB")
     }
+
+    func testSharedPinsRetainEntryUntilFinalPinRemoved() {
+        var index = OfflineIndex()
+        // First downloaded as an individual track (default pin "track:aaa")
+        let first = index.want([song("aaa")], at: t0)
+        XCTAssertEqual(first.map(\.videoId), ["aaa"])
+        XCTAssertTrue(index.finished("aaa", file: "aaa.m4a", bytes: 4_000, revision: "\"rev1\""))
+        XCTAssertEqual(index.entry("aaa")?.pins, ["track:aaa"])
+        XCTAssertEqual(index.entry("aaa")?.revision, "\"rev1\"")
+
+        // Adding album pin to an already-downloaded song attaches the pin without redownloading.
+        let second = index.want([song("aaa"), song("bbb")], pin: "album:A1", at: t0)
+        XCTAssertEqual(second.map(\.videoId), ["bbb"])
+        XCTAssertEqual(index.entry("aaa")?.pins, ["track:aaa", "album:A1"])
+        XCTAssertEqual(index.entry("bbb")?.pins, ["album:A1"])
+        XCTAssertTrue(index.finished("bbb", file: "bbb.m4a", bytes: 5_000))
+
+        // Removing album pin deletes "bbb" (only owned by album:A1) but retains "aaa" (still pinned by track:aaa).
+        let removedByAlbum = index.removePin("album:A1")
+        XCTAssertEqual(removedByAlbum.map(\.id), ["bbb"])
+        XCTAssertNil(index.entry("bbb"))
+        XCTAssertEqual(index.entry("aaa")?.pins, ["track:aaa"])
+
+        // Removing final track pin deletes "aaa".
+        let removedByTrack = index.removePin("track:aaa")
+        XCTAssertEqual(removedByTrack.map(\.id), ["aaa"])
+        XCTAssertNil(index.entry("aaa"))
+    }
+
+    func testLegacyEntryJsonWithoutPinsDecodesWithDefaultTrackPin() throws {
+        let legacyJSON = """
+        {
+          "entries": [
+            {
+              "id": "abc12345678",
+              "track": { "title": "Legacy", "artists": ["A"], "videoId": "abc12345678", "kind": "song", "owned": false, "liked": false },
+              "state": "done",
+              "file": "abc12345678.m4a",
+              "bytes": 12345,
+              "added": 1700000000
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(OfflineIndex.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.entries.count, 1)
+        XCTAssertEqual(decoded.entries[0].pins, ["track:abc12345678"])
+        XCTAssertNil(decoded.entries[0].revision)
+    }
 }
 
 final class OfflineFolderTests: XCTestCase {
@@ -204,6 +253,19 @@ final class OfflineFolderTests: XCTestCase {
         XCTAssertEqual(folder.usedBytes(), 1_000)
         XCTAssertNotNil(index.localFile(for: "aaa", in: folder.root) { FileManager.default.fileExists(atPath: $0.path) })
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.root.appendingPathComponent("index.json").path))
+    }
+
+    func testSweepRespectsExcludedLeasedIDs() throws {
+        var index = OfflineIndex()
+        _ = index.want([Track(title: "A", videoId: "aaa")], at: .now)
+        _ = try XCTUnwrap(folder.adopt(try temp(2_500), id: "aaa", ext: "m4a"))
+        index.remove("aaa")
+        folder.save(index)
+        // Leased song file is preserved while in use, then deleted once lease is released.
+        XCTAssertEqual(folder.sweep(keeping: index, excludingIDs: ["aaa"]), 0)
+        XCTAssertEqual(folder.usedBytes(), 2_500)
+        XCTAssertEqual(folder.sweep(keeping: index), 2_500)
+        XCTAssertEqual(folder.usedBytes(), 0)
     }
 
     func testAHandEditedIndexCannotPointOutsideTheFolder() throws {

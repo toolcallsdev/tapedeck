@@ -1,19 +1,72 @@
 import Foundation
+import TapeDeckKit
 
 // Pure playback rules, ported from an earlier iPhone player's MusicPlaybackRules.swift and AudioPlayer.swift. Nothing here touches
 // AVFoundation. Shuffle, repeat, loudness and the sleep timer are left out: the queue lane owns the order of songs.
 
-/// Settings keys and their defaults. There is no settings screen yet; the defaults are gapless, no crossfade, no cache.
+/// Settings keys and their defaults.
 enum PlaybackSettings {
     static let gapless = "playbackGapless"
     static let crossfadeSeconds = "playbackCrossfadeSeconds"
     static let cacheLimitMB = "playbackCacheLimitMB"
+    static let crossfadeSilenceTrim = "playbackCrossfadeSilenceTrim"
+    static let crossfadeSilenceDb = "playbackCrossfadeSilenceDb"
+    static let volumeNormalization = "playbackVolumeNormalization"
+    static let eqEnabled = "playbackEqEnabled"
+    static let eqPreset = "playbackEqPreset"
+    static let eqBands = "playbackEqBands"
+    static let eqPreampDb = "playbackEqPreampDb"
+    static let audiobookRewindSeconds = "audiobookRewindSeconds"
+    static let audiobookForwardSeconds = "audiobookForwardSeconds"
+    static let audiobookRewindOnResume = "audiobookRewindOnResume"
 
-    static func isGapless(_ d: UserDefaults) -> Bool { d.object(forKey: gapless) as? Bool ?? true }
-    static func crossfade(_ d: UserDefaults) -> Int {
+    static let audiobookRewindRange: ClosedRange<Int> = 5...60
+    static let audiobookForwardRange: ClosedRange<Int> = 5...120
+
+    static func isGapless(_ d: UserDefaults = .standard) -> Bool { d.object(forKey: gapless) as? Bool ?? true }
+    static func crossfade(_ d: UserDefaults = .standard) -> Int {
         min(max(d.integer(forKey: crossfadeSeconds), CrossfadeRules.range.lowerBound), CrossfadeRules.range.upperBound)
     }
-    static func cacheLimit(_ d: UserDefaults) -> Int { d.object(forKey: cacheLimitMB) as? Int ?? CacheRules.defaultLimitMB }
+    static func cacheLimit(_ d: UserDefaults = .standard) -> Int { d.object(forKey: cacheLimitMB) as? Int ?? CacheRules.defaultLimitMB }
+
+    static func crossfadeSilenceTrim(_ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: crossfadeSilenceTrim) as? Bool ?? true
+    }
+    static func crossfadeSilenceDb(_ d: UserDefaults = .standard) -> Float {
+        guard let raw = d.object(forKey: crossfadeSilenceDb) as? NSNumber else { return CrossfadeSilencePolicy.baseLevelDb }
+        return CrossfadeSilencePolicy.sanitizeLevelDb(raw.floatValue)
+    }
+    static func volumeNormalization(_ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: volumeNormalization) as? Bool ?? false
+    }
+    static func eqEnabled(_ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: eqEnabled) as? Bool ?? false
+    }
+    static func eqPreset(_ d: UserDefaults = .standard) -> String {
+        let name = d.string(forKey: eqPreset)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? EqualizerPreset.flat.name : name
+    }
+    static func eqBands(_ d: UserDefaults = .standard) -> [Float] {
+        if let numbers = d.array(forKey: eqBands) as? [NSNumber] {
+            return EqualizerPreset.sanitizeBands(numbers.map(\.floatValue))
+        }
+        return Array(repeating: 0, count: EqualizerPreset.bandCount)
+    }
+    static func eqPreampDb(_ d: UserDefaults = .standard) -> Float {
+        guard let raw = d.object(forKey: eqPreampDb) as? NSNumber else { return 0 }
+        return EqualizerPreset.sanitizePreamp(raw.floatValue)
+    }
+    static func audiobookRewindSeconds(_ d: UserDefaults = .standard) -> Int {
+        let raw = d.object(forKey: audiobookRewindSeconds) as? Int ?? 15
+        return min(max(raw, audiobookRewindRange.lowerBound), audiobookRewindRange.upperBound)
+    }
+    static func audiobookForwardSeconds(_ d: UserDefaults = .standard) -> Int {
+        let raw = d.object(forKey: audiobookForwardSeconds) as? Int ?? 30
+        return min(max(raw, audiobookForwardRange.lowerBound), audiobookForwardRange.upperBound)
+    }
+    static func audiobookRewindOnResume(_ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: audiobookRewindOnResume) as? Bool ?? false
+    }
 }
 
 /// Search preferences kept on this device.

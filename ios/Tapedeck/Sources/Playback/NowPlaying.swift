@@ -16,14 +16,53 @@ extension Player {
         let url = client.coverURL(cover, px: NowPlayingModel.coverPx)
         Task {
             guard let image = await CoverLoader.shared.load(url), current?.playID == id else { return }
-            artwork = (id, Self.makeArtwork(image))
+            let art = await Task.detached(priority: .utility) {
+                Self.makeArtwork(Self.resizeArtworkForNowPlaying(image))
+            }.value
+            guard current?.playID == id else { return }
+            artwork = (id, art)
             updateNowPlaying()
         }
     }
 
+    /// Caps lock-screen artwork to at most `maxDimension × maxDimension` pixels (512 px) and compact JPEG backing
+    /// before handing it to `MPNowPlayingInfoCenter`, avoiding oversized MediaPlayer IPC payloads.
+    nonisolated static func resizeArtworkForNowPlaying(_ image: UIImage, maxDimension: CGFloat = 512) -> UIImage {
+        let pixelW = image.size.width * image.scale
+        let pixelH = image.size.height * image.scale
+        let maxEdge = max(pixelW, pixelH)
+        guard maxEdge > 0 else { return image }
+
+        let targetSize: CGSize
+        if maxEdge > maxDimension {
+            let scale = maxDimension / maxEdge
+            targetSize = CGSize(
+                width: max(1, (pixelW * scale).rounded()),
+                height: max(1, (pixelH * scale).rounded())
+            )
+        } else {
+            targetSize = CGSize(width: max(1, pixelW.rounded()), height: max(1, pixelH.rounded()))
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        if let jpeg = rendered.jpegData(compressionQuality: 0.85),
+           let compact = UIImage(data: jpeg, scale: 1) {
+            return compact
+        }
+        return rendered
+    }
+
     /// MediaPlayer calls the request handler on a background queue; it must not be MainActor-isolated.
     nonisolated private static func makeArtwork(_ image: UIImage) -> MPMediaItemArtwork {
-        MPMediaItemArtwork(boundsSize: image.size) { @Sendable _ in image }
+        let capped = (max(image.size.width * image.scale, image.size.height * image.scale) > 512)
+            ? resizeArtworkForNowPlaying(image)
+            : image
+        return MPMediaItemArtwork(boundsSize: capped.size) { @Sendable _ in capped }
     }
 
     /// Title, artist, album, length, position and cover for the lock screen. iOS moves the position on by itself from the rate,
@@ -52,6 +91,7 @@ extension Player {
         c.previousTrackCommand.isEnabled = !book
         c.skipBackwardCommand.isEnabled = book
         c.skipForwardCommand.isEnabled = book
+        syncAudiobookSkipIntervals()
         for command in [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand, c.changePlaybackPositionCommand] {
             command.isEnabled = true
         }
@@ -79,6 +119,12 @@ extension Player {
         }
     }
 
+    func syncAudiobookSkipIntervals() {
+        let c = MPRemoteCommandCenter.shared()
+        c.skipBackwardCommand.preferredIntervals = [NSNumber(value: soundSettings.audiobookRewindSeconds)]
+        c.skipForwardCommand.preferredIntervals = [NSNumber(value: soundSettings.audiobookForwardSeconds)]
+    }
+
     /// Registered once. Track buttons win over skip buttons on the lock screen, so `updateNowPlaying` switches on only the pair that
     /// fits what plays; speed, shuffle, repeat and the heart are off.
     func setupRemoteCommands() {
@@ -88,8 +134,7 @@ extension Player {
         c.togglePlayPauseCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.toggle() }; return .success }
         c.nextTrackCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.next() }; return .success }
         c.previousTrackCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.previous() }; return .success }
-        c.skipBackwardCommand.preferredIntervals = [NSNumber(value: -BookPlaces.back)]
-        c.skipForwardCommand.preferredIntervals = [NSNumber(value: BookPlaces.forward)]
+        syncAudiobookSkipIntervals()
         c.skipBackwardCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.previous() }; return .success }
         c.skipForwardCommand.addTarget { [weak self] _ in Player.onMain(self) { $0.next() }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in

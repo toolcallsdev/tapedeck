@@ -32,6 +32,10 @@ final class Player {
     private(set) var chapterIndex: Int?
     /// How fast books play. Songs always play at 1.
     private(set) var speed = 1.0
+    /// Technical audio format of the currently playing song or stream (e.g. `"AAC 128 kbps"`, `"FLAC 44.1kHz"`).
+    private(set) var streamFormat: StreamFormatInfo?
+    /// Human-readable origin of the current queue (e.g. album or playlist title), set optionally by `play(..., context:)`.
+    private(set) var queueContextTitle: String?
 
     /// Seconds in the current song: the server's length (the stream's header can say twice that), else the item's. Of a book: the whole
     /// book, however many files it has, and `time` counts in it too.
@@ -47,6 +51,7 @@ final class Player {
     @ObservationIgnored private let music: MusicEngine
     @ObservationIgnored private let cache: StreamCache
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let soundSettings: SoundSettings
     /// The signed-in server the songs stream from; set by `play`.
     @ObservationIgnored private(set) var client: Client?
     /// How the book that is open plays, and when its place is told.
@@ -74,6 +79,14 @@ final class Player {
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
+    @ObservationIgnored private var metadataTask: Task<Void, Never>?
+    @ObservationIgnored private var crossfadeCueTask: Task<Void, Never>?
+    /// Per-track ReplayGain / R128 metadata cached on the main actor for immediate gain calculation.
+    @ObservationIgnored private var loudnessByID: [String: LoudnessMeta] = [:]
+    /// When the current audiobook was paused, for optional auto-rewind on resume after ≥ 5 s.
+    @ObservationIgnored private var audiobookPausedAt: Date?
+    /// Track IDs currently holding reader leases in `DownloadStore.shared` so deletes defer while open.
+    @ObservationIgnored private var leasedDownloadIDs: Set<String> = []
     /// The app was silent in the background since its last `wake`.
     @ObservationIgnored private var mayHaveSlept = false
     /// A call or Siri stopped the song, and it goes on by itself after that.
@@ -89,11 +102,13 @@ final class Player {
     /// The lock screen's cover, and the song it belongs to.
     @ObservationIgnored var artwork: (id: String, art: MPMediaItemArtwork)?
 
-    init(queue: PlayQueue? = nil, music: MusicEngine? = nil, cache: StreamCache? = nil, defaults: UserDefaults = .standard) {
+    init(queue: PlayQueue? = nil, music: MusicEngine? = nil, cache: StreamCache? = nil, defaults: UserDefaults = .standard,
+         soundSettings: SoundSettings? = nil) {
         self.queue = queue ?? QueueController()
         self.music = music ?? MusicEngine()
         self.cache = cache ?? .shared
         self.defaults = defaults
+        self.soundSettings = soundSettings ?? (defaults === UserDefaults.standard ? SoundSettings.shared : SoundSettings(defaults: defaults))
         self.music.onEvent = { [weak self] event in self?.handle(event) }
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -128,6 +143,9 @@ final class Player {
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.wake() }
         })
+        observers.append(center.addObserver(forName: SoundSettings.didChangeNotification, object: self.soundSettings, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applySoundSettings(reprepare: true) }
+        })
         SongStarts.shared.onKept = { [weak self] id in
             guard let self, self.queue.next?.videoId == id else { return }
             self.prepareNext()
@@ -136,6 +154,7 @@ final class Player {
         run(places.setSpeed(speed))
         configureAudioSession()
         setupRemoteCommands()
+        applySoundSettings(reprepare: false)
         self.queue.player = self
         self.queue.onMoved = { [weak self] play in self?.queueMoved(play: play) }
         self.queue.onUpcoming = { [weak self] in self?.upcomingChanged() }
@@ -144,9 +163,11 @@ final class Player {
     // MARK: Starting playback
 
     /// Plays `tracks[index]` at once, with the songs after it queued. Songs that can't stream are left out.
-    func play(_ tracks: [Track], at index: Int, client: Client) {
+    func play(_ tracks: [Track], at index: Int, client: Client, context: String? = nil) {
         guard tracks.indices.contains(index), QueueController.playable(tracks[index]) else { return }
         self.client = client
+        let trimmedContext = context?.trimmingCharacters(in: .whitespacesAndNewlines)
+        queueContextTitle = (trimmedContext?.isEmpty == false) ? trimmedContext : nil
         let start = tracks[..<index].filter(QueueController.playable).count
         queue.replace(with: tracks.filter(QueueController.playable), startAt: start, client: client)
         skipsInARow = 0   // a song you picked gets its own three tries
@@ -156,10 +177,10 @@ final class Player {
     }
 
     /// "Play next" or "Add to queue" from a song's menu. With nothing playing, the song just plays.
-    func enqueue(_ track: Track, next: Bool, client: Client) {
+    func enqueue(_ track: Track, next: Bool, client: Client, context: String? = nil) {
         guard QueueController.playable(track) else { return }
         guard current != nil, let queue = editableQueue else {
-            play([track], at: 0, client: client)
+            play([track], at: 0, client: client, context: context)
             return
         }
         queue.enqueue(track, next: next)
@@ -236,6 +257,7 @@ final class Player {
             music.play()
         }
         watchStart(track)
+        inspectCurrentTrackMetadata(track: track, loadedURL: song.url)
         prepareNext()
         updateNowPlaying()
     }
@@ -260,11 +282,18 @@ final class Player {
         seekTarget = nil
         songListened = 0
         loadFailed = false
+        streamFormat = nil
+        metadataTask?.cancel()
+        metadataTask = nil
+        crossfadeCueTask?.cancel()
+        crossfadeCueTask = nil
+        if track.book == nil { audiobookPausedAt = nil }
         if track.videoId != retriedID { retriedID = nil }
         if track.videoId != refused?.id { refused = nil }
         cacheRequested = false
         hasNext = queue.canSkipForward
         hasPrevious = queue.hasPrevious
+        syncDownloadLeases()
         loadArtwork()
     }
 
@@ -275,24 +304,184 @@ final class Player {
         let cached = DownloadStore.shared.file(for: id) ?? (playing ? cache.file(for: id) : cache.peek(id))   // a download plays first
         let starts = SongStarts.shared
         let stream = id == retriedID ? starts.url(id, client: client, insteadOf: music.currentURL) : starts.url(id, client: client)
-        return DeckSong(id: id, url: cached ?? stream, end: StreamEndRules.end(serverDuration: track.duration))
+        let gain = effectiveGain(for: id)
+        return DeckSong(id: id, url: cached ?? stream, gain: gain, end: StreamEndRules.end(serverDuration: track.duration))
+    }
+
+    /// Effective volume normalization gain for a song id using cached ReplayGain/R128 metadata.
+    private func effectiveGain(for id: String) -> Float {
+        VolumeNormalizationPolicy.effectiveGain(
+            base: 1,
+            meta: loudnessByID[id],
+            enabled: soundSettings.volumeNormalization
+        )
+    }
+
+    /// Pushes live `SoundSettings` changes into the equalizer tap, active volume normalization, remote skip intervals, and crossfade plan.
+    private func applySoundSettings(reprepare: Bool) {
+        EqualizerTapState.shared.update(
+            enabled: soundSettings.eqEnabled,
+            bands: soundSettings.eqBands,
+            preampDb: soundSettings.eqPreampDb
+        )
+        music.setEqualizerEnabled(soundSettings.eqEnabled)
+        if let id = current?.videoId {
+            music.setCurrentGain(effectiveGain(for: id))
+        }
+        if let nextID = queue.next?.videoId {
+            music.setNextGain(effectiveGain(for: nextID))
+        }
+        syncAudiobookSkipIntervals()
+        if reprepare {
+            prepareNext()
+        }
+    }
+
+    /// Keeps reader leases in `DownloadStore.shared` aligned with whichever downloaded files are open on current or next deck.
+    private func syncDownloadLeases() {
+        var desired: Set<String> = []
+        if let cur = current?.videoId, DownloadStore.shared.file(for: cur) != nil {
+            desired.insert(cur)
+        }
+        if let nxt = queue.next?.videoId, DownloadStore.shared.file(for: nxt) != nil {
+            desired.insert(nxt)
+        }
+        updateDownloadLeases(to: desired)
+    }
+
+    private func updateDownloadLeases(to desired: Set<String>) {
+        for id in leasedDownloadIDs.subtracting(desired) {
+            DownloadStore.shared.releaseLease(for: id)
+        }
+        for id in desired.subtracting(leasedDownloadIDs) {
+            DownloadStore.shared.acquireLease(for: id)
+        }
+        leasedDownloadIDs = desired
+    }
+
+    /// Inspects local file or stream metadata off-main to populate `streamFormat` and ReplayGain/R128 `LoudnessMeta`.
+    private func inspectCurrentTrackMetadata(track: Track, loadedURL: URL) {
+        guard !Self.demo, let id = track.videoId else { return }
+        metadataTask?.cancel()
+        let streamURL = client?.streamURL(id)
+        let currentItem = music.currentItem
+        let accessEvent = currentItem?.accessLog()?.events.last
+        let indicatedBps = accessEvent?.indicatedBitrate
+        let observedBps = accessEvent?.observedBitrate
+        let asset = currentItem?.asset
+
+        metadataTask = Task { [weak self] in
+            if loadedURL.isFileURL {
+                async let fmt = AudioFileAnalyzer.shared.formatInfo(forLocalFile: loadedURL, trackID: id)
+                async let loud = AudioFileAnalyzer.shared.loudnessMeta(forLocalFile: loadedURL, trackID: id)
+                let (format, loudness) = await (fmt, loud)
+                guard !Task.isCancelled, let self, self.current?.videoId == id else { return }
+                if let format { self.streamFormat = format }
+                if let loudness {
+                    self.loudnessByID[id] = loudness
+                    self.music.setCurrentGain(self.effectiveGain(for: id))
+                }
+                self.metadataTask = nil
+                return
+            }
+
+            // Network stream: inspect server headers via cheap HEAD probe and AVPlayerItem format descriptions in parallel.
+            async let headerProbe: (format: StreamFormatInfo?, loudness: LoudnessMeta?) = {
+                guard let streamURL else { return (nil, nil) }
+                return await AudioFileAnalyzer.shared.probeStreamHeaders(url: streamURL, trackID: id)
+            }()
+            async let avFormat: StreamFormatInfo? = {
+                guard let asset else { return nil }
+                return await AudioFileAnalyzer.shared.formatInfo(
+                    fromAccessLogBitrate: indicatedBps,
+                    observedBps: observedBps,
+                    asset: asset
+                )
+            }()
+            let (probed, inspected) = await (headerProbe, avFormat)
+            guard !Task.isCancelled, let self, self.current?.videoId == id else { return }
+            if let merged = Self.mergeFormat(header: probed.format, inspected: inspected) {
+                self.streamFormat = merged
+            }
+            if let loudness = probed.loudness {
+                self.loudnessByID[id] = loudness
+                self.music.setCurrentGain(self.effectiveGain(for: id))
+            }
+            self.metadataTask = nil
+        }
+    }
+
+    private static func mergeFormat(header: StreamFormatInfo?, inspected: StreamFormatInfo?) -> StreamFormatInfo? {
+        switch (header, inspected) {
+        case (let h?, let i?):
+            return StreamFormatInfo(
+                codec: h.codec,
+                bitrateKbps: h.bitrateKbps ?? i.bitrateKbps,
+                sampleRateHz: h.sampleRateHz ?? i.sampleRateHz
+            )
+        case (let h?, nil): return h
+        case (nil, let i?): return i
+        case (nil, nil): return nil
+        }
     }
 
     /// Tells the engine which song follows the current one. Runs after every change to the queue or the audio route.
     private func prepareNext() {
+        crossfadeCueTask?.cancel()
+        crossfadeCueTask = nil
+        syncDownloadLeases()
         guard current?.book == nil else { return }   // a book has files of its own, and no fade at its end
         askLength(queue.current)
         askLength(queue.next)
         keepStarts()
         guard music.currentID != nil, !loadFailed else { return }
-        let crossfade = PlaybackSettings.crossfade(defaults)
-        guard crossfade > 0 || PlaybackSettings.isGapless(defaults), let next = queue.next, let song = deckSong(next, playing: false) else {
+        let crossfade = soundSettings.crossfadeSeconds
+        guard crossfade > 0 || soundSettings.gapless, let next = queue.next, let song = deckSong(next, playing: false) else {
             music.prepare(next: nil, overlap: 0)
             return
         }
         let overlap = CrossfadeRules.overlap(trigger: .naturalEnd, setting: crossfade, outgoingDuration: duration,
                                              incomingDuration: Double(next.duration ?? 0), incomingReady: true, airPlay: Self.onAirPlay)
         music.prepare(next: song, overlap: overlap)
+
+        // Pre-warm loudness metadata for the incoming local track so its normalization gain is ready before the transition.
+        if let nextID = next.videoId, loudnessByID[nextID] == nil, song.url.isFileURL {
+            let nextURL = song.url
+            Task { [weak self] in
+                guard let loud = await AudioFileAnalyzer.shared.loudnessMeta(forLocalFile: nextURL, trackID: nextID),
+                      let self else { return }
+                self.loudnessByID[nextID] = loud
+                if self.queue.next?.videoId == nextID {
+                    self.music.setNextGain(self.effectiveGain(for: nextID))
+                }
+            }
+        }
+
+        // For local/cached tracks with crossfade + silence trim enabled, scan tail/head RMS off-main to refine cue points.
+        let outgoingURL = music.currentURL
+        let currentID = current?.videoId
+        let incomingID = next.videoId
+        if overlap > 0, soundSettings.crossfadeSilenceTrim,
+           outgoingURL?.isFileURL == true || song.url.isFileURL {
+            let outDuration = duration
+            let inDuration = Double(next.duration ?? 0)
+            let silenceDb = soundSettings.crossfadeSilenceDb
+            crossfadeCueTask = Task { [weak self] in
+                let cue = await AudioFileAnalyzer.shared.crossfadeCue(
+                    outgoingURL: outgoingURL,
+                    outgoingDuration: outDuration,
+                    incomingURL: song.url,
+                    incomingDuration: inDuration,
+                    silenceLevelDb: silenceDb
+                )
+                guard !Task.isCancelled, let self, let cue,
+                      self.current?.videoId == currentID,
+                      self.queue.next?.videoId == incomingID else { return }
+                var updatedSong = song
+                if let incomingID { updatedSong.gain = self.effectiveGain(for: incomingID) }
+                self.music.prepare(next: updatedSong, overlap: overlap, cue: cue)
+            }
+        }
     }
 
     /// Next, and Next again, start at once too.
@@ -362,6 +551,9 @@ final class Player {
         guard let track = queue.current, track.videoId == id else { loadCurrent(); return }   // the queue disagrees: play its song
         _ = cache.file(for: id)   // a kept copy reached this way was only peeked at when queued; playing it counts
         songChanged(to: track)
+        if let loadedURL = music.currentURL {
+            inspectCurrentTrackMetadata(track: track, loadedURL: loadedURL)
+        }
         watchStart(track)
         prepareNext()
         updateNowPlaying()
@@ -413,6 +605,9 @@ final class Player {
         if isPlaying, seconds > 0.5 {
             startCheck?.cancel()
             SongStarts.shared.release()
+            if streamFormat == nil, metadataTask == nil, let loadedURL = music.currentURL {
+                inspectCurrentTrackMetadata(track: track, loadedURL: loadedURL)
+            }
         }
         lastTick = seconds
         time = seconds
@@ -447,7 +642,20 @@ final class Player {
         guard current != nil else { return }
         wake()
         activateAudioSession()
-        if current?.book != nil { run(places.resumed(now: .now)) } else if loadFailed { reload() }
+        if current?.book != nil {
+            if let pausedAt = audiobookPausedAt {
+                audiobookPausedAt = nil
+                if soundSettings.audiobookRewindOnResume, Date().timeIntervalSince(pausedAt) >= 5 {
+                    let rewound = max(0, places.at - Double(soundSettings.audiobookRewindSeconds))
+                    if rewound < places.at {
+                        run(places.seek(to: rewound, now: .now))
+                    }
+                }
+            }
+            run(places.resumed(now: .now))
+        } else if loadFailed {
+            reload()
+        }
         soundFirst()
         music.play()
         isPlaying = true
@@ -463,8 +671,12 @@ final class Player {
 
     /// Nothing to play just now. Unlike after `pause`, a song that is still being looked for starts when it comes.
     func halt() {
+        let wasPlaying = isPlaying
         music.pause()
         isPlaying = false
+        if places.book != nil, wasPlaying || audiobookPausedAt == nil {
+            audiobookPausedAt = Date()
+        }
         if UIApplication.shared.applicationState == .background { mayHaveSlept = true }
         SongStarts.shared.release()
         resumeAfterInterruption = false   // `interrupted` sets it after its own pause; any later pause is meant to last
@@ -473,9 +685,9 @@ final class Player {
         updateNowPlaying()
     }
 
-    /// The listener pressed Next. In a book it jumps forward.
+    /// The listener pressed Next. In a book it jumps forward by `SoundSettings.audiobookForwardSeconds`.
     func next() {
-        if places.book != nil { seek(to: places.at + BookPlaces.forward); return }
+        if places.book != nil { seek(to: places.at + Double(soundSettings.audiobookForwardSeconds)); return }
         _ = places.press()   // a book still on its way comes too late
         skipOn()
     }
@@ -488,7 +700,7 @@ final class Player {
     /// Early in a song: the previous song. Later, or on the first song: back to the start of this one. In a book it jumps back.
     func previous() {
         guard current != nil else { return }
-        if places.book != nil { seek(to: places.at + BookPlaces.back); return }
+        if places.book != nil { seek(to: max(0, places.at - Double(soundSettings.audiobookRewindSeconds))); return }
         _ = places.press()
         if TransportRules.restartsOnPrevious(time: time, hasPrevious: queue.hasPrevious) {
             seek(to: 0)
@@ -501,6 +713,7 @@ final class Player {
     func seek(to position: Double) {
         guard current != nil else { return }
         if places.book != nil {
+            audiobookPausedAt = nil
             run(places.seek(to: position, now: .now))
             updateNowPlaying()
             return
@@ -516,10 +729,20 @@ final class Player {
     /// Stops and forgets the queue (signing out). The kept songs go too, so the next account can't play this one's.
     func stop() {
         startCheck?.cancel()
+        metadataTask?.cancel()
+        metadataTask = nil
+        crossfadeCueTask?.cancel()
+        crossfadeCueTask = nil
         music.stop()
         music.rate = 1
         _ = places.signOut(now: .now)   // `lastPlaces` has sent what could still be sent
         chapterIndex = nil
+        audiobookPausedAt = nil
+        streamFormat = nil
+        queueContextTitle = nil
+        loudnessByID.removeAll()
+        Task { await AudioFileAnalyzer.shared.clear() }
+        updateDownloadLeases(to: [])
         queue.clear()
         cache.clear(protected: [])
         SongStarts.shared.clear()
@@ -554,7 +777,7 @@ final class Player {
 
     /// Plays a book, or an episode of a podcast. `from`: a second of it, or nil for where they stopped, in whichever app that was: so the
     /// server is asked for the place now.
-    func playBook(_ id: String, from: Double? = nil, session: Session) {
+    func playBook(_ id: String, from: Double? = nil, session: Session, context: String? = nil) {
         // Play first, then the jump: a chapter chosen now wins over the place another app went on to.
         if places.plays(id) {
             if !isPlaying { resume() }
@@ -571,6 +794,8 @@ final class Player {
                 guard places.fetched(book, from: from, press: press, now: .now) else { return }
                 self.client = client
                 self.session = session
+                let trimmed = context?.trimmingCharacters(in: .whitespacesAndNewlines)
+                queueContextTitle = (trimmed?.isEmpty == false) ? trimmed : (book.show?.title ?? book.title)
                 queue.play(book, client: client)
                 loadCurrent()
                 resume()
@@ -620,6 +845,7 @@ final class Player {
         startCheck?.cancel()
         SongStarts.shared.release()
         retriedAt = nil
+        audiobookPausedAt = nil
         let effects = places.open(book, play: isPlaying, now: .now)
         songChanged(to: Track(book: book))
         run(effects)

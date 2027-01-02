@@ -27,9 +27,45 @@ public struct OfflineEntry: Codable, Equatable, Sendable {
     public var file: String?
     public var bytes: Int64
     public var added: Date
+    /// Shared ownership pins keeping this download on disk (e.g. `"track:<id>"`, `"album:<albumId>"`, `"playlist:<playlistId>"`).
+    public var pins: Set<String>
+    /// Server revision validator (`ETag` / `X-Tapedeck-Revision`) for revision-guarded resumes.
+    public var revision: String?
 
-    public init(id: String, track: Track, state: State, file: String? = nil, bytes: Int64 = 0, added: Date) {
+    public static func trackPin(_ id: String) -> String { "track:\(id)" }
+
+    public init(id: String, track: Track, state: State, file: String? = nil, bytes: Int64 = 0, added: Date,
+                pins: Set<String>? = nil, revision: String? = nil) {
         self.id = id; self.track = track; self.state = state; self.file = file; self.bytes = bytes; self.added = added
+        self.pins = pins ?? [Self.trackPin(id)]
+        self.revision = revision
+    }
+
+    enum CodingKeys: String, CodingKey { case id, track, state, file, bytes, added, pins, revision }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        track = try c.decode(Track.self, forKey: .track)
+        state = try c.decode(State.self, forKey: .state)
+        file = try c.decodeIfPresent(String.self, forKey: .file)
+        bytes = try c.decode(Int64.self, forKey: .bytes)
+        added = try c.decode(Date.self, forKey: .added)
+        let decodedPins = try c.decodeIfPresent(Set<String>.self, forKey: .pins)
+        pins = (decodedPins?.isEmpty == false) ? decodedPins! : [Self.trackPin(id)]
+        revision = try c.decodeIfPresent(String.self, forKey: .revision)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(track, forKey: .track)
+        try c.encode(state, forKey: .state)
+        try c.encodeIfPresent(file, forKey: .file)
+        try c.encode(bytes, forKey: .bytes)
+        try c.encode(added, forKey: .added)
+        try c.encode(pins.sorted(), forKey: .pins)
+        try c.encodeIfPresent(revision, forKey: .revision)
     }
 }
 
@@ -47,21 +83,24 @@ public struct OfflineIndex: Codable, Equatable, Sendable {
     /// Space the finished downloads take.
     public var doneBytes: Int64 { done.reduce(0) { $0 + $1.bytes } }
 
-    /// Asks for these songs. Returns the ones that need a download now: a song with a valid id that isn't already
-    /// on the phone or on its way. A song that failed before is asked for again. Songs come first in the list in
-    /// the order given.
-    public mutating func want(_ tracks: [Track], at date: Date) -> [Track] {
+    /// Asks for these songs under `pin` (defaults to per-track `"track:<id>"`). Always attaches `pin` to existing
+    /// entries (even when already downloaded). Returns only the songs that need a download now: a song with a valid id
+    /// that isn't already on the phone or on its way. A song that failed before is asked for again. Songs come first
+    /// in the list in the order given.
+    public mutating func want(_ tracks: [Track], pin: String? = nil, at date: Date) -> [Track] {
         var fresh: [OfflineEntry] = []
         var start: [Track] = []
         var seen = Set<String>()
         for t in tracks {
             guard t.kind == .song, let id = t.videoId, OfflineID.isValid(id), seen.insert(id).inserted else { continue }
+            let ownerPin = (pin?.isEmpty == false) ? pin! : OfflineEntry.trackPin(id)
             if let i = entries.firstIndex(where: { $0.id == id }) {
+                entries[i].pins.insert(ownerPin)
                 guard entries[i].state == .failed else { continue }
                 entries[i].state = .waiting
                 start.append(t)
             } else {
-                fresh.append(OfflineEntry(id: id, track: t, state: .waiting, added: date))
+                fresh.append(OfflineEntry(id: id, track: t, state: .waiting, added: date, pins: [ownerPin]))
                 start.append(t)
             }
         }
@@ -69,14 +108,50 @@ public struct OfflineIndex: Codable, Equatable, Sendable {
         return start
     }
 
+    /// Removes `pin` from matching entries (all entries if `ids` is nil). Only removes an entry—and returns it for
+    /// file deletion—when its last remaining pin is removed.
+    @discardableResult
+    public mutating func removePin(_ pin: String, for ids: Set<String>? = nil) -> [OfflineEntry] {
+        guard !pin.isEmpty else { return [] }
+        var removed: [OfflineEntry] = []
+        var i = 0
+        while i < entries.count {
+            if let ids, !ids.contains(entries[i].id) {
+                i += 1
+                continue
+            }
+            entries[i].pins.remove(pin)
+            if entries[i].pins.isEmpty {
+                removed.append(entries.remove(at: i))
+            } else {
+                i += 1
+            }
+        }
+        return removed
+    }
+
+    /// Entries currently kept alive by `pin`.
+    public func entries(pinnedBy pin: String) -> [OfflineEntry] {
+        entries.filter { $0.pins.contains(pin) }
+    }
+
     /// A download landed as `file` (`<id>.<ext>`). False, and nothing changes, when the song isn't wanted any more
     /// (it was removed while downloading) or the name isn't this song's: the caller deletes that file.
     @discardableResult
-    public mutating func finished(_ id: String, file: String, bytes: Int64) -> Bool {
+    public mutating func finished(_ id: String, file: String, bytes: Int64, revision: String? = nil) -> Bool {
         guard let i = entries.firstIndex(where: { $0.id == id }), OfflineFolder.idOf(file: file) == id else { return false }
         entries[i].state = .done
         entries[i].file = file
         entries[i].bytes = bytes
+        if let revision { entries[i].revision = revision }
+        return true
+    }
+
+    /// Records or clears the server revision validator (`ETag` / `X-Tapedeck-Revision`) for a tracked song.
+    @discardableResult
+    public mutating func setRevision(_ revision: String?, of id: String) -> Bool {
+        guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].revision != revision else { return false }
+        entries[i].revision = revision
         return true
     }
 
@@ -224,13 +299,15 @@ public struct OfflineFolder: Sendable {
     }
 
     /// Deletes every file in the folder that no finished entry points at (a download removed while it was landing,
-    /// a song whose entry was lost). Returns the bytes freed.
+    /// a song whose entry was lost), skipping any file whose song id is in `excludingIDs` (e.g. active playback reader leases).
+    /// Returns the bytes freed.
     @discardableResult
-    public func sweep(keeping index: OfflineIndex) -> Int64 {
+    public func sweep(keeping index: OfflineIndex, excludingIDs: Set<String> = []) -> Int64 {
         let keep = Set(index.done.compactMap(\.file)).union([Self.indexName])
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return 0 }
         var freed: Int64 = 0
         for name in names where !keep.contains(name) {
+            if let id = Self.idOf(file: name), excludingIDs.contains(id) { continue }
             let url = root.appendingPathComponent(name)
             let size = Self.size(url)
             if (try? FileManager.default.removeItem(at: url)) != nil { freed += size }

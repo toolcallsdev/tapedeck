@@ -895,14 +895,21 @@ class YTM:
                         del self._cache[k]
         return val
 
+    @staticmethod
+    def _clone_track(t: Track) -> Track:
+        return replace(t, artists=list(t.artists), artist_ids=list(t.artist_ids))
+
     def search(self, query: str, limit: int = 10, include_videos: bool = False) -> list[Track]:
         try:
-            songs = self._cached(
-                ("search", query, limit),
-                600,
-                lambda: parse_search_songs(self.api.search(query, filter="songs", limit=limit), limit=limit),
-                count=len,
-            )
+            songs = [
+                YTM._clone_track(t)
+                for t in self._cached(
+                    ("search", query, limit),
+                    600,
+                    lambda: parse_search_songs(self.api.search(query, filter="songs", limit=limit), limit=limit),
+                    count=len,
+                )
+            ]
         except SchemaChanged:
             songs = []
         if not include_videos:
@@ -946,18 +953,21 @@ class YTM:
                 return [], True
 
         tracks, _ = self._cached(("yt_videos", query, limit), 600, fetch, cache_if=lambda pair: not pair[1])
-        return tracks
+        return [YTM._clone_track(t) for t in tracks]
 
     def search_playlists(self, query: str, limit: int = 10) -> list[Track]:
         try:
-            return self._cached(
-                ("playlists", query, limit),
-                600,
-                lambda: parse_search_playlists(
-                    self.api.search(query, filter="community_playlists", limit=limit), limit=limit
-                ),
-                count=len,
-            )
+            return [
+                YTM._clone_track(t)
+                for t in self._cached(
+                    ("playlists", query, limit),
+                    600,
+                    lambda: parse_search_playlists(
+                        self.api.search(query, filter="community_playlists", limit=limit), limit=limit
+                    ),
+                    count=len,
+                )
+            ]
         except SchemaChanged:
             return []
 
@@ -971,7 +981,7 @@ class YTM:
                 lambda: parse_search_all(self.api.search(query)),
                 count=lambda d: sum(len(v) for v in d.values()),
             )
-            out = {k: list(v) for k, v in raw.items()}
+            out = {k: [YTM._clone_track(t) for t in v] for k, v in raw.items()}
         except SchemaChanged:
             out = {"songs": [], "albums": [], "artists": [], "playlists": []}
         if include_videos:
@@ -1259,7 +1269,8 @@ class YTM:
         for query in queries:
             hit = best(want, self.search(query, limit=5))
             if hit:
-                return replace(hit, spotify_id=want.spotify_id)
+                hit.spotify_id = want.spotify_id
+                return hit
         return None
 
     def meta(self, t: Track) -> dict:

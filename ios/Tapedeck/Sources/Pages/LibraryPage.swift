@@ -121,7 +121,9 @@ struct LibraryPage: View {
                     content
                     Color.clear.frame(height: 24)
                 }
-                // The page's width, not the content's: a grid laid out for another width would report that one back.
+                // The page's width, not the content's: a scroll view grows to content that is too wide, and a grid laid out
+                // for another width would report that one back.
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
                 .refreshable { await reload() }
                 .scrollDismissesKeyboard(.immediately)
@@ -312,7 +314,7 @@ struct LibraryPage: View {
             }
             ForEach(entries) { e in
                 Button { open(e) } label: {
-                    LibraryWallTile(title: e.title, subtitle: e.subtitle, named: e.covers.isEmpty, busy: e.playlist?.state == "importing", side: side) {
+                    LibraryWallTile(title: e.title, subtitle: e.subtitle, named: e.covers.isEmpty || e.kind == .artist, busy: e.playlist?.state == "importing", side: side) {
                         LibraryArt(covers: e.covers, size: side, radius: 0)
                     }
                 }.buttonStyle(PressScale(scale: DS.pressMedia))
@@ -483,6 +485,7 @@ struct LibraryPage: View {
         case "search": searching = true
         case "alpha": sortName = LibrarySort.alpha.rawValue
         case "list": density = .list
+        case "mix": path.append(.mix("favorites"))
         default: break
         }
         #endif

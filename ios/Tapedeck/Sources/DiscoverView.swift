@@ -29,24 +29,27 @@ struct DiscoverView: View {
         let showing = phase != .background && router.tab == .discover && allShelf == nil
         NavigationStack {
             GeometryReader { geo in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HomeHeader(chip: $chip)
-                        if let shown {
-                            page(shown)
-                        } else if let error {
-                            Failure(message: error) {
-                                self.error = nil
-                                Task { await load(refresh: false) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HomeHeader(chip: $chip)
+                            if let shown {
+                                page(shown)
+                            } else if let error {
+                                Failure(message: error) {
+                                    self.error = nil
+                                    Task { await load(refresh: false) }
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, minHeight: max(0, geo.size.height - 120))
+                            } else {
+                                LoadingDots().padding(.top, 80)
                             }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, minHeight: max(0, geo.size.height - 120))
-                        } else {
-                            LoadingDots().padding(.top, 80)
                         }
                     }
+                    .refreshable { await load(refresh: true) }
+                    .onAppear { scrollForScreenshot(proxy) }
                 }
-                .refreshable { await load(refresh: true) }
             }
             .background(DS.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -82,12 +85,23 @@ struct DiscoverView: View {
                 HomeShelf(shelf: shelf, rows: shelf.drawsRows || chip == .songs, showAll: { allShelf = shelf.id }, more: $more)
                     .padding(.bottom, DS.sectionGap)
                 if let daily, shelf.id == shelves.first?.id {
-                    AlbumOfDayCard(album: daily).padding(.bottom, DS.sectionGap)
+                    AlbumOfDayCard(album: daily).padding(.bottom, DS.sectionGap).id("album-of-day")
                 }
             }
             // Room for the tab bar and the mini player.
             Color.clear.frame(height: 24)
         }
+    }
+
+    /// Debug builds: `-TapedeckScrollTo album-of-day` shows the page from there, for CI's screenshots.
+    private func scrollForScreenshot(_ proxy: ScrollViewProxy) {
+        #if DEBUG
+        guard let target = DebugLaunch.value("-TapedeckScrollTo") else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            proxy.scrollTo(target, anchor: .center)
+        }
+        #endif
     }
 
     /// Loads the feed. A feed loaded a moment ago is kept unless this is a pull to refresh.

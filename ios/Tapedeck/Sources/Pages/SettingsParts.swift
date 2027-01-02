@@ -265,3 +265,14 @@ struct SettingsRowPress: ButtonStyle {
 struct BareButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
+
+extension View {
+    /// Debug builds: `-TapedeckBottom` starts a settings page at its end, for CI's screenshots.
+    @ViewBuilder func bottomForScreenshot() -> some View {
+        #if DEBUG
+        if DebugLaunch.has("-TapedeckBottom") { defaultScrollAnchor(.bottom) } else { self }
+        #else
+        self
+        #endif
+    }
+}

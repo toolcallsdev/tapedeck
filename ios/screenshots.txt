@@ -2,6 +2,7 @@
 login -TapedeckSignedOut
 scan-error -TapedeckSignedOut -TapedeckScan https://example.com/menu
 discover -TapedeckDemo
+discover-daily -TapedeckDemo -TapedeckScrollTo album-of-day
 search -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame
 search-songs -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Songs
 search-albums -TapedeckDemo -TapedeckOpen Search -TapedeckQuery Tame -TapedeckFilter Albums
@@ -15,6 +16,7 @@ playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
 library -TapedeckDemo -TapedeckOpen Library
 library-grid -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary grid
 library-wall -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary wall
+library-mix -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary mix
 library-albums -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary albums
 library-songs -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary songs
 library-downloaded -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary downloaded
@@ -29,7 +31,9 @@ profile-pair -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms unpaired
 profile-listening -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms listening
 history -TapedeckDemo -TapedeckOpen History
 sound -TapedeckDemo -TapedeckOpen Sound
+sound-fade -TapedeckDemo -TapedeckOpen Sound -TapedeckBottom -playbackCrossfadeSeconds <integer>6</integer>
 equalizer -TapedeckDemo -TapedeckOpen Equalizer
+equalizer-on -TapedeckDemo -TapedeckOpen Equalizer -playbackEqEnabled <true/> -playbackEqBands <array><real>5.5</real><real>6</real><real>4.5</real><real>2.5</real><real>1</real><real>0</real><real>-0.5</real><real>-0.5</real><real>0</real><real>0</real><real>0.5</real><real>0.5</real><real>0.5</real><real>0.5</real><real>0.5</real><real>0.5</real><real>0.5</real><real>0</real></array>
 privacy -TapedeckDemo -TapedeckOpen Privacy
 privacy-rules -TapedeckDemo -TapedeckOpen Privacy -TapedeckScrollTo rules
 system -TapedeckDemo -TapedeckOpen System

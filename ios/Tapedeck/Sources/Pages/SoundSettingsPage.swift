@@ -28,6 +28,7 @@ struct SoundSettingsPage: View {
             .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: sound.crossfadeSeconds > 0)
             .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: sound.crossfadeSilenceTrim)
         }
+        .bottomForScreenshot()
         .background(DS.bg)
         .confirmationDialog("Clear the songs kept from streaming?", isPresented: $clearing, titleVisibility: .visible) {
             Button("Clear cache", role: .destructive) { StreamCache.shared.clear(protected: inUse) }

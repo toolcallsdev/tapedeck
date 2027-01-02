@@ -47,6 +47,11 @@ impl Book {
         self.mp3.as_ref().map(Mp3::duration)
     }
 
+    /// Audio bitrate in kbps when known from an MP3 frame header (excluding ID3 tag overhead).
+    pub fn kbps(&self) -> Option<u32> {
+        self.mp3.as_ref().and_then(Mp3::kbps)
+    }
+
     /// Have `format` go on a little before second `to`. Returns the second its next packet starts at.
     pub fn seek(&self, format: &mut Box<dyn FormatReader>, track: u32, tb: Option<TimeBase>, to: f64) -> Symphonia<f64> {
         if let Some(mp3) = &self.mp3 {
@@ -238,6 +243,7 @@ struct Frame {
     exact: f64,
     samples: f64,
     rate: f64,
+    kbits: u32,
     mono: bool,
     /// Where the encoder's own header is, in a frame that has one.
     info: usize,
@@ -265,6 +271,7 @@ fn frame(b: &[u8]) -> Option<Frame> {
         exact: f64::from(bytes) / f64::from(rate),
         samples: if one { 1152.0 } else { 576.0 },
         rate: f64::from(rate),
+        kbits,
         mono,
         info: 4 + match (one, mono) {
             (true, false) => 32,
@@ -277,6 +284,11 @@ fn frame(b: &[u8]) -> Option<Frame> {
 /// The rate and the number of channels an MP3 packet says it has.
 pub fn mp3_spec(packet: &[u8]) -> Option<(u32, usize)> {
     frame(packet).map(|f| (f.rate as u32, if f.mono { 1 } else { 2 }))
+}
+
+/// Bitrate in kbps from an MP3 frame header.
+pub fn mp3_kbps(packet: &[u8]) -> Option<u32> {
+    frame(packet).map(|f| f.kbits).filter(|&k| k > 0)
 }
 
 impl Mp3 {
@@ -368,6 +380,14 @@ impl Mp3 {
 
     fn duration(&self) -> f64 {
         (self.frames * self.frame_secs - self.delay - self.padding).max(0.0)
+    }
+
+    fn kbps(&self) -> Option<u32> {
+        if self.frame_secs <= 0.0 || self.frame_bytes <= 0.0 {
+            return None;
+        }
+        let k = (self.frame_bytes * 8.0 / (self.frame_secs * 1000.0)).round() as u32;
+        (k > 0).then_some(k)
     }
 
     /// The byte to read from to hear second `to`, and the second of the first frame found from there.

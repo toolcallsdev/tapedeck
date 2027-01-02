@@ -11,9 +11,14 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
+
+const UNCACHED_LATENCY: u64 = u64::MAX;
+const MAX_REPORTED_LATENCY_US: u64 = 2_000_000;
+static CACHED_LATENCY_US: AtomicU64 = AtomicU64::new(UNCACHED_LATENCY);
+static WARMED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct Watch {
     changed: Arc<AtomicBool>,
@@ -21,6 +26,8 @@ pub(crate) struct Watch {
     server: Arc<AtomicBool>,
     /// The ALSA device the stream was last opened on.
     opened: Option<Output>,
+    /// Fallback buffer latency from the opened ALSA config when `pactl` is unavailable.
+    config_latency_us: u64,
 }
 
 fn pactl() -> Command {
@@ -77,6 +84,65 @@ fn ask() -> Option<Look> {
     let default = pactl().arg("get-default-sink").output().ok().filter(|o| o.status.success())?;
     let default = String::from_utf8_lossy(&default.stdout);
     Some(look_at(&list("sinks")?, &list("sink-inputs")?, default.trim(), std::process::id()))
+}
+
+fn parse_sink_latency_us(sinks: &[Value], inputs: &[Value], default: &str, pid: u32) -> Option<u64> {
+    let me = pid.to_string();
+    let input = inputs.iter().find(|i| i["properties"]["application.process.id"] == me.as_str());
+    let mine = input.and_then(|i| i["sink"].as_u64());
+    let sink = sinks.iter().find(|s| match mine {
+        Some(n) => s["index"].as_u64() == Some(n),
+        None => s["name"] == default,
+    });
+    let from_input = input.and_then(|i| {
+        let sink_lat = i["sink_latency_usec"].as_u64().or_else(|| i["sink_latency"].as_u64());
+        let buf_lat = i["buffer_latency_usec"].as_u64().or_else(|| i["buffer_latency"].as_u64());
+        match (sink_lat, buf_lat) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    });
+    let from_sink = sink.and_then(|s| {
+        s["latency"]["actual"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .or_else(|| s["latency"]["configured"].as_u64().filter(|&v| v > 0))
+            .or_else(|| s["latency_usec"].as_u64().filter(|&v| v > 0))
+            .or_else(|| s["configured_latency_usec"].as_u64().filter(|&v| v > 0))
+    });
+    from_input.or(from_sink).map(|us| us.min(MAX_REPORTED_LATENCY_US))
+}
+
+fn ask_latency_us() -> Option<u64> {
+    let default = pactl().arg("get-default-sink").output().ok().filter(|o| o.status.success())?;
+    let default = String::from_utf8_lossy(&default.stdout);
+    parse_sink_latency_us(&list("sinks")?, &list("sink-inputs")?, default.trim(), std::process::id())
+}
+
+fn config_latency_us(config: &cpal::SupportedStreamConfig) -> u64 {
+    let rate = u64::from(config.sample_rate().0);
+    if rate == 0 {
+        return 0;
+    }
+    match *config.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, .. } if min > 0 => {
+            ((u64::from(min) * 1_000_000 + rate / 2) / rate).min(MAX_REPORTED_LATENCY_US)
+        }
+        _ => 0,
+    }
+}
+
+/// Pre-warm PipeWire / PulseAudio sink latency off the UI and audio callback threads.
+pub(crate) fn warm_device_latency() {
+    if WARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tapedeck-latency-warm".into()).spawn(|| {
+        let us = ask_latency_us().unwrap_or(0);
+        CACHED_LATENCY_US.store(us, Ordering::Release);
+    });
 }
 
 /// Rings for every change of an output until the sound server goes away. An error means `pactl` can't be started.
@@ -150,7 +216,7 @@ impl Watch {
                 std::thread::sleep(wait);
             }
         });
-        Self { changed, server, opened: None }
+        Self { changed, server, opened: None, config_latency_us: 0 }
     }
 
     pub fn look(&mut self, anyway: bool) -> Option<Look> {
@@ -176,6 +242,21 @@ impl Watch {
         self.opened.as_ref()
     }
 
+    /// Output latency for the active PipeWire / PulseAudio sink (or ALSA device), in microseconds.
+    pub fn device_latency_us(&self) -> u64 {
+        if self.opened.as_ref().is_none_or(|o| is_server(&o.name)) && self.server.load(Ordering::Acquire) {
+            if let Some(us) = ask_latency_us() {
+                CACHED_LATENCY_US.store(us, Ordering::Release);
+                return us;
+            }
+            let cached = CACHED_LATENCY_US.load(Ordering::Acquire);
+            if cached != UNCACHED_LATENCY {
+                return cached;
+            }
+        }
+        self.config_latency_us
+    }
+
     /// The sound server takes what we send and converts it for the headphones, whatever they run at.
     pub fn outgrown(&self) -> bool {
         false
@@ -188,6 +269,7 @@ impl Watch {
         let device = if follow { default().or_else(listed) } else { listed() }?;
         let config = crate::output_config(&device).inspect_err(|e| eprintln!("can't open the speaker {name}: {e}")).ok()?;
         self.opened = Some(named(name.to_owned()));
+        self.config_latency_us = config_latency_us(&config);
         self.changed.store(true, Ordering::Release);
         Some((device, config, FRONT))
     }
@@ -217,7 +299,7 @@ mod tests {
     #[test]
     fn a_device_of_alsas_own_is_missed_when_it_goes() {
         let gone = named("hw:CARD=Unplugged".into());
-        let mut w = Watch { changed: Arc::new(AtomicBool::new(true)), server: Arc::default(), opened: Some(gone.clone()) };
+        let mut w = Watch { changed: Arc::new(AtomicBool::new(true)), server: Arc::default(), opened: Some(gone.clone()), config_latency_us: 0 };
         let (mut t, now) = (super::super::Tracker::default(), Instant::now());
         assert_eq!(w.look(false).and_then(|l| t.step(l, now)), None);
         assert_eq!(w.look(true).and_then(|l| t.step(l, now)), Some(gone));
@@ -243,7 +325,7 @@ mod tests {
         if back_on_picked(&sp, Some("default")) {
             t.picked();
         }
-        let mut w = Watch { changed: Arc::new(AtomicBool::new(true)), server: Arc::default(), opened: Some(named(card.clone())) };
+        let mut w = Watch { changed: Arc::new(AtomicBool::new(true)), server: Arc::default(), opened: Some(named(card.clone())), config_latency_us: 0 };
         assert_eq!(w.look(false).and_then(|l| t.step(l, now)).map(|o| o.name), None);
         // Opened again after a dropout it is the same speaker, not one that came back.
         assert!(!back_on_picked(&sp, Some(&card)));
@@ -322,5 +404,16 @@ mod tests {
         let mut t = super::super::Tracker::default();
         t.step(look(&usb), now);
         assert_eq!(t.step(look(&sink("Speaker")), now).map(|o| o.name).as_deref(), Some("USB Headset"));
+    }
+
+    #[test]
+    fn parses_sink_and_stream_latency_from_pactl_json() {
+        let sinks = [
+            json!({"index": 1, "name": "alsa_output.pci", "latency": {"actual": 21333, "configured": 20000}}),
+            json!({"index": 2, "name": "bluez_output.airpods", "latency": {"actual": 145000, "configured": 120000}}),
+        ];
+        let inputs = [json!({"sink": 2, "sink_latency_usec": 140000, "buffer_latency_usec": 15000, "properties": {"application.process.id": "77"}})];
+        assert_eq!(parse_sink_latency_us(&sinks, &inputs, "alsa_output.pci", 77), Some(155_000));
+        assert_eq!(parse_sink_latency_us(&sinks, &inputs, "alsa_output.pci", 99), Some(21_333));
     }
 }

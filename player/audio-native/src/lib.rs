@@ -21,6 +21,7 @@ mod source;
 #[cfg(target_os = "macos")]
 mod spatial;
 mod stretch;
+mod tap;
 
 use book::Book;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -28,19 +29,24 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use source::HttpSource;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 use stretch::Stretcher;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_MP3, DecoderOptions};
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::codecs::{
+    CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_EAC3, CODEC_TYPE_FLAC, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3,
+    CODEC_TYPE_OPUS, CodecParameters, CodecType, Decoder, DecoderOptions,
+};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 use tapedeck_core::AudioBackend;
+use tapedeck_core::audio::StreamInfo;
 
 const CHANNELS: usize = 2;
 /// Left and right on most outputs: the first two channels.
@@ -72,12 +78,6 @@ fn load_f32(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 fn store_f32(a: &AtomicU32, v: f32) {
-    a.store(v.to_bits(), Ordering::Relaxed)
-}
-fn load_f64(a: &AtomicU64) -> f64 {
-    f64::from_bits(a.load(Ordering::Relaxed))
-}
-fn store_f64(a: &AtomicU64, v: f64) {
     a.store(v.to_bits(), Ordering::Relaxed)
 }
 
@@ -124,17 +124,20 @@ struct Shared {
     /// Monotonic generation bumped on every `load()`; old decode threads check this under the producer
     /// lock so cancelled tracks can never push stale samples after a flush.
     track_gen: AtomicU64,
-    /// Frames the callback has played since the last flush.
+/// Frames the callback has played since the last flush.
     played: AtomicU64,
     /// Of those, the ones handed over but not heard yet (Spatial Audio takes them early; 0 for a plain output).
     ahead: AtomicU64,
-    /// Track time (seconds) at the last flush.
-    base: AtomicU64,
-    /// Where the speed changed since then, oldest first; empty at normal speed. Never touched by the callback.
-    paces: Mutex<Vec<Pace>>,
+    /// Hardware output latency (device latency + safety offset) in microseconds, updated off the callback thread.
+    device_latency_us: AtomicU64,
+    /// Playback timeline (base position, speed paces, duration, stream info, and gapless boundaries). Never touched by the callback.
+    timeline: Mutex<Timeline>,
     /// How many times as fast to play (f32 bits). Stays for the next track.
     speed: AtomicU32,
-    duration: AtomicU64, // f64 bits; NaN = unknown
+    /// Lock-free, latency-aligned PCM beat energy tap (active only when `set_tap_enabled(true)`).
+    tap: tap::Tap,
+    /// Next track pre-opened in the background for instant load or seamless gapless handoff.
+    preload: Mutex<Option<Arc<PreloadJob>>>,
     eof: AtomicBool,
     /// "The song is over" is the end epoch the callback saw the end in (`NOT_FINISHED` before that). Every
     /// load, stop, seek and rate switch opens a new epoch (`cancel_end`), so an end recorded under an older one
@@ -162,6 +165,125 @@ struct Pace {
     frame: u64,
     at: f64,
     speed: f64,
+}
+
+/// A queued seamless track boundary at output frame `boundary_frame` (since the last flush).
+struct Transition {
+    id: u64,
+    boundary_frame: u64,
+    url: String,
+    duration: Option<f64>,
+    stream_info: Option<StreamInfo>,
+}
+
+/// Track position, metadata, and seamless gapless transitions. Always a leaf lock; never locked by the audio callback.
+struct Timeline {
+    base: f64,
+    paces: Vec<Pace>,
+    duration: Option<f64>,
+    stream_info: Option<StreamInfo>,
+    next_tx_id: u64,
+    committed_tx_id: u64,
+    pending: VecDeque<Transition>,
+    ready_advances: VecDeque<String>,
+}
+
+impl Timeline {
+    fn new() -> Self {
+        Self {
+            base: 0.0,
+            paces: Vec::new(),
+            duration: None,
+            stream_info: None,
+            next_tx_id: 1,
+            committed_tx_id: 0,
+            pending: VecDeque::new(),
+            ready_advances: VecDeque::new(),
+        }
+    }
+
+    fn advance_to(&mut self, heard: u64) {
+        while self.pending.front().is_some_and(|tr| heard >= tr.boundary_frame) {
+            let tr = self.pending.pop_front().unwrap();
+            self.committed_tx_id = tr.id;
+            self.duration = tr.duration;
+            self.stream_info = tr.stream_info;
+            self.ready_advances.push_back(tr.url);
+        }
+    }
+}
+
+struct PreparedTrack {
+    format: Box<dyn FormatReader>,
+    track: Track,
+    decoder: Box<dyn Decoder>,
+    duration: Option<f64>,
+    stream_info: StreamInfo,
+    in_rate: u32,
+}
+
+enum PreloadState {
+    Preparing,
+    Ready(PreparedTrack),
+    Consumed,
+    Failed(String),
+}
+
+struct PreloadJob {
+    url: String,
+    source: HttpSource,
+    cancel: Arc<AtomicBool>,
+    state: Mutex<PreloadState>,
+    done: Condvar,
+}
+
+impl PreloadJob {
+    fn start(url: &str) -> Arc<Self> {
+        let source = HttpSource::open(url, None);
+        Self::from_source(url, source)
+    }
+
+    fn from_source(url: &str, source: HttpSource) -> Arc<Self> {
+        let job = Arc::new(Self {
+            url: url.to_owned(),
+            source: source.rewind_view(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(PreloadState::Preparing),
+            done: Condvar::new(),
+        });
+        let bg = job.clone();
+        std::thread::Builder::new()
+            .name("tapedeck-preload".into())
+            .spawn(move || {
+                let prepared = prepare_song(&bg.source);
+                let mut st = bg.state.lock().unwrap();
+                if bg.cancel.load(Ordering::Acquire) {
+                    *st = PreloadState::Consumed;
+                } else {
+                    *st = match prepared {
+                        Ok(p) => PreloadState::Ready(p),
+                        Err(e) => PreloadState::Failed(e),
+                    };
+                }
+                bg.done.notify_all();
+            })
+            .expect("spawn preload thread");
+        job
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.source.shared().cancel_now();
+        let _st = self.state.lock().unwrap();
+        self.done.notify_all();
+    }
+
+    fn is_alive(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) || self.source.has_error() {
+            return false;
+        }
+        !matches!(*self.state.lock().unwrap(), PreloadState::Failed(_) | PreloadState::Consumed)
+    }
 }
 
 impl Shared {
@@ -202,10 +324,11 @@ impl Shared {
             track_gen: AtomicU64::new(0),
             played: AtomicU64::new(0),
             ahead: AtomicU64::new(0),
-            base: AtomicU64::new(0f64.to_bits()),
-            paces: Mutex::new(Vec::new()),
+            device_latency_us: AtomicU64::new(0),
+            timeline: Mutex::new(Timeline::new()),
             speed: f32_atomic(1.0),
-            duration: AtomicU64::new(f64::NAN.to_bits()),
+            tap: tap::Tap::new(),
+            preload: Mutex::new(None),
             eof: AtomicBool::new(false),
             end_epoch: AtomicU64::new(0),
             finished_at: AtomicU64::new(NOT_FINISHED),
@@ -237,13 +360,68 @@ impl Shared {
         self.flush.store(false, Ordering::Release);
     }
 
+    fn set_device_latency_us(&self, us: u64) {
+        self.device_latency_us.store(us, Ordering::Relaxed);
+    }
+
+    fn device_latency_frames(&self) -> u64 {
+        let us = self.device_latency_us.load(Ordering::Relaxed);
+        let rate = u64::from(self.out_rate.load(Ordering::Relaxed));
+        if us == 0 || rate == 0 {
+            return 0;
+        }
+        (u128::from(us) * u128::from(rate) / 1_000_000u128) as u64
+    }
+
+    fn heard_frames(&self) -> u64 {
+        let queued = self.ahead.load(Ordering::Relaxed).saturating_add(self.device_latency_frames());
+        self.played.load(Ordering::Relaxed).saturating_sub(queued)
+    }
+
     fn position(&self) -> f64 {
-        let paces = self.paces.lock().unwrap();
-        let heard = self.played.load(Ordering::Relaxed).saturating_sub(self.ahead.load(Ordering::Relaxed));
-        let secs = |frames: u64| frames as f64 / self.out_rate.load(Ordering::Relaxed) as f64;
-        match paces.iter().rev().find(|p| p.frame <= heard) {
+        let heard = self.heard_frames();
+        let rate = self.out_rate.load(Ordering::Relaxed) as f64;
+        let secs = |frames: u64| if rate > 0.0 { frames as f64 / rate } else { 0.0 };
+        let mut tl = self.timeline.lock().unwrap();
+        tl.advance_to(heard);
+        let pos = match tl.paces.iter().rev().find(|p| p.frame <= heard) {
             Some(p) => p.at + secs(heard - p.frame) * p.speed,
-            None => load_f64(&self.base) + secs(heard),
+            None => tl.base + secs(heard),
+        };
+        pos.max(0.0)
+    }
+
+    fn duration(&self) -> Option<f64> {
+        let heard = self.heard_frames();
+        let mut tl = self.timeline.lock().unwrap();
+        tl.advance_to(heard);
+        tl.duration.filter(|d| d.is_finite())
+    }
+
+    fn stream_info(&self) -> Option<StreamInfo> {
+        let heard = self.heard_frames();
+        let mut tl = self.timeline.lock().unwrap();
+        tl.advance_to(heard);
+        tl.stream_info.clone()
+    }
+
+    fn take_gapless_advance(&self) -> Option<String> {
+        let heard = self.heard_frames();
+        let mut tl = self.timeline.lock().unwrap();
+        tl.advance_to(heard);
+        tl.ready_advances.pop_front()
+    }
+
+    fn transition_crossed(&self, tx_id: u64) -> bool {
+        let heard = self.heard_frames();
+        let mut tl = self.timeline.lock().unwrap();
+        tl.advance_to(heard);
+        tl.committed_tx_id >= tx_id
+    }
+
+    fn drop_preloaded(&self) {
+        if let Some(old) = self.preload.lock().unwrap().take() {
+            old.cancel();
         }
     }
 }
@@ -251,16 +429,19 @@ impl Shared {
 struct TrackHandle {
     cancel: Arc<AtomicBool>,
     seek: Arc<Mutex<Option<f64>>>,
-    source: Download,
+    /// Active source(s) (length 1 normally, briefly 2 during a gapless tail overlap).
+    sources: Arc<Mutex<Vec<Download>>>,
 }
 
 /// What feeds a decoder.
 enum Source {
     Song(HttpSource),
+    Preloaded(Arc<PreloadJob>),
     Book(Arc<ranged::Shared>),
 }
 
 /// The handle on its download.
+#[derive(Clone)]
 enum Download {
     Song(Arc<source::Shared>),
     Book(Arc<ranged::Shared>),
@@ -268,10 +449,12 @@ enum Download {
 
 impl TrackHandle {
     fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        match &self.source {
-            Download::Song(s) => s.cancel.store(true, Ordering::Relaxed),
-            Download::Book(s) => s.cancel(),
+        self.cancel.store(true, Ordering::Release);
+        for source in self.sources.lock().unwrap().iter() {
+            match source {
+                Download::Song(s) => s.cancel_now(),
+                Download::Book(s) => s.cancel(),
+            }
         }
     }
 }
@@ -399,8 +582,6 @@ pub struct NativePlayer {
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
     current: Option<TrackHandle>,
-    /// Next track's HTTP stream warmed in the background so `load` starts with zero network wait.
-    preloaded: Option<(String, HttpSource)>,
     speakers: Arc<Speakers>,
 }
 
@@ -411,6 +592,8 @@ fn pick_device(want: Option<&str>, available: &[String], default: Option<&str>) 
 
 impl NativePlayer {
     pub fn new() -> Result<Self, String> {
+        // Warm default hardware latency off both the UI thread and audio callback thread.
+        outputs::warm_device_latency();
         let rb = HeapRb::<f32>::new(RING_SAMPLES);
         let (producer, consumer) = rb.split();
         let consumer = Arc::new(Mutex::new(consumer));
@@ -486,6 +669,7 @@ impl NativePlayer {
                     );
                     if stream.is_none() {
                         sp.reopen.store(true, Ordering::Relaxed);
+                        out_shared.set_device_latency_us(0);
                         let trying = (1..PICK_TRIES).contains(&sp.failed.load(Ordering::Relaxed));
                         if !trying && !std::mem::replace(&mut said, true) {
                             out_shared.no_output.store(true, Ordering::Relaxed);
@@ -496,6 +680,7 @@ impl NativePlayer {
                     }
                     if switched {
                         rest = Rest::default();
+                        out_shared.set_device_latency_us(watch.device_latency_us());
                     }
                     if picked || switched && back_on_picked(&sp, before.as_deref()) {
                         tracker.picked();
@@ -516,13 +701,16 @@ impl NativePlayer {
             shared,
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers,
         })
     }
 
     pub fn output_rate(&self) -> u32 {
         self.shared.out_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn device_latency_ms(&self) -> f64 {
+        self.shared.device_latency_us.load(Ordering::Relaxed) as f64 / 1000.0
     }
 }
 
@@ -637,7 +825,7 @@ fn at_its_rate<S>(shared: &Shared, cons: &Mutex<HeapCons<f32>>, open: impl FnOnc
         shared.out_rate.store(rate, Ordering::Relaxed);
         // No stream runs now, so empty the ring here rather than waiting for the new stream's first callback.
         cons.lock().unwrap().clear();
-        request_flush(shared, target_pos);
+        request_flush(shared, target_pos, false);
         shared.rate_epoch.fetch_add(1, Ordering::AcqRel);
     }
     Ok(stream)
@@ -696,11 +884,13 @@ struct CallbackState {
     last: [f32; CHANNELS],
     /// Remaining decay factor in `0.0..=1.0` for `last` after an abrupt stop.
     declick: f32,
+    /// Lock-free beat energy tap writer.
+    tap: tap::TapWriter,
 }
 
 impl CallbackState {
     fn new() -> Self {
-        Self { pair: FRONT, gain: 0.0, last: [0.0; CHANNELS], declick: 0.0 }
+        Self { pair: FRONT, gain: 0.0, last: [0.0; CHANNELS], declick: 0.0, tap: tap::TapWriter::new() }
     }
 
     #[inline]
@@ -731,11 +921,15 @@ impl CallbackState {
     fn render(&mut self, out: &mut [f32], out_channels: usize, cons: &mut HeapCons<f32>, s: &Shared) {
         let step = 1.0 / RAMP_FRAMES;
         let mut frame = [0f32; CHANNELS];
+        let tap_on = self.tap.sync_epoch(&s.tap);
         if s.flush.load(Ordering::Acquire) {
             s.flush_now(cons);
             // Reset gain so the next track or seek fades in cleanly, and decay any held sample to 0.
             self.gain = 0.0;
             self.start_declick();
+            if tap_on {
+                self.tap.reset_stream(&s.tap);
+            }
         }
         if s.buffering.load(Ordering::Acquire) {
             let need = s.rebuffer_samples.load(Ordering::Relaxed) as usize;
@@ -768,6 +962,9 @@ impl CallbackState {
                 self.gain = next_gain;
                 self.declick = 0.0;
                 played += 1;
+                if tap_on {
+                    self.tap.push_frame(&s.tap, frame[0], frame[1]);
+                }
                 let l = frame[0] * self.gain;
                 let r = frame[1] * self.gain;
                 self.last = [l, r];
@@ -787,6 +984,14 @@ impl CallbackState {
             }
         }
         s.played.fetch_add(played, Ordering::Relaxed);
+        if tap_on {
+            if played > 0 {
+                let delay = s.ahead.load(Ordering::Relaxed).saturating_add(s.device_latency_frames());
+                self.tap.mark(&s.tap, delay, s.out_rate.load(Ordering::Relaxed));
+            } else if !playing && self.gain == 0.0 {
+                self.tap.reset_stream(&s.tap);
+            }
+        }
         // The epoch first, then eof (see `Shared::cancel_end`): an end seen here is recorded under the epoch it
         // belongs to, even if a load or seek lands in between. Paused, a song moved to its end waits there for Play: the
         // app starts the next one when it hears of an end.
@@ -888,11 +1093,18 @@ fn open_spatial(
 }
 
 /// Ask the callback to drop buffered audio, enter start prebuffering, and restart position at `base`.
-fn request_flush(shared: &Shared, base: f64) {
+/// When `clear_track` is true (load / stop), also clears track metadata and queued gapless advances.
+fn request_flush(shared: &Shared, base: f64, clear_track: bool) {
     {
-        let mut paces = shared.paces.lock().unwrap();
-        paces.clear();
-        store_f64(&shared.base, base);
+        let mut tl = shared.timeline.lock().unwrap();
+        tl.paces.clear();
+        tl.pending.clear();
+        tl.base = base.max(0.0);
+        if clear_track {
+            tl.duration = None;
+            tl.stream_info = None;
+            tl.ready_advances.clear();
+        }
         // The position reads `base` from now on, not the old track's time plus what it played.
         shared.played.store(0, Ordering::Relaxed);
     }
@@ -970,12 +1182,150 @@ fn open_format(source: impl View) -> Result<Box<dyn FormatReader>, String> {
     }
 }
 
+fn codec_name(codec: CodecType) -> String {
+    match codec {
+        CODEC_TYPE_AAC => "AAC".to_owned(),
+        CODEC_TYPE_MP3 => "MP3".to_owned(),
+        CODEC_TYPE_MP2 => "MP2".to_owned(),
+        CODEC_TYPE_MP1 => "MP1".to_owned(),
+        CODEC_TYPE_OPUS => "Opus".to_owned(),
+        CODEC_TYPE_FLAC => "FLAC".to_owned(),
+        CODEC_TYPE_ALAC => "ALAC".to_owned(),
+        CODEC_TYPE_EAC3 => "E-AC-3".to_owned(),
+        other => symphonia::default::get_codecs()
+            .get_codec(other)
+            .map(|d| d.short_name.to_ascii_uppercase())
+            .unwrap_or_else(|| "Audio".to_owned()),
+    }
+}
+
+fn track_duration(params: &CodecParameters, in_rate: u32) -> Option<f64> {
+    let n = params.n_frames.filter(|&n| n > 0)?;
+    if let Some(tb) = params.time_base {
+        let t = tb.calc_time(n);
+        Some(t.seconds as f64 + t.frac)
+    } else if in_rate > 0 {
+        Some(n as f64 / f64::from(in_rate))
+    } else {
+        None
+    }
+}
+
+fn extract_stream_info(params: &CodecParameters, byte_len: Option<u64>, duration: Option<f64>, book_kbps: Option<u32>) -> StreamInfo {
+    let codec = codec_name(params.codec);
+    let kbps = book_kbps
+        .filter(|&k| k > 0)
+        .or_else(|| {
+            let bytes = byte_len?;
+            let secs = duration.filter(|d| d.is_finite() && *d > 0.0)?;
+            let k = ((bytes as f64 * 8.0) / (secs * 1000.0)).round() as u32;
+            (k > 0).then_some(k)
+        })
+        .or_else(|| {
+            let bits = params.bits_per_sample?;
+            let rate = params.sample_rate?;
+            let ch = params.channels.map(|c| c.count() as u32).unwrap_or(2);
+            let k = (u64::from(rate) * u64::from(bits) * u64::from(ch) / 1000) as u32;
+            (k > 0).then_some(k)
+        });
+    StreamInfo { codec, kbps }
+}
+
+fn prepare_song(source: &HttpSource) -> Result<PreparedTrack, String> {
+    let format = open_format(source.rewind_view())?;
+    let Some(track) = format.default_track().cloned() else {
+        return Err("no audio track".into());
+    };
+    let in_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let duration = track_duration(&track.codec_params, in_rate);
+    let stream_info = extract_stream_info(&track.codec_params, source.shared().known_len(), duration, None);
+    let decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("can't decode: {e}"))?;
+    Ok(PreparedTrack { format, track, decoder, duration, stream_info, in_rate })
+}
+
+enum ActiveSource {
+    Song(HttpSource),
+    Book(Arc<ranged::Shared>),
+}
+
+impl ActiveSource {
+    fn to_download(&self) -> Download {
+        match self {
+            Self::Song(s) => Download::Song(s.shared().clone()),
+            Self::Book(b) => Download::Book(b.clone()),
+        }
+    }
+}
+
+struct TailTrack {
+    tx_id: u64,
+    /// `Some` while held as an uncrossed tail; moved out on rollback, cancelled on drop so no fetch thread leaks.
+    source: Option<HttpSource>,
+    format: Box<dyn FormatReader>,
+    track: Track,
+    decoder: Box<dyn Decoder>,
+    duration: Option<f64>,
+    stream_info: StreamInfo,
+    in_rate: u32,
+    next_url: String,
+    next_source: HttpSource,
+}
+
+impl Drop for TailTrack {
+    fn drop(&mut self) {
+        if let Some(src) = self.source.take() {
+            src.shared().cancel_now();
+        }
+    }
+}
+
+fn prune_sources(sources: &Mutex<Vec<Download>>, active: &ActiveSource) {
+    let mut list = sources.lock().unwrap();
+    list.clear();
+    list.push(active.to_download());
+}
+
+fn wait_for_preload_ready(
+    job: &Arc<PreloadJob>,
+    max_wait: Duration,
+    mut abort: impl FnMut() -> bool,
+) -> Option<PreparedTrack> {
+    let deadline = Instant::now() + max_wait;
+    let mut st = job.state.lock().unwrap();
+    loop {
+        match std::mem::replace(&mut *st, PreloadState::Preparing) {
+            PreloadState::Ready(p) => {
+                *st = PreloadState::Consumed;
+                return Some(p);
+            }
+            PreloadState::Preparing => {
+                if abort() || job.cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                let slice = left.min(Duration::from_millis(15));
+                st = job.done.wait_timeout(st, slice).unwrap().0;
+            }
+            other => {
+                *st = other;
+                return None;
+            }
+        }
+    }
+}
+
 fn decode_track(
     shared: Arc<Shared>,
     producer: Arc<Mutex<HeapProd<f32>>>,
     generation: u64,
     cancel: Arc<AtomicBool>,
     seek: Arc<Mutex<Option<f64>>>,
+    sources: Arc<Mutex<Vec<Download>>>,
     source: Source,
 ) {
     let stale = || cancel.load(Ordering::Relaxed) || shared.track_gen.load(Ordering::Acquire) != generation;
@@ -1005,47 +1355,124 @@ fn decode_track(
         shared.eof.store(true, Ordering::Release);
     };
     let fail = |msg: String| mark_end(Some(msg));
-    // A seek while the song's header is on its way interrupts that too. The header is needed for any place: read on.
-    let open = || match &source {
-        Source::Song(s) => loop {
-            let opened = open_format(s.rewind_view());
-            // Also when it opened: an MP3 whose first bytes couldn't be looked at was opened as an MP4, without a length.
-            if !s.shared().interrupt.swap(false, Ordering::Relaxed) {
-                break opened.map(|f| (f, None));
+
+    let open_active = |active: &ActiveSource| -> Result<(Box<dyn FormatReader>, Option<Book>), String> {
+        match active {
+            ActiveSource::Song(s) => loop {
+                let opened = open_format(s.rewind_view());
+                // Also when it opened: an MP3 whose first bytes couldn't be looked at was opened as an MP4, without a length.
+                if !s.shared().interrupt.swap(false, Ordering::Relaxed) {
+                    break opened.map(|f| (f, None));
+                }
+            },
+            ActiveSource::Book(s) => Book::open(s.clone()).map(|(f, b)| (f, Some(b))),
+        }
+    };
+
+    let (mut current_source, mut format, mut track, mut decoder, book, mut in_rate, mut duration, mut stream_info) = match source {
+        Source::Preloaded(job) => {
+            // Wait for background preload to finish (or consume immediately if already Ready).
+            let taken = {
+                let mut st = job.state.lock().unwrap();
+                loop {
+                    match std::mem::replace(&mut *st, PreloadState::Preparing) {
+                        PreloadState::Ready(p) => {
+                            *st = PreloadState::Consumed;
+                            break Some(Ok(p));
+                        }
+                        PreloadState::Failed(e) => {
+                            *st = PreloadState::Failed(e.clone());
+                            break Some(Err(e));
+                        }
+                        PreloadState::Consumed => {
+                            *st = PreloadState::Consumed;
+                            break None;
+                        }
+                        PreloadState::Preparing => {
+                            if stale() {
+                                drop(st);
+                                job.cancel();
+                                return;
+                            }
+                            st = job.done.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+                        }
+                    }
+                }
+            };
+            if stale() {
+                return;
             }
-        },
-        Source::Book(s) => Book::open(s.clone()).map(|(f, b)| (f, Some(b))),
+            let active = ActiveSource::Song(job.source.rewind_view());
+            let interrupted = job.source.shared().interrupt.swap(false, Ordering::Relaxed);
+            match (taken, interrupted) {
+                (Some(Ok(p)), false) => {
+                    (active, p.format, p.track, p.decoder, None, p.in_rate, p.duration, p.stream_info)
+                }
+                (Some(Err(e)), false) if job.source.has_error() => return fail(e),
+                _ => {
+                    let (fmt, bk) = match open_active(&active) {
+                        Ok(f) => f,
+                        Err(e) => return fail(e),
+                    };
+                    let Some(tr) = fmt.default_track().cloned() else { return fail("no audio track".into()) };
+                    let rate = tr.codec_params.sample_rate.unwrap_or(44_100);
+                    let dur = track_duration(&tr.codec_params, rate);
+                    let info = extract_stream_info(&tr.codec_params, job.source.shared().known_len(), dur, None);
+                    let dec = match symphonia::default::get_codecs().make(&tr.codec_params, &DecoderOptions::default()) {
+                        Ok(d) => d,
+                        Err(e) => return fail(format!("can't decode: {e}")),
+                    };
+                    (active, fmt, tr, dec, bk, rate, dur, info)
+                }
+            }
+        }
+        Source::Song(s) => {
+            let active = ActiveSource::Song(s);
+            let (fmt, bk) = match open_active(&active) {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+            let Some(tr) = fmt.default_track().cloned() else { return fail("no audio track".into()) };
+            let rate = tr.codec_params.sample_rate.unwrap_or(44_100);
+            let dur = track_duration(&tr.codec_params, rate);
+            let byte_len = match &active {
+                ActiveSource::Song(h) => h.shared().known_len(),
+                ActiveSource::Book(b) => b.total(),
+            };
+            let info = extract_stream_info(&tr.codec_params, byte_len, dur, None);
+            let dec = match symphonia::default::get_codecs().make(&tr.codec_params, &DecoderOptions::default()) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("can't decode: {e}")),
+            };
+            (active, fmt, tr, dec, bk, rate, dur, info)
+        }
+        Source::Book(b) => {
+            let active = ActiveSource::Book(b);
+            let (fmt, bk) = match open_active(&active) {
+                Ok(f) => f,
+                Err(e) => return fail(e),
+            };
+            let Some(tr) = fmt.default_track().cloned() else { return fail("no audio track".into()) };
+            let rate = tr.codec_params.sample_rate.unwrap_or(44_100);
+            let dur = bk.as_ref().and_then(Book::duration).or_else(|| track_duration(&tr.codec_params, rate));
+            let byte_len = match &active {
+                ActiveSource::Song(h) => h.shared().known_len(),
+                ActiveSource::Book(b) => b.total(),
+            };
+            let info = extract_stream_info(&tr.codec_params, byte_len, dur, bk.as_ref().and_then(Book::kbps));
+            let dec = match symphonia::default::get_codecs().make(&tr.codec_params, &DecoderOptions::default()) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("can't decode: {e}")),
+            };
+            (active, fmt, tr, dec, bk, rate, dur, info)
+        }
     };
-    let (mut format, book) = match open() {
-        Ok(f) => f,
-        Err(e) => return fail(e),
-    };
-    let Some(track) = format.default_track().cloned() else { return fail("no audio track".into()) };
-    let params = &track.codec_params;
-    // Only until the first packet is decoded: the decoder's own rate counts. Of HE-AAC symphonia decodes the core
-    // alone, at half the rate the container says: that sounds duller, but its speed, pitch and place are right.
-    let mut in_rate = params.sample_rate.unwrap_or(44_100);
+
     if !stale() {
-        let n_frames = params.n_frames.filter(|&n| n > 0);
-        if let (Some(n), Some(tb)) = (n_frames, params.time_base) {
-            let t = tb.calc_time(n);
-            store_f64(&shared.duration, t.seconds as f64 + t.frac);
-        } else if let Some(n) = n_frames {
-            store_f64(&shared.duration, n as f64 / in_rate as f64);
-        }
-        if let Some(secs) = book.as_ref().and_then(Book::duration) {
-            store_f64(&shared.duration, secs);
-        }
+        let mut tl = shared.timeline.lock().unwrap();
+        tl.duration = duration;
+        tl.stream_info = Some(stream_info.clone());
     }
-    let new_decoder = || {
-        symphonia::default::get_codecs()
-            .make(params, &DecoderOptions::default())
-            .map_err(|e| format!("can't decode: {e}"))
-    };
-    let mut decoder = match new_decoder() {
-        Ok(d) => d,
-        Err(e) => return fail(e),
-    };
     // How many packets were bad before the first good one.
     let mut bad = Some(0);
     // The rate and channels of the last packet, when the MP3 decoder refused it for them.
@@ -1061,6 +1488,8 @@ fn decode_track(
     // Seconds of decoded sound still to throw away: they are before the place asked for.
     let mut skip = 0f64;
     let mut clock = Clock { pushed: 0, at: shared.position(), speed: 1.0 };
+    // Previous song kept briefly after a gapless handoff until playback crosses its boundary frame.
+    let mut tail: Option<TailTrack> = None;
     // Put decoded sound (at the file's rate, already at `speed`) in the ring. False: this decoder was replaced.
     let mut push = |sound: &[f32], speed: f64, ahead: Option<u32>, clock: &mut Clock, resampler: &mut Cubic| -> bool {
         let samples: &[f32] = if (resampler.ratio - 1.0).abs() < 1e-9 {
@@ -1088,7 +1517,7 @@ fn decode_track(
                 if stale() {
                     return false;
                 }
-                shared.paces.lock().unwrap().push(Pace { frame: clock.pushed, at: clock.at, speed });
+                shared.timeline.lock().unwrap().paces.push(Pace { frame: clock.pushed, at: clock.at, speed });
             }
             let Some(pushed) = push_for_gen(&shared, &producer, generation, &samples[off..end]) else {
                 return false;
@@ -1108,8 +1537,12 @@ fn decode_track(
     let mut last = 0;
 
     loop {
+        if let Some(t) = &tail && shared.transition_crossed(t.tx_id) {
+            tail = None;
+            prune_sources(&sources, &current_source);
+        }
         if std::mem::take(&mut cut_off) {
-            format = match open() {
+            format = match open_active(&current_source) {
                 Ok((f, _)) => f,
                 Err(e) => return fail(e),
             };
@@ -1154,18 +1587,56 @@ fn decode_track(
         // wait on a slow download) and the flush, and `NativePlayer::seek` on the UI thread waits for this lock.
         let pending = {
             let mut slot = seek.lock().unwrap();
-            match &source {
-                Source::Song(s) => s.shared().interrupt.store(false, Ordering::Relaxed),
-                Source::Book(b) => b.go_on(),
+            for s in sources.lock().unwrap().iter() {
+                match s {
+                    Download::Song(h) => h.interrupt.store(false, Ordering::Relaxed),
+                    Download::Book(b) => b.go_on(),
+                }
             }
             slot.take()
         };
+        // If a seek or rate switch arrives before the listener crosses a pending gapless boundary, roll back
+        // to the outgoing song so the seek applies to what the listener actually saw and heard.
+        if pending.is_some() && let Some(mut t) = tail.take() {
+            if shared.transition_crossed(t.tx_id) {
+                prune_sources(&sources, &current_source);
+            } else {
+                {
+                    let mut tl = shared.timeline.lock().unwrap();
+                    tl.pending.retain(|tr| tr.id < t.tx_id);
+                    tl.duration = t.duration;
+                    tl.stream_info = Some(t.stream_info.clone());
+                }
+                let old_source = t.source.take().expect("tail source present before rollback");
+                current_source = ActiveSource::Song(old_source);
+                format = std::mem::replace(&mut t.format, format);
+                track = std::mem::replace(&mut t.track, track);
+                decoder = std::mem::replace(&mut t.decoder, decoder);
+                duration = t.duration;
+                stream_info = t.stream_info.clone();
+                in_rate = t.in_rate;
+                resampler = new_resampler(in_rate);
+                sample_buf = None;
+                prune_sources(&sources, &current_source);
+                let mut restored = false;
+                if !t.next_source.has_error() {
+                    let mut slot = shared.preload.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(PreloadJob::from_source(&t.next_url, t.next_source.rewind_view()));
+                        restored = true;
+                    }
+                }
+                if !restored {
+                    t.next_source.shared().cancel_now();
+                }
+            }
+        }
         // The seek went to the song's length or past its last sound: no packet is left to read.
         let mut over = false;
         if let (Some(to), Some(b)) = (pending, &book) {
-            let last = load_f64(&shared.duration) - 0.05;
-            let to = if last > 0.0 { to.clamp(0.0, last) } else { to.max(0.0) };
-            skip = match b.seek(&mut format, track.id, params.time_base, to) {
+            let last_sec = shared.duration().unwrap_or(f64::NAN) - 0.05;
+            let to = if last_sec > 0.0 { to.clamp(0.0, last_sec) } else { to.max(0.0) };
+            skip = match b.seek(&mut format, track.id, track.codec_params.time_base, to) {
                 Ok(from) => (to - from).max(0.0),
                 Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     over = true;
@@ -1183,7 +1654,7 @@ fn decode_track(
                 s.reset();
             }
             shared.cancel_end();
-            request_flush(&shared, to);
+            request_flush(&shared, to, false);
             clock = Clock { pushed: 0, at: to, speed: 1.0 };
         } else if let Some(to) = pending {
             let to = to.max(0.0);
@@ -1192,7 +1663,7 @@ fn decode_track(
             resampler.reset();
             shared.cancel_end();
             // Before `format.seek`, which can wait on a slow download: the position is the one asked for meanwhile.
-            request_flush(&shared, to);
+            request_flush(&shared, to, false);
             let landed = match format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track.id) }) {
                 Ok(s) => Some(s),
                 Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1216,7 +1687,7 @@ fn decode_track(
             if let (Some(s), Some(tb)) = (landed, track.codec_params.time_base) {
                 let t = tb.calc_time(s.actual_ts);
                 at = t.seconds as f64 + t.frac;
-                store_f64(&shared.base, at);
+                shared.timeline.lock().unwrap().base = at.max(0.0);
             }
             if let Some(s) = &mut stretch {
                 s.reset();
@@ -1236,13 +1707,174 @@ fn decode_track(
                         return;
                     }
                 }
-                mark_end(None);
-                // Stay alive so a seek after the end still works.
-                while !stale()
+                // If a short Track B hits EOF while Track A's tail hasn't crossed yet, wait briefly while
+                // the ring still has headroom so the UI receives Track B's advance and can preload Track C.
+                while let Some(t) = &tail {
+                    if shared.transition_crossed(t.tx_id) {
+                        tail = None;
+                        prune_sources(&sources, &current_source);
+                        break;
+                    }
+                    let rate = shared.out_rate.load(Ordering::Relaxed);
+                    let low = producer.lock().unwrap().occupied_len() <= prebuffer_samples(rate, UNDERRUN_PREBUFFER_MS) as usize;
+                    if low || stale() || seek.lock().unwrap().is_some() || rate_moved() || !shared.playing.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Helper to attempt a seamless gapless handoff into a ready preloaded track.
+                // `from_draining`: true when called from the post-EOF wait loop (requires a >=50 ms runway still
+                // buffered in the ring and clears `eof` via `cancel_end()` so `is_finished()` never triggers).
+                let try_gapless = |wait_for_prepare: Duration, from_draining: bool| -> Option<(Arc<PreloadJob>, PreparedTrack, u64, f64)> {
+                    let job = shared.preload.lock().unwrap().clone()?;
+                    if job.cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let prepared = wait_for_preload_ready(&job, wait_for_prepare, || {
+                        stale()
+                            || seek.lock().unwrap().is_some()
+                            || rate_moved()
+                            || !shared.playing.load(Ordering::Acquire)
+                    })?;
+                    let removed = {
+                        let mut slot = shared.preload.lock().unwrap();
+                        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &job)) {
+                            *slot = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !removed || job.cancel.load(Ordering::Acquire) {
+                        job.cancel();
+                        return None;
+                    }
+                    // Commit seamlessly under the canonical lock order `producer -> end_lock -> seek`.
+                    let committed = {
+                        let prod = producer.lock().unwrap();
+                        let _end = shared.end_lock.lock().unwrap();
+                        let min_runway = prebuffer_samples(shared.out_rate.load(Ordering::Relaxed), 50) as usize;
+                        let draining_ok = !from_draining || (!shared.finished() && prod.occupied_len() >= min_runway);
+                        if draining_ok
+                            && !job.cancel.load(Ordering::Acquire)
+                            && !stale()
+                            && seek.lock().unwrap().is_none()
+                            && !rate_moved()
+                            && shared.playing.load(Ordering::Acquire)
+                        {
+                            if from_draining {
+                                shared.cancel_end();
+                            }
+                            let cur_speed = load_f32(&shared.speed) as f64;
+                            let mut tl = shared.timeline.lock().unwrap();
+                            let tx_id = tl.next_tx_id;
+                            tl.next_tx_id += 1;
+                            tl.paces.push(Pace { frame: clock.pushed, at: 0.0, speed: cur_speed });
+                            tl.pending.push_back(Transition {
+                                id: tx_id,
+                                boundary_frame: clock.pushed,
+                                url: job.url.clone(),
+                                duration: prepared.duration,
+                                stream_info: Some(prepared.stream_info.clone()),
+                            });
+                            Some((tx_id, cur_speed))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((tx_id, cur_speed)) = committed {
+                        return Some((job, prepared, tx_id, cur_speed));
+                    }
+                    // Raced with seek/pause/stop/finish: restore prepared track into preload only if still valid,
+                    // otherwise cancel its fetch thread so nothing leaks.
+                    let mut restored = false;
+                    if !job.cancel.load(Ordering::Acquire) {
+                        let mut slot = shared.preload.lock().unwrap();
+                        if slot.is_none() && !job.cancel.load(Ordering::Acquire) {
+                            *job.state.lock().unwrap() = PreloadState::Ready(prepared);
+                            *slot = Some(job.clone());
+                            restored = true;
+                        }
+                    }
+                    if !restored {
+                        job.cancel();
+                    }
+                    None
+                };
+
+                let mut handed_off = None;
+                // True gapless handoff: clean song EOF, no seek/rate switch, playing, not a book, and no uncrossed tail.
+                if !over
+                    && clock.pushed > 0
+                    && book.is_none()
+                    && tail.is_none()
+                    && !stale()
                     && seek.lock().unwrap().is_none()
                     && !rate_moved()
+                    && shared.playing.load(Ordering::Acquire)
                 {
-                    std::thread::sleep(Duration::from_millis(20));
+                    handed_off = try_gapless(Duration::from_millis(150), false);
+                }
+                if handed_off.is_none() {
+                    mark_end(None);
+                    // Stay alive so a seek after the end works, and so a preload that becomes Ready while the
+                    // outgoing song is still draining out of the 4 s ring can still hand off gaplessly.
+                    while !stale() && seek.lock().unwrap().is_none() && !rate_moved() {
+                        if let Some(t) = &tail && shared.transition_crossed(t.tx_id) {
+                            tail = None;
+                            prune_sources(&sources, &current_source);
+                        }
+                        if !over
+                            && clock.pushed > 0
+                            && book.is_none()
+                            && tail.is_none()
+                            && !shared.finished()
+                            && shared.playing.load(Ordering::Acquire)
+                            && let Some(swap) = try_gapless(Duration::ZERO, true)
+                        {
+                            handed_off = Some(swap);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                if let Some((job, prepared, tx_id, cur_speed)) = handed_off {
+                    let next_src = job.source.rewind_view();
+                    sources.lock().unwrap().push(Download::Song(job.source.shared().clone()));
+                    let old_source = match std::mem::replace(&mut current_source, ActiveSource::Song(next_src.rewind_view())) {
+                        ActiveSource::Song(s) => s,
+                        ActiveSource::Book(_) => unreachable!("gapless handoff is songs only"),
+                    };
+                    let old_format = std::mem::replace(&mut format, prepared.format);
+                    let old_track = std::mem::replace(&mut track, prepared.track);
+                    let old_decoder = std::mem::replace(&mut decoder, prepared.decoder);
+                    let old_duration = std::mem::replace(&mut duration, prepared.duration);
+                    let old_info = std::mem::replace(&mut stream_info, prepared.stream_info);
+                    let old_in_rate = std::mem::replace(&mut in_rate, prepared.in_rate);
+                    tail = Some(TailTrack {
+                        tx_id,
+                        source: Some(old_source),
+                        format: old_format,
+                        track: old_track,
+                        decoder: old_decoder,
+                        duration: old_duration,
+                        stream_info: old_info,
+                        in_rate: old_in_rate,
+                        next_url: job.url.clone(),
+                        next_source: next_src,
+                    });
+                    resampler = new_resampler(in_rate);
+                    if let Some(s) = &mut stretch {
+                        *s = Stretcher::new(in_rate, cur_speed);
+                    }
+                    sample_buf = None;
+                    bad = Some(0);
+                    refused = None;
+                    skip = 0.0;
+                    last = 0;
+                    clock.at = 0.0;
+                    clock.speed = cur_speed;
+                    continue;
                 }
                 continue;
             }
@@ -1256,6 +1888,25 @@ fn decode_track(
             continue;
         }
         last = packet.ts();
+        if stream_info.kbps.is_none()
+            && track.codec_params.codec == CODEC_TYPE_MP3
+            && let Some(kbps) = book::mp3_kbps(packet.buf())
+        {
+            stream_info.kbps = Some(kbps);
+            if !stale() {
+                let mut tl = shared.timeline.lock().unwrap();
+                match &tail {
+                    Some(t) => {
+                        if let Some(tr) = tl.pending.iter_mut().find(|tr| tr.id == t.tx_id) {
+                            tr.stream_info = Some(stream_info.clone());
+                        } else if tl.committed_tx_id >= t.tx_id {
+                            tl.stream_info = Some(stream_info.clone());
+                        }
+                    }
+                    None => tl.stream_info = Some(stream_info.clone()),
+                }
+            }
+        }
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(e)) => {
@@ -1264,15 +1915,21 @@ fn decode_track(
                 if bad == Some(50) {
                     return fail(format!("can't decode: {e}"));
                 }
-                let lost = params.time_base.map_or(0.0, |tb| packet.dur() as f64 * f64::from(tb.numer) / f64::from(tb.denom));
+                let lost = track
+                    .codec_params
+                    .time_base
+                    .map_or(0.0, |tb| packet.dur() as f64 * f64::from(tb.numer) / f64::from(tb.denom));
                 skip = (skip - lost).max(0.0);
                 // Symphonia's MP3 decoder keeps to the rate and channels of its first packet. Two packets in a row
                 // that agree on others are no damage: another recording begins here.
                 let spec = *decoder.last_decoded().spec();
                 let other = book::mp3_spec(packet.buf())
-                    .filter(|s| params.codec == CODEC_TYPE_MP3 && *s != (spec.rate, spec.channels.count()));
+                    .filter(|s| track.codec_params.codec == CODEC_TYPE_MP3 && *s != (spec.rate, spec.channels.count()));
                 if other.is_some() && other == refused {
-                    decoder = match new_decoder() {
+                    decoder = match symphonia::default::get_codecs()
+                        .make(&track.codec_params, &DecoderOptions::default())
+                        .map_err(|e| format!("can't decode: {e}"))
+                    {
                         Ok(d) => d,
                         Err(e) => return fail(e),
                     };
@@ -1418,40 +2075,43 @@ impl NativePlayer {
             *s.error.lock().unwrap() = None;
             s.track_failed.store(false, Ordering::Release);
             s.cancel_end();
-            store_f64(&s.duration, f64::NAN);
-            request_flush(&s, at.unwrap_or(0.0));
+            request_flush(&s, at.unwrap_or(0.0), true);
             g
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let source = open(self);
         let download = match &source {
             Source::Song(h) => Download::Song(h.shared().clone()),
+            Source::Preloaded(j) => Download::Song(j.source.shared().clone()),
             Source::Book(b) => Download::Book(b.clone()),
         };
+        let sources = Arc::new(Mutex::new(vec![download]));
         let seek = Arc::new(Mutex::new(at));
-        self.current = Some(TrackHandle { cancel: cancel.clone(), seek: seek.clone(), source: download });
+        self.current = Some(TrackHandle { cancel: cancel.clone(), seek: seek.clone(), sources: sources.clone() });
         let (shared, producer) = (s.clone(), self.producer.clone());
         std::thread::Builder::new()
             .name("tapedeck-decode".into())
-            .spawn(move || decode_track(shared, producer, generation, cancel, seek, source))
+            .spawn(move || decode_track(shared, producer, generation, cancel, seek, sources, source))
             .expect("spawn decode thread");
         s.playing.store(true, Ordering::Release);
         s.wake_output();
     }
 
     fn drop_preloaded(&mut self) {
-        if let Some((_, old)) = self.preloaded.take() {
-            old.shared().cancel.store(true, Ordering::Relaxed);
-        }
+        self.shared.drop_preloaded();
     }
 }
 
 impl AudioBackend for NativePlayer {
     fn load(&mut self, stream_url: &str) {
         self.start(None, |me| {
-            // Reuse the pre-warmed HTTP stream when it matches this track and hasn't failed; else open fresh.
-            if let Some((_, src)) = me.preloaded.take_if(|(u, src)| u == stream_url && !src.has_error()) {
-                return Source::Song(src);
+            // Reuse the pre-opened decoder when it matches this track and hasn't failed; else open fresh.
+            let matched = {
+                let mut slot = me.shared.preload.lock().unwrap();
+                slot.take_if(|job| job.url == stream_url && job.is_alive())
+            };
+            if let Some(job) = matched {
+                return Source::Preloaded(job);
             }
             me.drop_preloaded();
             Source::Song(HttpSource::open(stream_url, None))
@@ -1471,11 +2131,15 @@ impl AudioBackend for NativePlayer {
         }
     }
     fn preload(&mut self, stream_url: &str) {
-        if self.preloaded.as_ref().is_some_and(|(u, src)| u == stream_url && !src.has_error()) {
+        let keep = {
+            let slot = self.shared.preload.lock().unwrap();
+            slot.as_ref().is_some_and(|job| job.url == stream_url && job.is_alive())
+        };
+        if keep {
             return;
         }
         self.drop_preloaded();
-        self.preloaded = Some((stream_url.to_owned(), HttpSource::open(stream_url, None)));
+        *self.shared.preload.lock().unwrap() = Some(PreloadJob::start(stream_url));
     }
     fn play(&mut self) {
         self.shared.playing.store(true, Ordering::Release);
@@ -1497,7 +2161,7 @@ impl AudioBackend for NativePlayer {
         *self.shared.error.lock().unwrap() = None;
         self.shared.track_failed.store(false, Ordering::Release);
         self.shared.cancel_end();
-        request_flush(&self.shared, 0.0);
+        request_flush(&self.shared, 0.0, true);
     }
     fn seek(&mut self, seconds: f64) {
         if let Some(t) = &self.current {
@@ -1507,9 +2171,11 @@ impl AudioBackend for NativePlayer {
             {
                 let mut slot = t.seek.lock().unwrap();
                 *slot = Some(seconds);
-                match &t.source {
-                    Download::Song(s) => s.interrupt.store(true, Ordering::Relaxed),
-                    Download::Book(b) => b.interrupt(),
+                for src in t.sources.lock().unwrap().iter() {
+                    match src {
+                        Download::Song(s) => s.interrupt_now(),
+                        Download::Book(b) => b.interrupt(),
+                    }
                 }
             }
             // Not at the end any more from now on: the app must not see "finished" (and move to the next
@@ -1524,8 +2190,7 @@ impl AudioBackend for NativePlayer {
         self.shared.position()
     }
     fn duration(&self) -> Option<f64> {
-        let d = load_f64(&self.shared.duration);
-        d.is_finite().then_some(d)
+        self.shared.duration()
     }
     fn is_playing(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
@@ -1568,6 +2233,18 @@ impl AudioBackend for NativePlayer {
     fn take_lost_output(&mut self) -> Option<String> {
         self.speakers.lost.lock().unwrap().take()
     }
+    fn stream_info(&self) -> Option<StreamInfo> {
+        self.shared.stream_info()
+    }
+    fn beat_level(&self) -> f32 {
+        self.shared.tap.beat_level()
+    }
+    fn set_tap_enabled(&mut self, on: bool) {
+        self.shared.tap.set_enabled(on);
+    }
+    fn take_gapless_advance(&mut self) -> Option<String> {
+        self.shared.take_gapless_advance()
+    }
 }
 
 #[cfg(test)]
@@ -1583,7 +2260,6 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         for _ in 0..3 {
@@ -1609,7 +2285,6 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         p.load("http://127.0.0.1:9/never");
@@ -1637,7 +2312,6 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         assert!(!p.is_draining());
@@ -1824,7 +2498,6 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         p.set_output_device(Some("AirPods".into()));
@@ -1960,7 +2633,7 @@ mod tests {
         cb.gain = 1.0;
         cb.last = [0.6, 0.6];
         prod.push_slice(&vec![0.6f32; 200]);
-        request_flush(&s, 0.0);
+        request_flush(&s, 0.0, false);
         let mut out = vec![0.0f32; 64];
         cb.render(&mut out, 2, &mut cons, &s);
         assert!(!s.flush.load(Ordering::Acquire));
@@ -1995,8 +2668,11 @@ mod tests {
     #[test]
     fn the_place_is_what_is_heard_with_spatial_audio_and_a_speed() {
         let s = Shared::new(48_000);
-        store_f64(&s.base, 10.0);
-        s.paces.lock().unwrap().extend([Pace { frame: 0, at: 10.0, speed: 1.0 }, Pace { frame: 96_000, at: 12.0, speed: 2.0 }]);
+        {
+            let mut tl = s.timeline.lock().unwrap();
+            tl.base = 10.0;
+            tl.paces.extend([Pace { frame: 0, at: 10.0, speed: 1.0 }, Pace { frame: 96_000, at: 12.0, speed: 2.0 }]);
+        }
         s.played.store(144_000, Ordering::Relaxed);
         assert_eq!(s.position(), 14.0, "a plain output: all of it is heard");
         s.ahead.store(24_000, Ordering::Relaxed);
@@ -2053,19 +2729,20 @@ mod tests {
             shared: Arc::new(Shared::new(48_000)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         p.preload("http://127.0.0.1:9/next");
-        let pre_shared = p.preloaded.as_ref().unwrap().1.shared().clone();
+        let pre_shared = p.shared.preload.lock().unwrap().as_ref().unwrap().source.shared().clone();
         // Matching load consumes the preloaded source instead of cancelling it.
         p.load("http://127.0.0.1:9/next");
-        assert!(p.preloaded.is_none());
+        assert!(p.shared.preload.lock().unwrap().is_none());
         assert!(!pre_shared.cancel.load(Ordering::Relaxed));
-        assert!(matches!(&p.current.as_ref().unwrap().source, Download::Song(s) if Arc::ptr_eq(s, &pre_shared)));
+        let active_sources = p.current.as_ref().unwrap().sources.lock().unwrap();
+        assert!(matches!(active_sources.first(), Some(Download::Song(s)) if Arc::ptr_eq(s, &pre_shared)));
+        drop(active_sources);
         // Mismatched load cancels the unused preloaded source.
         p.preload("http://127.0.0.1:9/other");
-        let unused = p.preloaded.as_ref().unwrap().1.shared().clone();
+        let unused = p.shared.preload.lock().unwrap().as_ref().unwrap().source.shared().clone();
         p.load("http://127.0.0.1:9/different");
         assert!(unused.cancel.load(Ordering::Relaxed));
     }
@@ -2192,7 +2869,6 @@ mod tests {
             shared: Arc::new(Shared::new(44_100)),
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         let (shared, mut cb) = (p.shared.clone(), CallbackState::new());
@@ -2215,8 +2891,11 @@ mod tests {
             p.position() > 0.9
         });
         std::thread::sleep(Duration::from_millis(200));
-        let Download::Song(song) = &p.current.as_ref().unwrap().source else { panic!("a song") };
-        let song = Arc::downgrade(song);
+        let song = {
+            let sources = p.current.as_ref().unwrap().sources.lock().unwrap();
+            let Download::Song(song) = &sources[0] else { panic!("a song") };
+            Arc::downgrade(song)
+        };
         p.stop();
         wait("the old song's threads to end", 5.0, || song.upgrade().is_none());
     }
@@ -2366,11 +3045,426 @@ mod tests {
             rest.step(&output, &shared, &consumer);
             !output.0.get()
         });
-        request_flush(&shared, 30.0);
+        request_flush(&shared, 30.0, false);
         rest.step(&output, &shared, &consumer);
         assert!(!shared.flush.load(Ordering::Acquire) && !output.0.get());
         shared.playing.store(true, Ordering::Release);
         assert!(rest.step(&output, &shared, &consumer) && output.0.get(), "Play did not start the output");
+    }
+
+    const TONE_MP3: &[u8] = include_bytes!("../tests/fixtures/tone.mp3");
+    const STEREO_MP3: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.mp3");
+
+    /// Multi-request offline HTTP server supporting 200 and 206 byte ranges for fault-injection & gapless tests.
+    fn serve_ranged(body: &'static [u8]) -> (String, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/track?clen={}", l.local_addr().unwrap(), body.len());
+        let reqs = Arc::new(AtomicU64::new(0));
+        let reqs_bg = reqs.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let reqs_c = reqs_bg.clone();
+                std::thread::spawn(move || {
+                    let mut c = c;
+                    reqs_c.fetch_add(1, Ordering::AcqRel);
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut range: Option<(usize, Option<usize>)> = None;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                            && let Some((lo_s, hi_s)) = v.trim().split_once('-')
+                            && let Ok(lo) = lo_s.parse::<usize>()
+                        {
+                            let hi = if hi_s.is_empty() { None } else { hi_s.parse::<usize>().ok() };
+                            range = Some((lo, hi));
+                        }
+                    }
+                    match range {
+                        Some((lo, hi_opt)) if lo < body.len() => {
+                            let hi = hi_opt.unwrap_or(body.len() - 1).min(body.len() - 1);
+                            let slice = &body[lo..=hi];
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                body.len()
+                            );
+                            let _ = c.write_all(head.as_bytes());
+                            let _ = c.write_all(slice);
+                        }
+                        _ => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = c.write_all(head.as_bytes());
+                            let _ = c.write_all(body);
+                        }
+                    }
+                });
+            }
+        });
+        (url, reqs)
+    }
+
+    #[test]
+    fn device_latency_subtracts_from_position_and_clamps_to_zero() {
+        let s = Shared::new(48_000);
+        s.played.store(48_000, Ordering::Relaxed); // 1.0 s handed to output
+        assert_eq!(s.position(), 1.0);
+
+        // 100 ms hardware latency -> 0.9 s heard.
+        s.set_device_latency_us(100_000);
+        assert!((s.position() - 0.9).abs() < 1e-6, "got {}", s.position());
+
+        // Combined with 50 ms Spatial Audio `ahead` -> 0.85 s heard.
+        s.ahead.store(2_400, Ordering::Relaxed);
+        assert!((s.position() - 0.85).abs() < 1e-6, "got {}", s.position());
+
+        // Early startup: played (50 ms) < hardware latency (100 ms) -> clamped to 0.0, never negative.
+        s.ahead.store(0, Ordering::Relaxed);
+        s.played.store(2_400, Ordering::Relaxed);
+        assert_eq!(s.position(), 0.0);
+    }
+
+    #[test]
+    fn stream_info_extracted_for_aac_and_mp3_fixtures() {
+        assert_eq!(StreamInfo { codec: "AAC".into(), kbps: Some(128) }.label(), "AAC 128 kbps");
+        assert_eq!(StreamInfo { codec: "MP3".into(), kbps: Some(0) }.label(), "MP3");
+        assert_eq!(StreamInfo { codec: "Opus".into(), kbps: None }.label(), "Opus");
+        for (name, body, want_codec) in [
+            ("fragmented.m4a", FRAGMENTED, "AAC"),
+            ("moov-at-end.m4a", MOOV_AT_END, "AAC"),
+            ("tone.mp3", TONE_MP3, "MP3"),
+            ("tone-stereo.mp3", STEREO_MP3, "MP3"),
+        ] {
+            let (url, _) = serve_ranged(body);
+            let (mut p, mut speaker) = player_and_speaker();
+            p.load(&url);
+            wait(&format!("stream_info for {name}"), 5.0, || {
+                speaker();
+                p.stream_info().is_some_and(|i| i.kbps.is_some())
+            });
+            let info = p.stream_info().unwrap();
+            assert_eq!(info.codec, want_codec, "{name}: {info:?}");
+            assert!(info.kbps.is_some_and(|k| k > 0), "{name}: {info:?}");
+            assert!(info.label().contains("kbps"), "{name}: {}", info.label());
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn pcm_tap_disabled_enabled_and_pause_end_to_end() {
+        let (url, _) = serve_ranged(STEREO_MP3);
+        let (mut p, mut speaker) = player_and_speaker();
+        // Tap is off by default: beat_level stays 0 while audio plays.
+        p.set_volume(0.0);
+        p.load(&url);
+        wait("audio playing", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        assert_eq!(p.beat_level(), 0.0, "tap disabled must report 0.0");
+
+        // Enable tap: energy becomes > 0 and <= 1.0 (pre-gain, works even at volume 0).
+        p.set_tap_enabled(true);
+        wait("tap energy", 3.0, || {
+            speaker();
+            p.beat_level() > 0.05
+        });
+        let level = p.beat_level();
+        assert!(level > 0.05 && level <= 1.0, "unexpected beat_level {level}");
+
+        // Pause: once callback sees pause and stops consuming, beat_level drops to 0.
+        p.pause();
+        for _ in 0..10 {
+            speaker();
+        }
+        assert_eq!(p.beat_level(), 0.0, "paused player must report 0.0 beat_level");
+
+        // Resume and then disable tap: immediately 0.
+        p.play();
+        wait("tap energy after resume", 3.0, || {
+            speaker();
+            p.beat_level() > 0.05
+        });
+        p.set_tap_enabled(false);
+        assert_eq!(p.beat_level(), 0.0);
+        p.stop();
+    }
+
+    #[test]
+    fn stalled_server_cancel_and_seek_unblock_under_200ms() {
+        // Part 1: server accepts TCP and never sends headers; stop + load good track unblocks fast.
+        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_url = format!("http://{}/hang", stall_listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in stall_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(10));
+                    drop(c);
+                });
+            }
+        });
+        let (good_url, _) = serve_ranged(MOOV_AT_END);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&stall_url);
+        std::thread::sleep(Duration::from_millis(40));
+        let t_stop = Instant::now();
+        p.stop();
+        assert!(t_stop.elapsed() < Duration::from_millis(200), "stop took {:?}", t_stop.elapsed());
+        p.load(&good_url);
+        wait("good track after stalled cancel", 3.0, || {
+            speaker();
+            p.position() > 0.1
+        });
+        p.stop();
+
+        // Part 2: server serves 2 s of FRAGMENTED then stalls; seek into stalled tail then back to 0.2 s < 200 ms.
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&serve(FRAGMENTED, 7722, Duration::from_secs(15)));
+        wait("first second", 5.0, || {
+            speaker();
+            p.position() > 0.8
+        });
+        p.seek(7.0);
+        std::thread::sleep(Duration::from_millis(80));
+        let t_seek = Instant::now();
+        p.seek(0.2);
+        let took = wait("seek back from stalled region", 2.0, || {
+            speaker();
+            (0.25..0.9).contains(&p.position())
+        });
+        assert!(took < Duration::from_millis(200), "seek back took {:?} (total {:?})", took, t_seek.elapsed());
+        p.stop();
+    }
+
+    #[test]
+    fn gapless_handoff_transitions_seamlessly_from_a_to_b() {
+        // Track A: 8 s fragmented AAC (44.1 kHz, longer than the 4 s ring so live EOF handoff runs).
+        // Track B: MP3 (22.05 kHz mono) — exercises cross-codec & cross-rate handoff!
+        let (url_a, _) = serve_ranged(FRAGMENTED);
+        let (url_b, reqs_b) = serve_ranged(TONE_MP3);
+        let (mut p, mut speaker) = player_and_speaker();
+
+        p.load(&url_a);
+        wait("Track A playing", 5.0, || {
+            speaker();
+            p.position() > 0.3 && p.stream_info().is_some_and(|i| i.codec == "AAC")
+        });
+        let dur_a = p.duration().expect("Track A duration");
+        assert!((dur_a - 8.0).abs() < 0.2, "dur_a={dur_a}");
+
+        // Seek near end (6.5 s) so the test finishes quickly while still exercising live decode -> EOF -> handoff.
+        p.seek(6.5);
+        wait("Track A at 6.5 s", 5.0, || {
+            speaker();
+            p.position() >= 6.55 && !p.shared.flush.load(Ordering::Acquire)
+        });
+
+        // Preload Track B (may either stay Ready in slot or immediately hand off once Track A decodes its last 1.5 s).
+        p.preload(&url_b);
+        wait("Track B preloaded or queued", 5.0, || {
+            let ready = p
+                .shared
+                .preload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|j| matches!(*j.state.lock().unwrap(), PreloadState::Ready(_)));
+            ready || !p.shared.timeline.lock().unwrap().pending.is_empty()
+        });
+        assert!(reqs_b.load(Ordering::Acquire) >= 1);
+
+        // Pump speaker continuously through Track A's EOF into Track B.
+        let mut saw_advance: Option<String> = None;
+        let mut saw_finished_before_advance = false;
+        let mut saw_flush = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            speaker();
+            if p.shared.flush.load(Ordering::Acquire) {
+                saw_flush = true;
+            }
+            if saw_advance.is_none() && p.is_finished() {
+                saw_finished_before_advance = true;
+            }
+            if let Some(next) = p.take_gapless_advance() {
+                assert!(saw_advance.is_none(), "take_gapless_advance must return Some only once");
+                saw_advance = Some(next);
+            }
+            if saw_advance.is_some() && p.position() > 0.3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(saw_advance.as_deref(), Some(url_b.as_str()), "must seamlessly hand off to Track B");
+        assert!(!saw_finished_before_advance, "is_finished() must never become true for outgoing Track A");
+        assert!(!saw_flush, "gapless handoff must not flush the ring buffer");
+        assert_eq!(p.take_gapless_advance(), None, "second poll must return None");
+        assert_eq!(p.stream_info().map(|i| i.codec).as_deref(), Some("MP3"), "StreamInfo must update to Track B");
+        assert!(p.position() > 0.3 && p.position() < 1.5, "position must advance inside Track B, got {}", p.position());
+
+        // Track B itself has no Track C preloaded, so it finishes cleanly at its own EOF.
+        wait("Track B finishes cleanly", 10.0, || {
+            speaker();
+            p.is_finished()
+        });
+        p.stop();
+    }
+
+    #[test]
+    fn manual_load_consumes_ready_preloaded_decoder_immediately() {
+        let (url_b, reqs_b) = serve_ranged(MOOV_AT_END);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.preload(&url_b);
+        wait("preload ready", 5.0, || {
+            let slot = p.shared.preload.lock().unwrap();
+            slot.as_ref().is_some_and(|j| matches!(*j.state.lock().unwrap(), PreloadState::Ready(_)))
+        });
+        let reqs_before = reqs_b.load(Ordering::Acquire);
+        p.load(&url_b);
+        assert!(p.shared.preload.lock().unwrap().is_none(), "preload slot should be consumed");
+        wait("preloaded track playing", 3.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        assert_eq!(reqs_b.load(Ordering::Acquire), reqs_before, "manual load must reuse pre-opened decoder without re-fetching");
+        assert_eq!(p.stream_info().map(|i| i.codec).as_deref(), Some("AAC"));
+        p.stop();
+    }
+
+    #[test]
+    fn gapless_does_not_swap_when_paused_at_eof() {
+        let (url_a, _) = serve_ranged(MOOV_AT_END);
+        let (url_b, _) = serve_ranged(TONE_MP3);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&url_a);
+        wait("Track A playing", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        p.pause();
+        p.preload(&url_b);
+        wait("Track B ready while paused", 5.0, || {
+            let slot = p.shared.preload.lock().unwrap();
+            slot.as_ref().is_some_and(|j| matches!(*j.state.lock().unwrap(), PreloadState::Ready(_)))
+        });
+        // Decoder finishes Track A while paused: must mark eof, NOT swap to Track B.
+        wait("draining while paused", 5.0, || {
+            speaker();
+            p.is_draining()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        speaker();
+        assert_eq!(p.take_gapless_advance(), None);
+        assert!(p.shared.preload.lock().unwrap().is_some(), "paused player must not consume preload");
+        assert!(!p.is_finished());
+        assert_eq!(p.stream_info().map(|i| i.codec).as_deref(), Some("AAC"));
+        p.stop();
+    }
+
+    #[test]
+    fn seek_before_gapless_boundary_rolls_back_to_outgoing_track() {
+        let (url_a, _) = serve_ranged(MOOV_AT_END);
+        let (url_b, _) = serve_ranged(TONE_MP3);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&url_a);
+        wait("Track A at 0.5 s", 5.0, || {
+            speaker();
+            p.position() > 0.5
+        });
+        p.preload(&url_b);
+        // Wait for decoder to consume Track B while Track A drains and queue Track B in `pending`
+        // while speaker has only played ~0.5 s of Track A!
+        wait("gapless transition queued in tail", 5.0, || {
+            !p.shared.timeline.lock().unwrap().pending.is_empty()
+        });
+        let first_tx_id = p.shared.timeline.lock().unwrap().pending[0].id;
+        assert_eq!(p.take_gapless_advance(), None, "not crossed yet");
+        assert_eq!(p.stream_info().map(|i| i.codec).as_deref(), Some("AAC"));
+
+        // Seek back to 0.1 s inside Track A BEFORE crossing into Track B: must stay on Track A, cancel the first
+        // uncrossed transition, and restore Track B for a fresh gapless handoff when Track A reaches EOF again.
+        p.seek(0.1);
+        wait("rolled back to 0.1 s of Track A", 5.0, || {
+            speaker();
+            !p.shared.flush.load(Ordering::Acquire) && (0.1..0.25).contains(&p.position())
+        });
+        for _ in 0..40 {
+            speaker();
+        }
+        assert_eq!(p.take_gapless_advance(), None, "rollback must not advance to Track B");
+        assert_eq!(p.stream_info().map(|i| i.codec).as_deref(), Some("AAC"), "must stay on Track A");
+        assert!((0.25..0.6).contains(&p.position()), "must play Track A from 0.1 s, got {}", p.position());
+        let restored = p.shared.preload.lock().unwrap().is_some()
+            || p.shared.timeline.lock().unwrap().pending.iter().any(|tr| tr.id > first_tx_id);
+        assert!(restored, "Track B must be restored for a fresh gapless handoff");
+        p.stop();
+    }
+
+    #[test]
+    fn cancelled_preload_is_not_committed_and_tail_fetch_is_cancelled_on_crossing() {
+        // Part 1: a cancelled PreloadJob still sitting in the slot must never be committed or cause a stream error.
+        let (url_a, _) = serve_ranged(MOOV_AT_END);
+        let (url_b, _) = serve_ranged(TONE_MP3);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&url_a);
+        wait("Track A playing", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        // Pause while preloading Track B, wait until Ready, mark it cancelled (simulating an in-flight cancel race),
+        // then resume: Track A must finish cleanly without ever advancing to Track B or setting an error.
+        p.pause();
+        p.preload(&url_b);
+        wait("Track B ready", 5.0, || {
+            p.shared
+                .preload
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|j| matches!(*j.state.lock().unwrap(), PreloadState::Ready(_)))
+        });
+        p.shared.preload.lock().unwrap().as_ref().unwrap().cancel();
+        p.play();
+        wait("Track A finishes without committing cancelled preload", 8.0, || {
+            speaker();
+            p.is_finished()
+        });
+        assert_eq!(p.take_gapless_advance(), None, "cancelled preload must never commit");
+        assert_eq!(p.error(), None, "cancelled preload must not trigger a stream error");
+        p.stop();
+
+        // Part 2: once playback crosses a gapless boundary, the outgoing tail's fetch source is cancelled cleanly.
+        let (url_a2, _) = serve_ranged(MOOV_AT_END);
+        let (url_b2, _) = serve_ranged(FRAGMENTED);
+        let (mut p, mut speaker) = player_and_speaker();
+        p.load(&url_a2);
+        wait("Track A2 started", 5.0, || {
+            speaker();
+            p.position() > 0.2
+        });
+        let track_a_shared = {
+            let sources = p.current.as_ref().unwrap().sources.lock().unwrap();
+            let Download::Song(s) = &sources[0] else { panic!("song") };
+            s.clone()
+        };
+        p.preload(&url_b2);
+        wait("gapless advance to B2", 10.0, || {
+            speaker();
+            p.take_gapless_advance().as_deref() == Some(url_b2.as_str())
+        });
+        // Keep playing briefly so the decoder notices the crossing and drops `tail`.
+        wait("outgoing Track A2 fetch cancelled", 3.0, || {
+            speaker();
+            track_a_shared.cancel.load(Ordering::Acquire)
+        });
+        p.stop();
     }
 
     /// The owner's bug: AirPods go back in the case and the song goes on, out loud, on the speakers. On this

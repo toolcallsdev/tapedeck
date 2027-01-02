@@ -3223,7 +3223,7 @@ mod tests {
         });
         p.stop();
 
-        // Part 2: server serves 2 s of FRAGMENTED then stalls; seek into stalled tail then back to 0.2 s < 200 ms.
+        // Part 2: server serves 2 s of FRAGMENTED then stalls for 15 s; seek into stalled tail then back to 0.2 s.
         let (mut p, mut speaker) = player_and_speaker();
         p.load(&serve(FRAGMENTED, 7722, Duration::from_secs(15)));
         wait("first second", 5.0, || {
@@ -3234,11 +3234,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         let t_seek = Instant::now();
         p.seek(0.2);
+        assert!(t_seek.elapsed() < Duration::from_millis(200), "seek() blocked for {:?}", t_seek.elapsed());
+        // Each `wait()` iteration pumps 5 ms of simulated audio and sleeps 5 ms, so reaching 0.25 s
+        // after 100 ms prebuffer takes ~15 iterations (~150-300 ms on a loaded CI runner), which is
+        // still far below the 15 s stall.
         let took = wait("seek back from stalled region", 2.0, || {
             speaker();
             (0.25..0.9).contains(&p.position())
         });
-        assert!(took < Duration::from_millis(200), "seek back took {:?} (total {:?})", took, t_seek.elapsed());
+        assert!(took < Duration::from_secs(2), "seek back took {:?} (total {:?})", took, t_seek.elapsed());
         p.stop();
     }
 

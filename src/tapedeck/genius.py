@@ -15,6 +15,7 @@ its anonymous home shelves, the same for everyone. Those catalog rows thin out a
 """
 import collections
 import logging
+import math
 import random
 import re
 import time
@@ -373,9 +374,14 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     rng = rng or random.Random()
     shown = shown or {}
     now = time.time()
+    blocked = store.blocked_matcher() if (exclude is None and hasattr(store, "blocked_matcher")) else None
+
+    def _drop(t: dict) -> bool:
+        return bool((exclude and exclude(t)) or (blocked and blocked(t)))
+
     scores = store.track_scores(owned)
-    if exclude:
-        scores = {v: e for v, e in scores.items() if not exclude(e["track"])}
+    if exclude or blocked:
+        scores = {v: e for v, e in scores.items() if not _drop(e["track"])}
     hist = _history(store, set(scores))
     raw_banned = store.recent_skips() | store.disliked()
     if exclude:
@@ -387,7 +393,7 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     banned = raw_banned | set(scores)  # nothing you already know comes back as new
     known_keys = {_song_key(e["track"]) for e in scores.values() if e["track"].get("title")}
     if hasattr(store, "titles"):  # disliked songs aren't in scores; their other uploads mustn't come back either
-        known_keys |= {_song_key(t) for t in store.titles(store.disliked()) if not (exclude and exclude(t))}
+        known_keys |= {_song_key(t) for t in store.titles(store.disliked()) if not _drop(t)}
     affinity: dict[str, float] = {}
     for e in scores.values():
         for a in e["track"].get("artists") or []:
@@ -395,13 +401,21 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     # Artists you followed on another service (a library import): they count as yours, and fill artist-mix slots
     # your plays leave empty, so someone who has only followed artists still gets mixes on day one.
     followed = [a for a in (store.followed_artists() if hasattr(store, "followed_artists") else [])
-                if a.get("artist_id") and not (exclude and exclude(
-                    {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}))]
+                if a.get("artist_id") and not _drop(
+                    {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]})]
     for a in followed:
         _add_affinity(affinity, a["name"], FOLLOW_AFFINITY)
+    # Imported taste history (Spotify & YouTube Takeout) with 2-year half-life decay seeds artist affinity
+    # without polluting Tapedeck's own live listening stats.
+    if hasattr(store, "outside_taste_artists"):
+        for a in store.outside_taste_artists(now=now, limit=100):
+            if _drop({"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": None}):
+                continue
+            if a["score"] > 0:
+                _add_affinity(affinity, a["name"], min(3.0, math.log1p(a["score"])))
     known_artists = set(affinity) | set(hist["artists"])
-    if hasattr(store, "outside_artists"):  # listening brought over from Spotify is listening
-        known_artists |= {_lead(t) for t in store.outside_artists() if not (exclude and exclude(t))}
+    if hasattr(store, "outside_artists"):  # listening brought over from Spotify/YouTube is listening
+        known_artists |= {_lead(t) for t in store.outside_artists() if not _drop(t)}
     known_artists -= {""}
     played_albums = {norm(e["track"].get("album") or "") for e in scores.values()} - {""}
 
@@ -411,14 +425,14 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
     budget = OUTSIDE_BUDGET if outside_budget is None else outside_budget
     if len(seeds) < SEEDS // 2 and hasattr(store, "picks"):
         picked, partial = pick_seeds_from_picks(ytm, store.picks(), SEEDS - len(seeds),
-                                                {_lead(s["track"]) for s in seeds} - {""}, exclude, budget)
+                                                {_lead(s["track"]) for s in seeds} - {""}, _drop, budget)
         for e in picked:
             for a in e["track"].get("artists") or []:
                 k = _add_affinity(affinity, a, e["score"])
                 if k:
                     known_artists.add(k)
         seeds += picked
-    # Day-1 imported Spotify history seeding: top songs from imported listening history seed Genius immediately.
+    # Day-1 imported history seeding (Spotify & YouTube Takeout): top decayed songs seed Genius immediately.
     if len(seeds) < SEEDS and resolve and hasattr(store, "top_outside_tracks"):
         lookups_until = time.monotonic() + budget
         taken_artists = {_lead(s["track"]) for s in seeds} - {""}
@@ -429,13 +443,13 @@ def build(store, ytm, owned: set[str], rng: random.Random | None = None, exclude
             if time.monotonic() > lookups_until:
                 partial = True
                 break
-            if exclude and exclude(imp):
+            if _drop(imp):
                 continue
             lead_k = _lead(imp)
             if not lead_k or lead_k in taken_artists:
                 continue
             matched = resolve(imp)
-            if not matched or not matched.get("video_id") or (exclude and exclude(matched)):
+            if not matched or not matched.get("video_id") or _drop(matched):
                 continue
             vid = matched["video_id"]
             matched_lead = _lead(matched)

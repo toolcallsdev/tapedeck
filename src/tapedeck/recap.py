@@ -66,7 +66,7 @@ def build(store: Store, period: str, tz_offset_min: int = 0, now: float | None =
         " WHERE account=? AND event IN ('play','finish','skip') AND NOT imported AND ts>=? AND ts<? ORDER BY ts, rowid",
         (store.account, lo, hi)).fetchall()
     outside = store.heard.execute(
-        "SELECT ts, title, artist, ms FROM outside_plays WHERE account=? AND ts>=? AND ts<? ORDER BY ts",
+        "SELECT ts, title, artist, ms FROM outside_plays WHERE account=? AND source='spotify' AND ts>=? AND ts<? ORDER BY ts",
         (store.account, lo, hi)).fetchall()
     plays: Counter = Counter()
     artists: Counter = Counter()
@@ -138,7 +138,7 @@ def build(store: Store, period: str, tz_offset_min: int = 0, now: float | None =
 def _years(store: Store, now: float, tz_offset_min: int) -> list[int]:
     first = store.heard.execute(
         "SELECT MIN(ts) FROM (SELECT MIN(ts) AS ts FROM events WHERE account=? AND event='play' AND NOT imported"
-        " UNION ALL SELECT MIN(ts) FROM outside_plays WHERE account=?)", (store.account, store.account)).fetchone()[0]
+        " UNION ALL SELECT MIN(ts) FROM outside_plays WHERE account=? AND source='spotify')", (store.account, store.account)).fetchone()[0]
     shift = timedelta(minutes=tz_offset_min)
     this = (datetime.fromtimestamp(now, UTC) - shift).year
     start = (datetime.fromtimestamp(first, UTC) - shift).year if first else this

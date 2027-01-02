@@ -19,14 +19,17 @@ import requests
 
 from . import (
     avatar,
+    bridge,
     bulk,
     config,
     exports,
+    flows,
     genius,
     importer,
     navidrome,
     outside,
     sealed,
+    smart_repeat,
     spotify,
     stream,
 )
@@ -1278,7 +1281,72 @@ class Deck:
         if self.scope == "owner" and not self.store.locked:
             shown = {t.get("video_id") for s in shelves for t in s["items"]}
             self.runtime.feeds.suggest(self.account, {v: k for v, k in (base.get("via") or {}).items() if v in shown})
-        return {"generated": base["generated"], "cold_start": base["cold_start"], "shelves": shelves}
+        start_with_song = self._start_with_song(shelves, flt, unwanted, owned, liked)
+        return {
+            "generated": base["generated"],
+            "cold_start": base["cold_start"],
+            "shelves": shelves,
+            "start_with_song": start_with_song,
+        }
+
+    def _start_with_song(
+        self,
+        shelves: list[dict],
+        flt: Filter,
+        unwanted,
+        owned: set[str],
+        liked: set[str],
+        limit: int = 6,
+    ) -> list[dict]:
+        """Compact 3-6 playable song picks for Discover's "Start with a song" launcher with zero upstream calls."""
+        picks: list[dict] = []
+        seen_vids: set[str] = set()
+        seen_artists: set[str] = set()
+
+        def try_add(raw: dict, *, require_distinct_artist: bool) -> None:
+            if len(picks) >= limit:
+                return
+            vid = raw.get("video_id")
+            if not vid or vid in seen_vids or raw.get("kind", "song") not in ("song", None):
+                return
+            if not (raw.get("title") or "").strip() or unwanted(raw) or flt.hidden(raw):
+                return
+            lead = key((raw.get("artists") or [""])[0]) if raw.get("artists") else ""
+            if require_distinct_artist and lead and lead in seen_artists:
+                return
+            seen_vids.add(vid)
+            if lead:
+                seen_artists.add(lead)
+            picks.append(dict(raw))
+
+        # Pass 1: distinct lead artists across already-loaded shelves (zero extra DB or upstream calls)
+        for shelf in shelves:
+            for item in shelf.get("items") or []:
+                try_add(item, require_distinct_artist=True)
+                if len(picks) >= limit:
+                    break
+            if len(picks) >= limit:
+                break
+
+        # Pass 2: if still under limit on owner scope, top up from local recent plays or library
+        if len(picks) < limit and self.scope == "owner" and not self.store.locked:
+            for extra in (*self.store.recent_songs(12), *self._library_rows()[:12]):
+                try_add({**extra, "kind": "song"}, require_distinct_artist=True)
+                if len(picks) >= limit:
+                    break
+
+        # Pass 3: relax distinct-artist preference if pool is tiny
+        if len(picks) < 3:
+            for shelf in shelves:
+                for item in shelf.get("items") or []:
+                    try_add(item, require_distinct_artist=False)
+                    if len(picks) >= limit:
+                        break
+                if len(picks) >= limit:
+                    break
+
+        marked = flt.catalog(picks, owned, liked)
+        return [{**t, "seed_id": t["video_id"]} for t in marked]
 
     def _with_recent(self, shelves: list[dict]) -> list[dict]:
         """Recently played and Jump back in, under Quick picks. Read from history on every open, because a cached feed
@@ -1484,7 +1552,7 @@ class Deck:
         with _imports_lock:
             _check_import_room(self.account)
 
-    def import_library(self, export: "exports.Export") -> dict:
+    def import_library(self, export: "exports.Export", *, replace_history: bool = False) -> dict:
         """Read a whole library export now (a file Tapedeck can't read fails here, with nothing saved), store the
         work list, and match it in the background. The client polls `library_import` for progress."""
         with export:  # every file is read here; the zips and temporary files close after, refused or not
@@ -1503,7 +1571,9 @@ class Deck:
         started = False
         try:
             try:
-                iid = self.store.start_import(lib.service, playlists, likes, lib.artists, lib.history)
+                iid = self.store.start_import(
+                    lib.service, playlists, likes, lib.artists, lib.history, replace_history=replace_history,
+                )
             except ImportRunning as e:  # two uploads at once: the second one stops here
                 raise Conflict(str(e)) from e
             t = _bulk_thread(iid, account, self.ytm, runtime=self.runtime, key=self.store.key)
@@ -1580,7 +1650,200 @@ class Deck:
     def outside(self) -> dict:
         """What listening history other services' exports brought over, for the Recap page's From Spotify switch."""
         self._listener_only("your Spotify history")
-        return {"spotify": self.store.outside_stats("spotify")}
+        out = {"spotify": self.store.outside_stats("spotify")}
+        yt = self.store.outside_stats("youtube")
+        if yt["plays"] > 0:
+            out["youtube"] = yt
+        return out
+
+    def taste_history(self) -> dict:
+        """Imported outside taste history summary and 2-year decayed artist weights (Spotify & YouTube Takeout)."""
+        self._listener_only("your imported taste history")
+        return {
+            "spotify": self.store.outside_stats("spotify"),
+            "youtube": self.store.outside_stats("youtube"),
+            "artists": self.store.outside_taste_artists(limit=50),
+        }
+
+    def clear_taste_history(self, source: str | None = None) -> dict:
+        """Clear imported taste history (optionally one source: 'youtube' or 'spotify') without touching live plays."""
+        self._listener_only("your imported taste history")
+        if source is not None and source not in ("spotify", "youtube"):
+            raise ValueError("source must be 'spotify' or 'youtube'")
+        removed = self.store.clear_outside_plays(source)
+        self.runtime.feeds.forget(self.account)
+        return {"removed": removed}
+
+    # ---- taste exclusions & blocklist --------------------------------------------------------
+    def taste_exclusions(self) -> dict:
+        self._owner_only("taste exclusions")
+        return {"exclusions": self.store.taste_exclusions()}
+
+    def add_taste_exclusion(self, kind: str, target_id: str) -> dict:
+        self._owner_only("taste exclusions")
+        entry = self.store.add_taste_exclusion(kind, target_id)
+        self.runtime.feeds.forget(self.account)
+        return entry
+
+    def remove_taste_exclusion(self, kind: str, target_id: str) -> bool:
+        self._owner_only("taste exclusions")
+        removed = self.store.remove_taste_exclusion(kind, target_id)
+        if removed:
+            self.runtime.feeds.forget(self.account)
+        return removed
+
+    def taste_blocklist(self) -> dict:
+        self._owner_only("taste blocklist")
+        return {"items": self.store.taste_blocklist()}
+
+    def add_taste_block(self, kind: str, key_: str, label: str | None = None) -> dict:
+        self._owner_only("taste blocklist")
+        entry = self.store.add_taste_block(kind, key_, label)
+        self.runtime.feeds.forget(self.account)
+        return entry
+
+    def remove_taste_block(self, kind: str, key_: str) -> bool:
+        self._owner_only("taste blocklist")
+        removed = self.store.remove_taste_block(kind, key_)
+        if removed:
+            self.runtime.feeds.forget(self.account)
+        return removed
+
+    # ---- editable auto-refreshing Flows ------------------------------------------------------
+    def _public_flow(self, flow: dict, tracks: list[dict] | None = None) -> dict:
+        out = {k: v for k, v in flow.items() if not k.startswith("_")}
+        if tracks is not None:
+            out["tracks"] = self._catalog(tracks)
+            out["track_count"] = len(out["tracks"])
+        return out
+
+    def list_flows(self) -> dict:
+        self._owner_only("flows")
+        return {"flows": self.store.list_flows(), "templates": flows.list_templates()}
+
+    def create_flow(self, data: dict) -> dict:
+        self._owner_only("flows")
+        name, tpl_id, enabled, recipe = flows.normalize_flow_config(data)
+        created = self.store.create_flow(name, tpl_id, enabled, recipe)
+        should_refresh = enabled and data.get("refresh", True) is not False
+        if should_refresh:
+            return self.refresh_flow(created["id"])
+        return self._public_flow(created, [])
+
+    def get_flow(self, flow_id: str) -> dict:
+        self._owner_only("flows")
+        flow = self.store.get_flow(flow_id)
+        if not flow:
+            raise NotFound("no such flow")
+        return self._public_flow(flow, self.store.flow_tracks(flow_id))
+
+    def update_flow(self, flow_id: str, data: dict) -> dict:
+        self._owner_only("flows")
+        existing = self.store.get_flow(flow_id)
+        if not existing:
+            raise NotFound("no such flow")
+        was_excluded = bool(existing.get("exclude_from_taste"))
+        name, _, enabled, recipe = flows.normalize_flow_config(data, existing=existing)
+        updated = self.store.update_flow(flow_id, name=name, enabled=enabled, recipe=recipe)
+        if not updated:
+            raise NotFound("no such flow")
+        if was_excluded != bool(recipe.get("exclude_from_taste")):
+            self.runtime.feeds.forget(self.account)
+        return self._public_flow(updated, self.store.flow_tracks(flow_id))
+
+    def delete_flow(self, flow_id: str) -> bool:
+        self._owner_only("flows")
+        existing = self.store.get_flow(flow_id)
+        if not existing:
+            return False
+        deleted = self.store.delete_flow(flow_id)
+        if deleted and existing.get("exclude_from_taste"):
+            self.runtime.feeds.forget(self.account)
+        return deleted
+
+    def refresh_flow(self, flow_id: str) -> dict:
+        self._owner_only("flows")
+        flow = self.store.get_flow(flow_id)
+        if not flow:
+            raise NotFound("no such flow")
+        if not flow.get("enabled"):
+            raise Conflict("Enable this flow before refreshing")
+        tracks, last_artists = flows.generate(
+            flow,
+            self.store,
+            self.ytm,
+            self._library_rows(),
+            owned=self._owned(),
+        )
+        self.store.save_flow_tracks(flow_id, tracks, last_artists)
+        refreshed = self.store.get_flow(flow_id) or flow
+        return self._public_flow(refreshed, self.store.flow_tracks(flow_id))
+
+    def save_flow_as_playlist(self, flow_id: str, name: str | None = None) -> dict:
+        self._owner_only("flows")
+        flow = self.store.get_flow(flow_id)
+        if not flow:
+            raise NotFound("no such flow")
+        tracks = self.store.flow_tracks(flow_id)
+        playlist_name = _playlist_name(name if name is not None else flow["name"])
+        pid = self.store.create_playlist(playlist_name, source="flow")
+        if tracks:
+            clean_tracks = [
+                {k: v for k, v in t.items() if k not in ("source", "reason", "position")}
+                for t in tracks
+            ]
+            self.store.add_playlist_items(pid, clean_tracks)
+        return {"playlist_id": pid, "name": playlist_name, "count": len(tracks)}
+
+    # ---- Bridge Two Songs --------------------------------------------------------------------
+    def bridge_songs(
+        self,
+        from_id: str,
+        to_id: str,
+        *,
+        length: int = bridge.DEFAULT_LENGTH,
+        avoid=(),
+    ) -> dict:
+        self._allowed("feed", "song bridge")
+        from_id = check_video_id(from_id)
+        to_id = check_video_id(to_id)
+        if not isinstance(avoid, (list, tuple, set)):
+            raise BadRequest("avoid must be a list of video_ids")
+        result = bridge.bridge_tracks(
+            self.store,
+            self.ytm,
+            self._library_rows(),
+            from_id,
+            to_id,
+            length=clamp(length, bridge.MIN_LENGTH, bridge.MAX_LENGTH, bridge.DEFAULT_LENGTH),
+            avoid=list(avoid)[:200],
+        )
+        marked = self._catalog(result["tracks"])
+        return {
+            "from": marked[0] if marked else self._catalog([result["from"]])[0],
+            "to": marked[-1] if marked else self._catalog([result["to"]])[0],
+            "tracks": marked,
+            "source": result["source"],
+        }
+
+    def bridge_seeds(self, q: str = "", limit: int = 12) -> dict:
+        self._allowed("feed", "song bridge")
+        seeds = bridge.bridge_seeds(
+            self.store,
+            self.ytm,
+            self._library_rows(),
+            q=q if isinstance(q, str) else "",
+            limit=clamp(limit, 1, 30, 12),
+        )
+        return {"seeds": self._catalog(seeds)}
+
+    # ---- Smart Repeat ("Infinite Jukebox") ---------------------------------------------------
+    def smart_repeat(self, video_id: str) -> dict:
+        check_video_id(video_id)
+        file_path = None
+        if self.scope == "owner" and music_drive_answers():
+            file_path = self.log.have(video_id)
+        return smart_repeat.plan_for_track(self.store, video_id, file_path)
 
     def clear_history(self, entry_id: int | None = None) -> int:
         """Delete one history entry, or all listening history (likes stay). Genius forgets those plays too."""
@@ -1824,7 +2087,7 @@ class Deck:
             self._prefetch_ids([t["video_id"] for t in picks[:2]])
         return self._catalog(picks)
 
-    def event(self, track: dict, event: str, at: float | None = None) -> dict:
+    def event(self, track: dict, event: str, at: float | None = None, playlist_id: str | None = None) -> dict:
         """Record a listening event that happened `at` (None: now). Returns the track with what the catalog knew about it
         filled in."""
         self._listener_only("recording plays")  # agents can't fake plays to steer your feed
@@ -1872,12 +2135,20 @@ class Deck:
                         or type(e).__module__.startswith("ytmusicapi")):
                     raise
                 logger.warning("no catalog details for %s; storing the event as sent", track["video_id"])
+        ctx_pid = playlist_id if isinstance(playlist_id, str) and playlist_id.strip() else track.get("playlist_id")
+        if not isinstance(ctx_pid, str) or not ctx_pid.strip():
+            ctx_pid = None
+        taste_excluded = self.store.is_taste_excluded(track["video_id"], ctx_pid)
         ends = event in ("finish", "skip")
-        via = self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None
-        self.store.add_event(track, event, ts=at, via=via)
-        # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents.
+        via = (
+            None
+            if taste_excluded
+            else (self.runtime.feeds.why(self.account, track["video_id"], ends) if ends or event == "play" else None)
+        )
+        self.store.add_event(track, event, ts=at, via=via, taste_excluded=taste_excluded)
+        # Teach the owner's anonymous YouTube Music visitor, never with a song the owner hides from agents or excludes from taste.
         # Without the fields active privacy rules need, a play is not reported (fails closed).
-        if event == "play" and agent_filter is not None and self.store.visitor_reporting():
+        if not taste_excluded and event == "play" and agent_filter is not None and self.store.visitor_reporting():
             check_artists = credit_names if credit_names is not None else track.get("artists")
             check_ids = credit_ids
             if check_ids is None and track.get("artist_id") and isinstance(check_artists, list) and len(check_artists) == 1:
@@ -1893,7 +2164,7 @@ class Deck:
                     report_play(track["video_id"])
                 else:
                     self.runtime.report_play(track["video_id"])
-        if event in _TUNING_EVENTS:
+        if not taste_excluded and event in _TUNING_EVENTS:
             self._spare_soon()
         return track
 

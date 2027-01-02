@@ -223,16 +223,28 @@ def _hash(secret: str) -> str:
 
 # ---- rows ------------------------------------------------------------------------------------------------------------
 _EVENT = ("ts", "video_id", "title", "artist", "album", "album_id", "artist_id", "cover", "event", "duration", "imported",
-          "artists_json", "via")
+          "artists_json", "via", "taste_excluded")
 _PLAY = ("source", "ts", "title", "artist", "album", "ms", "spotify_id")  # the first four say which play it is
 _BLANK = ("ts=0, video_id='', title=NULL, artist=NULL, album=NULL, album_id=NULL, artist_id=NULL, cover=NULL, event='enc',"
-          " duration=NULL, imported=0, artists_json=NULL, via=NULL")
+          " duration=NULL, imported=0, artists_json=NULL, via=NULL, taste_excluded=0")
 
 
 def _event(row) -> dict:
-    out = {k: row[k] for k in _EVENT}
+    if isinstance(row, dict):
+        out = {k: row.get(k) for k in _EVENT}
+    else:
+        keys = set(row.keys())
+        out = {k: (row[k] if k in keys else None) for k in _EVENT}
     out["imported"] = int(bool(out["imported"]))
+    out["taste_excluded"] = int(bool(out["taste_excluded"]))
     return out
+
+
+def _event_values(e: dict) -> list:
+    return _values([
+        int(bool(e.get(k))) if k in ("imported", "taste_excluded") else e.get(k)
+        for k in _EVENT
+    ])
 
 
 def fits(value) -> bool:
@@ -247,8 +259,10 @@ def _values(opened) -> list:
 
 
 def put_event(db: sqlite3.Connection, key: Key, event: dict) -> None:
-    db.execute("INSERT INTO events (ts, video_id, event, account, imported, enc_payload) VALUES (0,'','enc',?,0,?)",
-               (key.account, crypto.encrypt_event(key.dek, key.account, _event(event))))
+    db.execute(
+        "INSERT INTO events (ts, video_id, event, account, imported, taste_excluded, enc_payload) VALUES (0,'','enc',?,0,0,?)",
+        (key.account, crypto.encrypt_event(key.dek, key.account, _event(event))),
+    )
 
 
 def put_plays(db: sqlite3.Connection, key: Key, plays: list[tuple]) -> None:
@@ -383,7 +397,7 @@ def turn_off(store, password: str, stamp: str | None) -> None:
         db.execute("DELETE FROM sealed_plays WHERE account=?", (account,))
         db.execute("DELETE FROM account_keys WHERE account=?", (account,))  # before the plays: the triggers refuse them until then
         db.executemany(f"UPDATE events SET {', '.join(f'{k}=?' for k in _EVENT)}, enc_payload=NULL WHERE rowid=?",
-                       [(*_values(map(e.get, _EVENT)), i) for e, i in events])
+                       [(*_event_values(e), i) for e, i in events])
         db.executemany(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",
                        [(account, *_values(p)) for p in plays])
         db.executemany("UPDATE import_items SET want=? WHERE rowid=?", wants)
@@ -533,7 +547,8 @@ def _clean(path: Path) -> bool:
 # ---- the opened history ----------------------------------------------------------------------------------------------
 _OPEN_TABLES = (
     ("CREATE TABLE events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT, album_id TEXT, artist_id TEXT,"
-    " cover TEXT, event TEXT, account TEXT NOT NULL, duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT, via TEXT)"),
+    " cover TEXT, event TEXT, account TEXT NOT NULL, duration REAL, imported INTEGER NOT NULL DEFAULT 0,"
+    " artists_json TEXT, via TEXT, taste_excluded INTEGER NOT NULL DEFAULT 0)"),
     "CREATE INDEX events_account ON events(account, ts)",
     "CREATE INDEX events_account_event ON events(account, event, ts)",
     "CREATE INDEX events_account_vid_event ON events(account, video_id, event)",
@@ -626,8 +641,9 @@ class _Opened:
         return True
 
     def _add_events(self, key: Key, rows: list[sqlite3.Row]) -> None:
-        self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   [(r["id"], key.account, *_values(map(e.get, _EVENT))) for r in rows if (e := self._read(key, r))])
+        marks = ",".join("?" * (len(_EVENT) + 2))
+        self.db.add(f"INSERT INTO events (rowid, account, {', '.join(_EVENT)}) VALUES ({marks})",
+                   [(r["id"], key.account, *_event_values(e)) for r in rows if (e := self._read(key, r))])
 
     def _add_plays(self, key: Key, rows: list[sqlite3.Row]) -> None:
         self.db.add(f"INSERT OR IGNORE INTO outside_plays (account, {', '.join(_PLAY)}) VALUES (?,?,?,?,?,?,?,?)",

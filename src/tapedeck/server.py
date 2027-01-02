@@ -85,6 +85,17 @@ from .ytm import _is_upstream_error
 
 logger = logging.getLogger("tapedeck")
 
+API_FEATURES = frozenset({
+    "jam_rate_sync",
+    "yt_takeout_history",
+    "taste_exclusions",
+    "taste_blocklist",
+    "flows",
+    "song_bridge",
+    "smart_repeat",
+    "start_with_song",
+})
+
 WEB = Path(__file__).parent / "web"
 _DEFAULT_COVERS = service.default_runtime().covers
 _covers = _DEFAULT_COVERS._covers
@@ -417,6 +428,10 @@ def r_track(request):
     return ok(deck(request).track(request.path_params["id"]))
 
 
+def r_smart_repeat(request):
+    return ok(deck(request).smart_repeat(request.path_params["id"]))
+
+
 def r_spotify(request):
     name, tracks, truncated = spotify.fetch(request.query_params.get("link", ""))
     return ok({"name": name, "truncated": truncated, "tracks": [t.to_dict() for t in tracks]})
@@ -509,6 +524,8 @@ def _json_export(raw: bytes | bytearray) -> "exports.Export":
         raise ValueError("body must be JSON") from e
     if isinstance(raw, bytearray):
         raw.clear()
+    if isinstance(data, list) and exports.is_youtube_history(data):
+        return exports.Export.from_files({"watch-history.json": json.dumps(data).encode()})
     if not isinstance(data, dict):
         raise BadRequest("body must be a JSON object")
     files, binary, zips = data.get("files") or {}, data.get("raw") or {}, data.get("zips") or {}
@@ -533,14 +550,26 @@ async def r_my_import(request):
         raise PermissionError("library imports is owner-only")
     await _thread(lambda: deck(request).check_import_free())
     ctype = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    replace_history = str(request.query_params.get("replace", "")).strip().lower() in ("1", "true", "yes")
     if ctype == "application/json":
         raw = bytearray()
         async for chunk in request.stream():  # counted as it arrives: Content-Length can be missing or wrong
             raw += chunk
             if len(raw) > IMPORT_FILES_MAX:
                 raise ValueError("Those files are too large to be a music library")
+
+        def run_json_import():
+            nonlocal replace_history
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("replace") is True:
+                    replace_history = True
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+            return deck(request).import_library(_json_export(raw), replace_history=replace_history)
+
         # Decoding up to 200 MB and opening the zips inside is CPU work: off the event loop, with zero extra copy.
-        return ok(await _thread(lambda: deck(request).import_library(_json_export(raw))), 201)
+        return ok(await _thread(run_json_import), 201)
     tmp = config.data_dir() / "import-upload"
     tmp.mkdir(parents=True, exist_ok=True)
     path = tmp / f"{secrets.token_hex(8)}.zip"
@@ -559,10 +588,12 @@ async def r_my_import(request):
                     await anyio.to_thread.run_sync(f.write, chunk)
             if hidden and size:
                 f.seek(0)
-                return ok(await _thread(lambda: deck(request).import_library(exports.Export.from_open(f))), 201)
+                return ok(await _thread(lambda: deck(request).import_library(
+                    exports.Export.from_open(f), replace_history=replace_history)), 201)
         if not size:
             raise ValueError("Choose the zip file your music service sent you")
-        return ok(await _thread(lambda: deck(request).import_library(exports.Export.from_path(path))), 201)
+        return ok(await _thread(lambda: deck(request).import_library(
+            exports.Export.from_path(path), replace_history=replace_history)), 201)
     finally:
         path.unlink(missing_ok=True)  # everything needed is in the database once the import has started
 
@@ -594,6 +625,116 @@ async def r_taste_suggest(request):
 async def r_taste_seed(request):
     data = await body(request)
     return ok(await _thread(lambda: deck(request).taste_seed(data.get("artists"))))
+
+
+async def r_taste_history(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).taste_history()))
+    source = (request.query_params.get("source") or "").strip().lower() or None
+    return ok(await _thread(lambda: deck(request).clear_taste_history(source)))
+
+
+async def _optional_body(request) -> dict:
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError("body must be JSON") from e
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    return data
+
+
+async def r_taste_exclusions(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).taste_exclusions()))
+    if request.method == "POST":
+        data = await body(request)
+        return ok(await _thread(lambda: deck(request).add_taste_exclusion(
+            data.get("kind", ""), data.get("target_id", ""))), 201)
+    data = await _optional_body(request)
+    kind = data.get("kind") or request.query_params.get("kind", "")
+    target_id = data.get("target_id") or request.query_params.get("target_id", "")
+    removed = await _thread(lambda: deck(request).remove_taste_exclusion(kind, target_id))
+    return ok({"ok": True, "removed": removed})
+
+
+def r_taste_exclusion_delete(request):
+    removed = deck(request).remove_taste_exclusion(request.path_params["kind"], request.path_params["target_id"])
+    if not removed:
+        raise NotFound("no such taste exclusion")
+    return ok({"ok": True, "removed": True})
+
+
+async def r_taste_blocklist(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).taste_blocklist()))
+    if request.method == "POST":
+        data = await body(request)
+        key_ = data.get("key") or data.get("label") or data.get("name") or ""
+        label = data.get("label") or data.get("name") or data.get("key")
+        return ok(await _thread(lambda: deck(request).add_taste_block(
+            data.get("kind", ""), key_, label)), 201)
+    data = await _optional_body(request)
+    kind = data.get("kind") or request.query_params.get("kind", "")
+    key_ = data.get("key") or data.get("label") or data.get("name") or request.query_params.get("key", "")
+    removed = await _thread(lambda: deck(request).remove_taste_block(kind, key_))
+    return ok({"ok": True, "removed": removed})
+
+
+def r_taste_block_delete(request):
+    removed = deck(request).remove_taste_block(request.path_params["kind"], request.path_params["key"])
+    if not removed:
+        raise NotFound("no such taste blocklist entry")
+    return ok({"ok": True, "removed": True})
+
+
+async def r_flows(request):
+    if request.method == "GET":
+        return ok(await _thread(lambda: deck(request).list_flows()))
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).create_flow(data)), 201)
+
+
+async def r_flow(request):
+    fid = request.path_params["id"]
+    if request.method in ("GET", "HEAD"):
+        return ok(await _thread(lambda: deck(request).get_flow(fid)))
+    if request.method == "PUT":
+        data = await body(request)
+        return ok(await _thread(lambda: deck(request).update_flow(fid, data)))
+    deleted = await _thread(lambda: deck(request).delete_flow(fid))
+    if not deleted:
+        raise NotFound("no such flow")
+    return ok({"ok": True})
+
+
+async def r_flow_refresh(request):
+    fid = request.path_params["id"]
+    return ok(await _thread(lambda: deck(request).refresh_flow(fid)))
+
+
+async def r_flow_save(request):
+    fid = request.path_params["id"]
+    data = await _optional_body(request)
+    return ok(await _thread(lambda: deck(request).save_flow_as_playlist(fid, data.get("name"))), 201)
+
+
+async def r_bridge(request):
+    data = await body(request)
+    return ok(await _thread(lambda: deck(request).bridge_songs(
+        data.get("from_id", ""),
+        data.get("to_id", ""),
+        length=data.get("length", 5),
+        avoid=data.get("avoid") or (),
+    )))
+
+
+def r_bridge_seeds(request):
+    q = request.query_params
+    return ok(deck(request).bridge_seeds(q.get("q", ""), _whole(q.get("limit", "12"), "limit")))
 
 
 async def r_profile(request):
@@ -665,7 +806,10 @@ async def r_event(request):
     data = await body(request)
     _note(request)
     at = _happened(data.get("at"))
-    track = await _thread(lambda: deck(request).event(data.get("track") or {}, data.get("event", ""), at))
+    playlist_id = data.get("playlist_id") or data.get("context_playlist_id")
+    track = await _thread(lambda: deck(request).event(
+        data.get("track") or {}, data.get("event", ""), at, playlist_id=playlist_id,
+    ))
     request.app.state.live.heard(Store.session_key(_extract_token(request.headers, request.query_params)),
                                  request.state.account, device_name(request.headers.get("user-agent", "")), track,
                                  data["event"], at)
@@ -900,7 +1044,7 @@ def r_undo(request):
 
 
 def r_status(request):
-    return ok(deck(request).status())
+    return ok({**deck(request).status(), "features": sorted(API_FEATURES)})
 
 
 def r_whoami(request):
@@ -1403,7 +1547,13 @@ def r_logout(request):
 
 
 def r_health(request):
-    out = {"ok": True, "name": "tapedeck", "version": __version__, "pieces": True}  # pieces: it has /api/hls
+    out = {
+        "ok": True,
+        "name": "tapedeck",
+        "version": __version__,
+        "pieces": True,  # pieces: it has /api/hls
+        "features": sorted(API_FEATURES),
+    }
     if platform.system() == "Darwin":  # the phone app then says "Your Mac is asleep or off" when it can't reach us
         out["host"] = "mac"
     return ok(out)
@@ -2077,6 +2227,7 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/playlist/{id}", r_playlist, methods=get),
         Route("/api/radio/{id}", r_radio, methods=get),
         Route("/api/track/{id}", r_track, methods=get),
+        Route("/api/track/{id}/smart-repeat", r_smart_repeat, methods=get),
         Route("/api/spotify", r_spotify, methods=get),
         Route("/api/feed", r_feed, methods=get),
         Route("/api/library", r_library, methods=get),
@@ -2093,6 +2244,17 @@ def create_app(toks: dict[str, str] | None = None, prewarm: bool = True,
         Route("/api/taste", r_taste, methods=get),
         Route("/api/taste/suggest", r_taste_suggest, methods=get),
         Route("/api/taste/seed", r_taste_seed, methods=["POST"]),
+        Route("/api/taste/history", r_taste_history, methods=["GET", "DELETE"]),
+        Route("/api/taste/exclusions", r_taste_exclusions, methods=["GET", "POST", "DELETE"]),
+        Route("/api/taste/exclusions/{kind}/{target_id:path}", r_taste_exclusion_delete, methods=["DELETE"]),
+        Route("/api/taste/blocklist", r_taste_blocklist, methods=["GET", "POST", "DELETE"]),
+        Route("/api/taste/blocklist/{kind}/{key:path}", r_taste_block_delete, methods=["DELETE"]),
+        Route("/api/flows", r_flows, methods=["GET", "POST"]),
+        Route("/api/flows/{id}", r_flow, methods=["GET", "PUT", "DELETE"]),
+        Route("/api/flows/{id}/refresh", r_flow_refresh, methods=["POST"]),
+        Route("/api/flows/{id}/save", r_flow_save, methods=["POST"]),
+        Route("/api/bridge", r_bridge, methods=["POST"]),
+        Route("/api/bridge/seeds", r_bridge_seeds, methods=get),
         Route("/api/profile", r_profile, methods=["GET", "PUT"]),
         Route("/api/profile/password", r_my_password, methods=["POST"]),
         Route("/api/profile/avatar", r_my_avatar, methods=["PUT", "DELETE"]),

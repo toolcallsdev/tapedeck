@@ -11,9 +11,11 @@ import csv
 import functools
 import io
 import json
+import math
 import plistlib
 import re
 import tempfile
+import time
 import zipfile
 import zlib
 from collections.abc import Callable
@@ -22,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Self
+from urllib.parse import parse_qs, urlsplit
 from xml.parsers.expat import ExpatError
 
 from .models import Track
@@ -385,6 +388,16 @@ def _spotify_id(uri) -> str | None:
 _SPOTIFY_HISTORY = re.compile(r"^(streaming_?history|endsong)", re.IGNORECASE)
 MIN_PLAY_MS = 30_000  # Spotify itself doesn't count a play under 30 seconds as a stream
 MAX_PLAY_MS = 2**31 - 1  # 24 days: a longer one is no play, and could be a number the database can't hold
+PLAY_HALF_LIFE_MS = 2 * 365 * 24 * 60 * 60 * 1000  # 2-year half-life for imported taste history decay
+PLAY_HALF_LIFE_S = PLAY_HALF_LIFE_MS / 1000.0
+YOUTUBE_PLAY_MS = 180_000  # Takeout watch history has no play duration; use a 3-minute nominal duration
+
+
+def decay_weight(ts: float, now: float | None = None) -> float:
+    """2-year half-life decay weight (matching Aurral's PLAY_HALF_LIFE_MS) for an imported play timestamp."""
+    ref = time.time() if now is None else now
+    age_ms = max(0.0, (ref - float(ts)) * 1000.0)
+    return math.pow(0.5, age_ms / PLAY_HALF_LIFE_MS)
 
 
 def _play_time(v) -> float | None:
@@ -590,6 +603,149 @@ _CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 _TIME = re.compile(r"^\d{4}-\d\d-\d\d[T ]\d\d:")
 _SKIP_LISTS = {"watch later"}
 _LIKED_LISTS = {"liked music"}
+_YOUTUBE_WATCH_HOSTS = frozenset({"music.youtube.com", "www.youtube.com", "youtube.com"})
+_YOUTUBE_HEADERS = frozenset({"YouTube Music", "YouTube"})
+_ISO_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+_TOPIC_ARTIST = re.compile(r"^(.+?)\s+-\s+Topic$")
+_WATCHED_PREFIX = re.compile(
+    r"^(?:Watched|Listened to|Viste|Has visto|Vous avez regardé|Angesehen:|Gesehen:|Assistiu|Regardé)\s+",
+    re.IGNORECASE,
+)
+
+
+def _is_youtube_history_head(head: str) -> bool:
+    """Fast 64 KB sniff before loading a JSON file in full: localized Takeout watch history is a JSON array
+    whose entries carry `header`, `titleUrl`, and `time`."""
+    stripped = head.lstrip()
+    return (
+        stripped.startswith("[")
+        and '"header"' in head
+        and '"titleUrl"' in head
+        and '"time"' in head
+        and "YouTube" in head
+    )
+
+
+def is_youtube_history(data) -> bool:
+    """Detect localized Google Takeout YouTube / YouTube Music watch-history JSON by row schema."""
+    if not isinstance(data, list):
+        return False
+    return any(
+        isinstance(row, dict)
+        and row.get("header") in _YOUTUBE_HEADERS
+        and isinstance(row.get("titleUrl"), str)
+        and isinstance(row.get("time"), str)
+        for row in data
+    )
+
+
+def _parse_youtube_watch_url(raw: str) -> tuple[str, str | None] | None:
+    """Return (hostname, video_id) for https://(music.|www.)?youtube.com/watch URLs, rejecting Shorts/others."""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or parsed.hostname not in _YOUTUBE_WATCH_HOSTS or parsed.path != "/watch":
+        return None
+    vid = (parse_qs(parsed.query).get("v") or [None])[0]
+    return parsed.hostname, vid if isinstance(vid, str) and _VIDEO_ID.fullmatch(vid) else None
+
+
+def _parse_iso_timestamp(raw: str) -> float | None:
+    if not isinstance(raw, str) or not _ISO_TIMESTAMP.fullmatch(raw):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.strftime("%Y-%m-%d") != raw[:10]:
+        return None
+    return float(dt.astimezone(UTC).timestamp())
+
+
+def _extract_youtube_artist(raw_subtitles, hostname: str) -> str:
+    if not isinstance(raw_subtitles, list):
+        return ""
+    subs = [s for s in raw_subtitles if isinstance(s, dict)]
+    if len(subs) != 1:
+        return ""
+    label = subs[0].get("name")
+    if not isinstance(label, str) or not label.strip():
+        return ""
+    m = _TOPIC_ARTIST.match(label.strip())
+    if m:
+        return m.group(1).strip()
+    if hostname == "music.youtube.com":
+        return label.strip()
+    return ""
+
+
+def _clean_youtube_title(raw_title) -> str:
+    text = _str(raw_title)
+    if not text:
+        return ""
+    cleaned = _WATCHED_PREFIX.sub("", text).strip()
+    if cleaned.lower().startswith(("http://", "https://")):
+        return ""
+    return cleaned or text
+
+
+def youtube_takeout_plays(data) -> list[Play]:
+    """Extract YouTube Music music plays from a Takeout watch-history JSON array, ignoring non-music videos,
+    Shorts, and rows with missing or invalid timestamps."""
+    if not isinstance(data, list):
+        return []
+    out: list[Play] = []
+    for row in data:
+        if not isinstance(row, dict) or row.get("header") != "YouTube Music":
+            continue
+        url = row.get("titleUrl")
+        raw_time = row.get("time")
+        if not isinstance(url, str) or not isinstance(raw_time, str):
+            continue
+        ts = _parse_iso_timestamp(raw_time)
+        if ts is None:
+            continue
+        parsed_url = _parse_youtube_watch_url(url)
+        if parsed_url is None:
+            continue
+        hostname, _ = parsed_url
+        artist = _extract_youtube_artist(row.get("subtitles"), hostname)
+        if not artist:
+            continue
+        title = _clean_youtube_title(row.get("title")) or artist
+        out.append(Play(ts=ts, title=title, artist=artist, album=None, ms=YOUTUBE_PLAY_MS))
+    return out
+
+
+def tally_plays(plays: list[Play], now: float | None = None, limit: int = 5000) -> list[dict]:
+    """Aggregate imported plays into decayed artist taste weights using PLAY_HALF_LIFE_MS."""
+    ref = time.time() if now is None else now
+    tallies: dict[str, dict] = {}
+    for p in plays:
+        name = _str(p.artist)
+        if not name:
+            continue
+        k = name.casefold()
+        entry = tallies.get(k)
+        if entry is None:
+            entry = {
+                "name": name,
+                "plays": 0,
+                "score": 0.0,
+                "first_played_at": p.ts,
+                "last_played_at": p.ts,
+            }
+            tallies[k] = entry
+        entry["plays"] += 1
+        entry["score"] += decay_weight(p.ts, ref)
+        entry["first_played_at"] = min(entry["first_played_at"], p.ts)
+        entry["last_played_at"] = max(entry["last_played_at"], p.ts)
+    ranked = sorted(
+        ({**e, "score": round(e["score"], 3)} for e in tallies.values()),
+        key=lambda a: (-a["score"], -a["plays"], a["name"].casefold()),
+    )
+    return ranked[:limit]
 
 
 def _playlist_title(path: str) -> str:
@@ -628,8 +784,22 @@ def _takeout(export: Export) -> Library | None:
     library: dict[str, Track] = {}
     lists: list[tuple[str, list[str]]] = []
     artists: list[dict] = []
+    history: list[Play] = []
+    found_history_file = False
     for name in export.names():
-        if not name.lower().endswith(".csv"):
+        low = name.lower()
+        if low.endswith(".json"):
+            if not _is_youtube_history_head(export.head_text(name)):
+                continue
+            try:
+                data = export.json(name)
+            except ValueError:
+                continue
+            if is_youtube_history(data):
+                found_history_file = True
+                history.extend(youtube_takeout_plays(data))
+            continue
+        if not low.endswith(".csv"):
             continue
         kind = _takeout_kind(list(csv.reader(io.StringIO(export.head_text(name)))))
         if kind is None:
@@ -654,7 +824,7 @@ def _takeout(export: Export) -> Library | None:
                                          album=(r[al].strip() or None) if len(r) > al else None)
         else:
             lists.append((name, [r[0].strip() for r in rows[1:] if r and _VIDEO_ID.match(r[0].strip())]))
-    if not (library or lists or artists):
+    if not (library or lists or artists or history or found_history_file):
         return None
     lib = Library("youtube")
     lib.likes = list(library.values())  # songs saved to your YouTube Music library, liked songs among them
@@ -668,6 +838,7 @@ def _takeout(export: Export) -> Library | None:
         else:
             lib.playlists.append(Playlist(f"file:{PurePosixPath(path).name}", title, songs))
     lib.artists = artists
+    lib.history = history
     return _finish(lib)
 
 

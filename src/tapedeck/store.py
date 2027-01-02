@@ -21,10 +21,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
-from . import config, sealed
+from . import config, exports, sealed
 from .match import norm, song_key
 from .models import UNTITLED
-from .privacy import key
+from .privacy import key, split_artists
 
 OPINIONS = ("like", "unlike", "dislike")  # of one song, the latest one counts
 EVENTS = ("play", "finish", "skip", *OPINIONS)
@@ -40,7 +40,17 @@ def hour_at(ts: float, tz_offset_min: int | None) -> int:
 
 MORE_SONGS = "?"  # among the songs of a hidden album: some of them got no answer yet
 RULE_KINDS = ("song", "artist", "album")
+TASTE_EXCLUSION_KINDS = ("track", "playlist")
+TASTE_BLOCK_KINDS = ("artist", "genre")
 FOLLOW_SCORE = 1.0  # an artist you followed on another service, in your top artists
+_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}\Z")
+
+
+def genre_key(name: str | None) -> str:
+    """Normalized comparison key for a genre or tag name."""
+    raw = unicodedata.normalize("NFKD", str(name or "")).casefold()
+    k = re.sub(r"[^a-z0-9]+", "", raw)
+    return k or str(name or "").strip().casefold()
 
 
 _THREAD_LOCAL = threading.local()
@@ -441,7 +451,8 @@ class Store:
             (
                 "CREATE TABLE IF NOT EXISTS events (ts REAL, video_id TEXT, title TEXT, artist TEXT, album TEXT,"
                 " album_id TEXT, artist_id TEXT, cover TEXT, event TEXT, account TEXT NOT NULL DEFAULT 'owner',"
-                " duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT, via TEXT)"
+                " duration REAL, imported INTEGER NOT NULL DEFAULT 0, artists_json TEXT, via TEXT,"
+                " taste_excluded INTEGER NOT NULL DEFAULT 0)"
             ),
             "CREATE INDEX IF NOT EXISTS events_vid ON events(video_id)",
             (
@@ -513,6 +524,32 @@ class Store:
             ),
             "CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts)",
             "CREATE TABLE IF NOT EXISTS avatars (account TEXT PRIMARY KEY, image BLOB NOT NULL, version TEXT NOT NULL)",
+            (
+                "CREATE TABLE IF NOT EXISTS taste_exclusions (account TEXT NOT NULL,"
+                " kind TEXT NOT NULL CHECK(kind IN ('track','playlist')), target_id TEXT NOT NULL,"
+                " created_at REAL NOT NULL, PRIMARY KEY (account, kind, target_id))"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS taste_blocklist (account TEXT NOT NULL,"
+                " kind TEXT NOT NULL CHECK(kind IN ('artist','genre')), key TEXT NOT NULL,"
+                " label TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, kind, key))"
+            ),
+            (
+                "CREATE TABLE IF NOT EXISTS flows (id TEXT PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL,"
+                " template TEXT, enabled INTEGER NOT NULL DEFAULT 1, recipe TEXT NOT NULL,"
+                " last_refreshed REAL, last_artists TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+            ),
+            "CREATE INDEX IF NOT EXISTS flows_account ON flows(account)",
+            (
+                "CREATE TABLE IF NOT EXISTS flow_tracks (flow_id TEXT NOT NULL, account TEXT NOT NULL,"
+                " position INTEGER NOT NULL, video_id TEXT NOT NULL, track TEXT NOT NULL, source TEXT NOT NULL,"
+                " reason TEXT NOT NULL, PRIMARY KEY (flow_id, position))"
+            ),
+            "CREATE INDEX IF NOT EXISTS flow_tracks_account ON flow_tracks(account, flow_id)",
+            (
+                "CREATE TABLE IF NOT EXISTS smart_repeat_plans (video_id TEXT PRIMARY KEY, file_size INTEGER NOT NULL,"
+                " mtime_ms INTEGER NOT NULL, bpm REAL NOT NULL, features TEXT, plan TEXT NOT NULL, updated_at REAL NOT NULL)"
+            ),
         )
         with self._write_tx() as db:
             for sql in stmts:
@@ -583,6 +620,8 @@ class Store:
                     db.execute("ALTER TABLE events ADD COLUMN artists_json TEXT")
                 if "via" not in cols:  # which kinds of pick suggested the song (genius.trust); NULL: the listener found it
                     db.execute("ALTER TABLE events ADD COLUMN via TEXT")
+                if "taste_excluded" not in cols:  # 1 when played from an excluded playlist/flow: still in Recap, not taste
+                    db.execute("ALTER TABLE events ADD COLUMN taste_excluded INTEGER NOT NULL DEFAULT 0")
                 db.execute("CREATE INDEX IF NOT EXISTS events_plays ON events(ts) WHERE event='play'")  # everyone's, by time
                 db.execute("CREATE INDEX IF NOT EXISTS events_account ON events(account, ts)")
                 db.execute("CREATE INDEX IF NOT EXISTS events_account_event ON events(account, event, ts)")
@@ -1332,7 +1371,7 @@ class Store:
     # One import is a list of songs, likes and artists to match, kept here so a server restart resumes where it
     # stopped. Each matched song is written in the same transaction that marks it done, so nothing lands twice.
     def start_import(self, service: str, playlists: list[tuple[str, str, list[dict]]], likes: list[dict],
-                     artists: list[dict], plays: list | None = None) -> int:
+                     artists: list[dict], plays: list | None = None, *, replace_history: bool = False) -> int:
         """playlists: (source key, name, songs). A playlist imported before from the same service and key is reused,
         so importing the same export again only adds what is new. `plays` (exports.Play) go to outside_plays in the
         same transaction."""
@@ -1344,7 +1383,11 @@ class Store:
                              (self.account, service, "matching", now, now))
             iid = cur.lastrowid
             if plays:
-                added = self.add_outside_plays(service, plays)
+                added = (
+                    self.replace_outside_plays(service, plays)
+                    if replace_history
+                    else self.add_outside_plays(service, plays)
+                )
                 db.execute("UPDATE imports SET history_plays=?, history_added=? WHERE id=?", (len(plays), added, iid))
             # Only the latest import's work list is kept (its summary is what the page shows); older finished ones
             # go, so importing again and again doesn't grow the database without end.
@@ -1396,36 +1439,143 @@ class Store:
                 [(self.account, source, p.ts, p.title, p.artist, p.album, p.ms, p.spotify_id) for p in plays])
             return db.total_changes - before
 
+    def clear_outside_plays(self, source: str | None = None) -> int:
+        """Remove imported outside plays (optionally restricted to one source like 'youtube' or 'spotify').
+        Works for both plain and encrypted accounts without touching Tapedeck's own listening events."""
+        try:
+            with self._write_tx() as db:
+                if (key_ := self._writing_key()) is None:
+                    if source is None:
+                        return db.execute("DELETE FROM outside_plays WHERE account=?", (self.account,)).rowcount
+                    return db.execute(
+                        "DELETE FROM outside_plays WHERE account=? AND source=?",
+                        (self.account, source),
+                    ).rowcount
+                existing = [
+                    tuple(r)
+                    for r in self.heard.execute(
+                        "SELECT source, ts, title, artist, album, ms, spotify_id FROM outside_plays WHERE account=?",
+                        (self.account,),
+                    )
+                ]
+                kept = [] if source is None else [r for r in existing if r[0] != source]
+                removed = len(existing) - len(kept)
+                if removed:
+                    db.execute("DELETE FROM sealed_plays WHERE account=?", (self.account,))
+                    if kept:
+                        sealed.put_plays(db, key_, kept)
+                return removed
+        finally:
+            sealed.close(self)
+
+    def replace_outside_plays(self, source: str, plays: list) -> int:
+        """Replace all imported plays for `source` atomically with `plays`."""
+        with self._write_tx():
+            self.clear_outside_plays(source)
+            return self.add_outside_plays(source, plays)
+
     def outside_stats(self, source: str) -> dict:
         """How many plays this account has from `source`, and the times of the first and last."""
         r = self.heard.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM outside_plays WHERE account=? AND source=?",
                             (self.account, source)).fetchone()
         return {"plays": r[0], "first": r[1], "last": r[2]}
 
-    def top_outside_tracks(self, limit: int = 12) -> list[dict]:
-        """Top distinct-artist songs from imported listening history (e.g. Spotify export) for Day-1 Genius seeding."""
-        rows = self.heard.execute(
-            "SELECT title, artist, album, spotify_id, COUNT(*) AS plays, MAX(ts) AS latest"
-            " FROM outside_plays WHERE account=? AND ms >= 30000"
-            " GROUP BY lower(title), lower(artist)"
-            " ORDER BY plays DESC, latest DESC LIMIT ?",
-            (self.account, max(1, limit * 4)),
+    def outside_taste_artists(
+        self,
+        now: float | None = None,
+        sources: tuple[str, ...] | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """Artist taste weights from imported outside history with a 2-year half-life decay (PLAY_HALF_LIFE_MS)."""
+        ref = time.time() if now is None else now
+        if sources:
+            marks = ",".join("?" * len(sources))
+            rows = self.heard.execute(
+                f"SELECT artist, ts FROM outside_plays WHERE account=? AND ms >= 30000 AND source IN ({marks})",
+                (self.account, *sources),
+            )
+        else:
+            rows = self.heard.execute(
+                "SELECT artist, ts FROM outside_plays WHERE account=? AND ms >= 30000",
+                (self.account,),
+            )
+        tallies: dict[str, dict] = {}
+        for r in rows:
+            name = (r["artist"] or "").strip()
+            ak = artist_key(name)
+            if not name or not ak:
+                continue
+            entry = tallies.get(ak)
+            if entry is None:
+                entry = {
+                    "name": name,
+                    "plays": 0,
+                    "score": 0.0,
+                    "first_played_at": r["ts"],
+                    "last_played_at": r["ts"],
+                }
+                tallies[ak] = entry
+            entry["plays"] += 1
+            entry["score"] += exports.decay_weight(r["ts"], ref)
+            entry["first_played_at"] = min(entry["first_played_at"], r["ts"])
+            entry["last_played_at"] = max(entry["last_played_at"], r["ts"])
+        ranked = sorted(
+            ({**e, "score": round(e["score"], 3)} for e in tallies.values()),
+            key=lambda a: (-a["score"], -a["plays"], a["name"].casefold()),
         )
-        out: list[dict] = []
-        seen_artists: set[str] = set()
+        return ranked[:limit]
+
+    def top_outside_tracks(self, limit: int = 12, now: float | None = None) -> list[dict]:
+        """Top distinct-artist songs from imported listening history (Spotify & YouTube Takeout),
+        ranked with a 2-year half-life decay for Day-1 Genius seeding."""
+        ref = time.time() if now is None else now
+        rows = self.heard.execute(
+            "SELECT title, artist, album, spotify_id, ts FROM outside_plays WHERE account=? AND ms >= 30000",
+            (self.account,),
+        )
+        agg: dict[tuple[str, str], dict] = {}
         for r in rows:
             artist = (r["artist"] or "").strip()
             title = (r["title"] or "").strip()
             ak = norm(artist)
-            if not title or not ak or ak in seen_artists:
+            tk = norm(title)
+            if not title or not ak or not tk:
                 continue
-            seen_artists.add(ak)
+            k = (tk, ak)
+            entry = agg.get(k)
+            if entry is None:
+                entry = {
+                    "title": title,
+                    "artists": [artist],
+                    "album": r["album"],
+                    "spotify_id": r["spotify_id"],
+                    "plays": 0,
+                    "weight": 0.0,
+                    "latest": r["ts"],
+                    "_ak": ak,
+                }
+                agg[k] = entry
+            entry["plays"] += 1
+            entry["weight"] += exports.decay_weight(r["ts"], ref)
+            entry["latest"] = max(entry["latest"], r["ts"])
+            if not entry["album"] and r["album"]:
+                entry["album"] = r["album"]
+            if not entry["spotify_id"] and r["spotify_id"]:
+                entry["spotify_id"] = r["spotify_id"]
+        ranked = sorted(agg.values(), key=lambda e: (-e["weight"], -e["plays"], -e["latest"]))
+        out: list[dict] = []
+        seen_artists: set[str] = set()
+        for e in ranked:
+            if e["_ak"] in seen_artists:
+                continue
+            seen_artists.add(e["_ak"])
             out.append({
-                "title": title,
-                "artists": [artist],
-                "album": r["album"],
-                "spotify_id": r["spotify_id"],
-                "plays": r["plays"],
+                "title": e["title"],
+                "artists": e["artists"],
+                "album": e["album"],
+                "spotify_id": e["spotify_id"],
+                "plays": e["plays"],
+                "weight": round(e["weight"], 3),
             })
             if len(out) >= limit:
                 break
@@ -1545,7 +1695,7 @@ class Store:
                             "video_id": hit["video_id"], "title": hit.get("title"), "artist": ", ".join(arts),
                             "album": hit.get("album"), "album_id": hit.get("album_id"), "artist_id": hit.get("artist_id"),
                             "cover": hit.get("cover"), "event": "like", "duration": hit.get("duration"), "imported": 1,
-                            "artists_json": json.dumps(arts) if arts else None, "via": None})
+                            "artists_json": json.dumps(arts) if arts else None, "via": None, "taste_excluded": 0})
                         added = 1
                 elif hit and item["what"] == "artist":
                     cur = db.execute("INSERT OR IGNORE INTO followed (account, key, name, artist_id, source, added)"
@@ -1617,7 +1767,15 @@ class Store:
                                                  (self.account,))]
 
     # ---- listening events -------------------------------------------------------------------
-    def add_event(self, track: dict, event: str, ts: float | None = None, via: str | None = None) -> None:
+    def add_event(
+        self,
+        track: dict,
+        event: str,
+        ts: float | None = None,
+        via: str | None = None,
+        *,
+        taste_excluded: bool = False,
+    ) -> None:
         if event not in EVENTS:
             raise ValueError(f"event must be one of {', '.join(EVENTS)}")
         if not track.get("video_id"):
@@ -1638,7 +1796,8 @@ class Store:
                 "ts": ts or time.time(), "video_id": track["video_id"], "title": track.get("title"),
                 "artist": artist or track.get("artist"), "album": track.get("album"), "album_id": track.get("album_id"),
                 "artist_id": track.get("artist_id"), "cover": track.get("cover"), "event": event, "duration": duration,
-                "imported": 0, "artists_json": artists_json, "via": via})
+                "imported": 0, "artists_json": artists_json, "via": via,
+                "taste_excluded": 1 if taste_excluded else 0})
 
     def _put_event(self, db: sqlite3.Connection, e: dict) -> None:
         if odd := [k for k, v in e.items() if not sealed.fits(v)]:
@@ -1784,6 +1943,17 @@ class Store:
             " GROUP BY video_id ORDER BY MAX(ts) DESC LIMIT ?",
             (self.account, n))}
 
+    def recently_played_since(self, since: float) -> set[str]:
+        """Video IDs played or finished at or after `since` (used for Flows' 30-day cooldown)."""
+        return {
+            r[0]
+            for r in self.heard.execute(
+                "SELECT DISTINCT video_id FROM events WHERE account=? AND event IN ('play','finish') AND ts>=?",
+                (self.account, since),
+            )
+            if r[0]
+        }
+
     def count_events(self, events: tuple[str, ...] | None = None) -> int:
         if events is None:
             return self.db.execute("SELECT COUNT(*) FROM events WHERE account=?", (self.account,)).fetchone()[0]
@@ -1863,10 +2033,12 @@ class Store:
         since = time.time() - VIA_DAYS * 86400
         tz = self.clock()
         for r in self.heard.execute(
-            "SELECT video_id, artist, artists_json, artist_id, event, ts, via FROM events"
+            "SELECT video_id, artist, artists_json, artist_id, event, ts, via, taste_excluded FROM events"
             " WHERE account=? AND event IN ('play','finish','skip')",
             (self.account,),
         ):
+            if r["taste_excluded"]:
+                continue
             v = r["video_id"]
             if keep is not None and v not in keep:
                 continue
@@ -1935,13 +2107,52 @@ class Store:
     def disliked(self) -> set[str]:
         return {v for v, (e, _) in self._latest(OPINIONS).items() if e == "dislike"}
 
+    def blocked_matcher(self) -> Callable[[dict], bool]:
+        """Predicate matching tracks/artists/albums/playlists whose artist or genre is on this account's taste_blocklist."""
+        rows = self.db.execute(
+            "SELECT kind, key FROM taste_blocklist WHERE account=?",
+            (self.account,),
+        ).fetchall()
+        if not rows:
+            return lambda t: False
+        blocked_artists = {r["key"] for r in rows if r["kind"] == "artist"}
+        blocked_genres = {r["key"] for r in rows if r["kind"] == "genre"}
+
+        def is_blocked(t: dict) -> bool:
+            if not isinstance(t, dict):
+                return False
+            if blocked_artists:
+                aid = t.get("artist_id")
+                if isinstance(aid, str) and aid in blocked_artists:
+                    return True
+                names = split_artists(t.get("artists")) + split_artists(t.get("artist"))
+                if t.get("kind") == "artist" and t.get("title"):
+                    names.append(str(t["title"]))
+                if any(artist_key(n) in blocked_artists for n in names if n):
+                    return True
+            if blocked_genres:
+                tags: list[str] = []
+                for field in ("genres", "tags"):
+                    val = t.get(field)
+                    if isinstance(val, (list, tuple, set)):
+                        tags.extend(str(x) for x in val if x)
+                if isinstance(t.get("genre"), str) and t["genre"]:
+                    tags.append(t["genre"])
+                if any(genre_key(g) in blocked_genres for g in tags):
+                    return True
+            return False
+
+        return is_blocked
+
     def unwanted(self) -> Callable[[dict], bool]:
-        """unwanted()(song): whether this person asked not to be recommended it. Another upload of a disliked song counts
-        too, by title and lead artist; when the uploads were judged differently, the last word is about them all."""
+        """unwanted()(song): whether this person asked not to be recommended it (disliked songs plus
+        artist/genre entries on taste_blocklist). Another upload of a disliked song counts too, by title
+        and lead artist; when the uploads were judged differently, the last word is about them all."""
+        is_blocked = self.blocked_matcher()
         latest = self._latest(OPINIONS)
         ids = {v for v, (e, _) in latest.items() if e == "dislike"}
         if not ids:
-            return lambda t: False
+            return is_blocked
         since = min(latest[v][1] for v in ids)
         leads = {norm(t["artists"][0]) for t in self.titles(ids) if t["artists"]}
 
@@ -1967,6 +2178,8 @@ class Store:
         ids = {v for v in ids if named.get(v) is None or named[v] in keys}
 
         def is_unwanted(t: dict) -> bool:
+            if is_blocked(t):
+                return True
             if t.get("kind", "song") not in ("song", None):  # a card for an album, artist or playlist
                 return False
             return t.get("video_id") in ids or song_key(t) in keys
@@ -1977,15 +2190,25 @@ class Store:
         since = (now or time.time()) - days * 86400
         return {v for v, (e, ts) in self._latest(("skip", "finish", "like")).items() if e == "skip" and ts >= since}
 
-    def track_scores(self, owned: set[str] = frozenset(), now: float | None = None) -> dict[str, dict]:
+    def track_scores(
+        self,
+        owned: set[str] = frozenset(),
+        now: float | None = None,
+        *,
+        for_taste: bool = True,
+    ) -> dict[str, dict]:
         """video_id -> {score, track}. Finishes count, starts count a little, skips count against, all decaying
-        with a 14-day half-life; a like adds 2 and a download you kept adds 1.5 (both without decay)."""
+        with a 14-day half-life; a like adds 2 and a download you kept adds 1.5 (both without decay).
+        When `for_taste` is True (the default), plays excluded from taste profile are omitted."""
         now = now or time.time()
+        excluded_vids = self.excluded_taste_video_ids() if for_taste else set()
         out: dict[str, dict] = {}
         verdict: dict[str, str] = {}
         for r in self.heard.execute("SELECT * FROM events WHERE account=? ORDER BY ts, rowid", (self.account,)):
-            ev = r["event"]
             vid = r["video_id"]
+            if for_taste and (vid in excluded_vids or r["taste_excluded"]):
+                continue
+            ev = r["event"]
             if ev in ("like", "unlike", "dislike"):
                 verdict[vid] = ev
             w = WEIGHT.get(ev)
@@ -2007,9 +2230,12 @@ class Store:
 
     def top_artists(self, owned: set[str] = frozenset(), n: int = 10, exclude=None) -> list[dict]:
         """exclude(track) drops a song before it counts, so a private song can't surface its artist."""
+        blocked = self.blocked_matcher() if exclude is None else (lambda t: False)
         totals: dict[str, dict] = {}
         for e in self.track_scores(owned).values():
             if exclude and exclude(e["track"]):
+                continue
+            if blocked(e["track"]):
                 continue
             if e["score"] <= 0:
                 continue
@@ -2019,12 +2245,20 @@ class Store:
                 if name == (e["track"].get("artists") or [None])[0]:
                     a["artist_id"] = a["artist_id"] or e["track"].get("artist_id")
         for a in self.followed_artists():  # artists you followed elsewhere count a little, like one liked song
-            if exclude and exclude({"kind": "artist", "title": a["name"], "artists": [a["name"]],
-                                    "artist_id": a["artist_id"]}):
+            card = {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": a["artist_id"]}
+            if (exclude and exclude(card)) or blocked(card):
                 continue
             t = totals.setdefault(artist_key(a["name"]), {"name": a["name"], "artist_id": None, "score": 0.0})
             t["score"] += FOLLOW_SCORE
             t["artist_id"] = t["artist_id"] or a["artist_id"]
+        for a in self.outside_taste_artists(limit=max(n * 4, 40)):
+            card = {"kind": "artist", "title": a["name"], "artists": [a["name"]], "artist_id": None}
+            if (exclude and exclude(card)) or blocked(card):
+                continue
+            if a["score"] <= 0:
+                continue
+            t = totals.setdefault(artist_key(a["name"]), {"name": a["name"], "artist_id": None, "score": 0.0})
+            t["score"] += round(math.log1p(a["score"]), 4)
         return sorted(totals.values(), key=lambda a: -a["score"])[:n]
 
     # ---- onboarding taste picks -------------------------------------------------------------
@@ -2402,6 +2636,349 @@ class Store:
         self.db.execute("DELETE FROM private_songs WHERE rule NOT IN (SELECT id FROM private)")
         self.db.commit()
         return cur.rowcount > 0
+
+    # ---- taste exclusions & blocklist (Aurral seams) -----------------------------------------
+    def taste_exclusions(self) -> list[dict]:
+        return [
+            dict(r)
+            for r in self.db.execute(
+                "SELECT kind, target_id, created_at FROM taste_exclusions WHERE account=? ORDER BY created_at DESC",
+                (self.account,),
+            )
+        ]
+
+    def add_taste_exclusion(self, kind: str, target_id: str) -> dict:
+        if kind not in TASTE_EXCLUSION_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(TASTE_EXCLUSION_KINDS)}")
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ValueError("target_id must be a non-empty string")
+        target = target_id.strip()[:128]
+        now = time.time()
+        with self._write_tx() as db:
+            db.execute(
+                "INSERT INTO taste_exclusions (account, kind, target_id, created_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(account, kind, target_id) DO NOTHING",
+                (self.account, kind, target, now),
+            )
+            row = db.execute(
+                "SELECT kind, target_id, created_at FROM taste_exclusions WHERE account=? AND kind=? AND target_id=?",
+                (self.account, kind, target),
+            ).fetchone()
+        return dict(row)
+
+    def remove_taste_exclusion(self, kind: str, target_id: str) -> bool:
+        if kind not in TASTE_EXCLUSION_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(TASTE_EXCLUSION_KINDS)}")
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ValueError("target_id must be a non-empty string")
+        with self._write_tx() as db:
+            cur = db.execute(
+                "DELETE FROM taste_exclusions WHERE account=? AND kind=? AND target_id=?",
+                (self.account, kind, target_id.strip()),
+            )
+        return cur.rowcount > 0
+
+    def is_taste_excluded(self, video_id: str | None = None, playlist_id: str | None = None) -> bool:
+        """True if this track, playlist, or flow is excluded from the account's taste profile."""
+        if video_id and self.db.execute(
+            "SELECT 1 FROM taste_exclusions WHERE account=? AND kind='track' AND target_id=? LIMIT 1",
+            (self.account, video_id),
+        ).fetchone():
+            return True
+        if playlist_id:
+            if self.db.execute(
+                "SELECT 1 FROM taste_exclusions WHERE account=? AND kind='playlist' AND target_id=? LIMIT 1",
+                (self.account, playlist_id),
+            ).fetchone():
+                return True
+            if playlist_id.startswith("fl-"):
+                row = self.db.execute(
+                    "SELECT recipe FROM flows WHERE account=? AND id=?",
+                    (self.account, playlist_id),
+                ).fetchone()
+                if row:
+                    try:
+                        if json.loads(row["recipe"]).get("exclude_from_taste"):
+                            return True
+                    except ValueError:
+                        pass
+        return False
+
+    def excluded_taste_video_ids(self) -> set[str]:
+        """Video IDs excluded directly via taste_exclusions or belonging to an excluded playlist/flow."""
+        rows = self.db.execute(
+            "SELECT target_id FROM taste_exclusions WHERE account=? AND kind='track'"
+            " UNION"
+            " SELECT pi.video_id FROM playlist_items pi"
+            " JOIN taste_exclusions te ON te.account=pi.account AND te.kind='playlist' AND te.target_id=pi.playlist_id"
+            " WHERE pi.account=?"
+            " UNION"
+            " SELECT ft.video_id FROM flow_tracks ft"
+            " JOIN flows f ON f.id=ft.flow_id AND f.account=ft.account"
+            " WHERE ft.account=? AND json_extract(f.recipe, '$.exclude_from_taste') = 1",
+            (self.account, self.account, self.account),
+        ).fetchall()
+        return {r[0] for r in rows if r[0]}
+
+    def taste_blocklist(self) -> list[dict]:
+        return [
+            dict(r)
+            for r in self.db.execute(
+                "SELECT kind, key, label, created_at FROM taste_blocklist WHERE account=? ORDER BY created_at DESC",
+                (self.account,),
+            )
+        ]
+
+    @staticmethod
+    def normalize_block_key(kind: str, raw: str) -> str:
+        if kind not in TASTE_BLOCK_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(TASTE_BLOCK_KINDS)}")
+        s = raw.strip() if isinstance(raw, str) else ""
+        if not s:
+            raise ValueError("key must be a non-empty string")
+        if kind == "artist":
+            return s if _CHANNEL_ID_RE.match(s) else artist_key(s)
+        return genre_key(s)
+
+    def add_taste_block(self, kind: str, key_: str, label: str | None = None) -> dict:
+        norm_key = self.normalize_block_key(kind, key_)
+        clean_label = (label.strip() if isinstance(label, str) and label.strip() else key_.strip())[:120]
+        now = time.time()
+        with self._write_tx() as db:
+            db.execute(
+                "INSERT INTO taste_blocklist (account, kind, key, label, created_at) VALUES (?,?,?,?,?)"
+                " ON CONFLICT(account, kind, key) DO UPDATE SET label=excluded.label",
+                (self.account, kind, norm_key, clean_label, now),
+            )
+            row = db.execute(
+                "SELECT kind, key, label, created_at FROM taste_blocklist WHERE account=? AND kind=? AND key=?",
+                (self.account, kind, norm_key),
+            ).fetchone()
+        return dict(row)
+
+    def remove_taste_block(self, kind: str, key_: str) -> bool:
+        norm_key = self.normalize_block_key(kind, key_)
+        with self._write_tx() as db:
+            cur = db.execute(
+                "DELETE FROM taste_blocklist WHERE account=? AND kind=? AND key=?",
+                (self.account, kind, norm_key),
+            )
+        return cur.rowcount > 0
+
+    # ---- Flows (editable auto-refreshing discovery mixes) ------------------------------------
+    def _decode_flow_row(self, r: sqlite3.Row) -> dict:
+        recipe = json.loads(r["recipe"]) if r["recipe"] else {}
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "template": r["template"],
+            "enabled": bool(r["enabled"]),
+            **recipe,
+            "last_refreshed": r["last_refreshed"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def list_flows(self) -> list[dict]:
+        """List this account's flows with track_count and up to 4 covers in O(1) SQLite queries."""
+        rows = self.db.execute(
+            "SELECT f.id, f.name, f.template, f.enabled, f.recipe, f.last_refreshed, f.created_at, f.updated_at,"
+            " (SELECT COUNT(*) FROM flow_tracks t WHERE t.account=f.account AND t.flow_id=f.id) AS track_count"
+            " FROM flows f WHERE f.account=? ORDER BY f.updated_at DESC",
+            (self.account,),
+        ).fetchall()
+        if not rows:
+            return []
+        fids = [r["id"] for r in rows]
+        covers: dict[str, list[str]] = {fid: [] for fid in fids}
+        marks = ",".join("?" * len(fids))
+        for cr in self.db.execute(
+            "SELECT flow_id, json_extract(track, '$.cover') AS cover FROM ("
+            " SELECT flow_id, track, ROW_NUMBER() OVER (PARTITION BY flow_id ORDER BY position) AS rn"
+            f" FROM flow_tracks WHERE account=? AND flow_id IN ({marks})"
+            ") WHERE rn <= 16 ORDER BY flow_id, rn",
+            (self.account, *fids),
+        ):
+            c = cr["cover"]
+            bucket = covers[cr["flow_id"]]
+            if isinstance(c, str) and c and c not in bucket and len(bucket) < 4:
+                bucket.append(c)
+        return [
+            {**self._decode_flow_row(r), "track_count": r["track_count"], "covers": covers[r["id"]]}
+            for r in rows
+        ]
+
+    def get_flow(self, flow_id: str) -> dict | None:
+        r = self.db.execute(
+            "SELECT id, name, template, enabled, recipe, last_refreshed, last_artists, created_at, updated_at"
+            " FROM flows WHERE account=? AND id=?",
+            (self.account, flow_id),
+        ).fetchone()
+        if not r:
+            return None
+        out = self._decode_flow_row(r)
+        out["_last_artists"] = json.loads(r["last_artists"]) if r["last_artists"] else []
+        return out
+
+    def flow_tracks(self, flow_id: str) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT position, video_id, track, source, reason FROM flow_tracks"
+            " WHERE account=? AND flow_id=? ORDER BY position ASC",
+            (self.account, flow_id),
+        ).fetchall()
+        out = []
+        for r in rows:
+            track = json.loads(r["track"])
+            track["source"] = r["source"]
+            track["reason"] = r["reason"]
+            track["position"] = r["position"]
+            out.append(track)
+        return out
+
+    def create_flow(self, name: str, template: str | None, enabled: bool, recipe: dict) -> dict:
+        fid = "fl-" + secrets.token_hex(6)
+        now = time.time()
+        with self._write_tx() as db:
+            db.execute(
+                "INSERT INTO flows (id, account, name, template, enabled, recipe, last_refreshed, last_artists,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (fid, self.account, name, template, 1 if enabled else 0, json.dumps(recipe), None, "[]", now, now),
+            )
+        return {
+            "id": fid,
+            "name": name,
+            "template": template,
+            "enabled": bool(enabled),
+            **recipe,
+            "last_refreshed": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def update_flow(
+        self,
+        flow_id: str,
+        *,
+        name: str,
+        enabled: bool,
+        recipe: dict,
+    ) -> dict | None:
+        now = time.time()
+        with self._write_tx() as db:
+            cur = db.execute(
+                "UPDATE flows SET name=?, enabled=?, recipe=?, updated_at=? WHERE account=? AND id=?",
+                (name, 1 if enabled else 0, json.dumps(recipe), now, self.account, flow_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            if not enabled:
+                db.execute("DELETE FROM flow_tracks WHERE account=? AND flow_id=?", (self.account, flow_id))
+        return self.get_flow(flow_id)
+
+    def delete_flow(self, flow_id: str) -> bool:
+        with self._write_tx() as db:
+            cur = db.execute("DELETE FROM flows WHERE account=? AND id=?", (self.account, flow_id))
+            if cur.rowcount:
+                db.execute("DELETE FROM flow_tracks WHERE account=? AND flow_id=?", (self.account, flow_id))
+        return cur.rowcount > 0
+
+    def save_flow_tracks(
+        self,
+        flow_id: str,
+        tracks: list[dict],
+        last_artists: list[str],
+        refreshed_at: float | None = None,
+    ) -> None:
+        now = time.time() if refreshed_at is None else refreshed_at
+        with self._write_tx() as db:
+            if not db.execute("SELECT 1 FROM flows WHERE account=? AND id=?", (self.account, flow_id)).fetchone():
+                raise LookupError("no such flow")
+            db.execute("DELETE FROM flow_tracks WHERE account=? AND flow_id=?", (self.account, flow_id))
+            db.executemany(
+                "INSERT INTO flow_tracks (flow_id, account, position, video_id, track, source, reason)"
+                " VALUES (?,?,?,?,?,?,?)",
+                [
+                    (
+                        flow_id,
+                        self.account,
+                        pos,
+                        t["video_id"],
+                        json.dumps({k: v for k, v in t.items() if k not in ("source", "reason", "position")}),
+                        t.get("source") or "discover",
+                        t.get("reason") or "Flow selection",
+                    )
+                    for pos, t in enumerate(tracks)
+                ],
+            )
+            db.execute(
+                "UPDATE flows SET last_refreshed=?, last_artists=?, updated_at=? WHERE account=? AND id=?",
+                (now, json.dumps(last_artists), now, self.account, flow_id),
+            )
+
+    # ---- Smart Repeat plans & cached audio profiles ------------------------------------------
+    def get_smart_repeat(self, video_id: str, file_size: int, mtime_ms: int) -> dict | None:
+        r = self.db.execute(
+            "SELECT file_size, mtime_ms, plan FROM smart_repeat_plans WHERE video_id=?",
+            (video_id,),
+        ).fetchone()
+        if not r or r["file_size"] != file_size or r["mtime_ms"] != mtime_ms:
+            return None
+        try:
+            return json.loads(r["plan"])
+        except ValueError:
+            return None
+
+    def put_smart_repeat(
+        self,
+        video_id: str,
+        file_size: int,
+        mtime_ms: int,
+        bpm: float,
+        features: list[float] | None,
+        plan: dict,
+    ) -> None:
+        now = time.time()
+        with self._write_tx() as db:
+            db.execute(
+                "INSERT INTO smart_repeat_plans (video_id, file_size, mtime_ms, bpm, features, plan, updated_at)"
+                " VALUES (?,?,?,?,?,?,?)"
+                " ON CONFLICT(video_id) DO UPDATE SET file_size=excluded.file_size, mtime_ms=excluded.mtime_ms,"
+                " bpm=excluded.bpm, features=excluded.features, plan=excluded.plan, updated_at=excluded.updated_at",
+                (video_id, file_size, mtime_ms, float(bpm), json.dumps(features) if features else None, json.dumps(plan), now),
+            )
+
+    def audio_features_map(self, video_ids: list[str] | None = None) -> dict[str, dict]:
+        """Cached {video_id: {'bpm': float, 'features': list[float]}} from smart_repeat_plans for Bridge audio mode."""
+        if video_ids is not None:
+            vids = list(dict.fromkeys(v for v in video_ids if v))
+            if not vids:
+                return {}
+            out: dict[str, dict] = {}
+            for i in range(0, len(vids), 500):
+                chunk = vids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.execute(
+                    f"SELECT video_id, bpm, features FROM smart_repeat_plans WHERE video_id IN ({marks}) AND bpm > 0 AND features IS NOT NULL",
+                    chunk,
+                ):
+                    try:
+                        feats = json.loads(r["features"])
+                        if isinstance(feats, list) and feats:
+                            out[r["video_id"]] = {"bpm": float(r["bpm"]), "features": [float(x) for x in feats]}
+                    except (ValueError, TypeError):
+                        pass
+            return out
+        out = {}
+        for r in self.db.execute(
+            "SELECT video_id, bpm, features FROM smart_repeat_plans WHERE bpm > 0 AND features IS NOT NULL LIMIT 1000"
+        ):
+            try:
+                feats = json.loads(r["features"])
+                if isinstance(feats, list) and feats:
+                    out[r["video_id"]] = {"bpm": float(r["bpm"]), "features": [float(x) for x in feats]}
+            except (ValueError, TypeError):
+                pass
+        return out
 
 
 def _event_track(r) -> dict:

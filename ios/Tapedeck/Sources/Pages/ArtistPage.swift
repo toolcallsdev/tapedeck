@@ -70,8 +70,8 @@ private struct ArtistBody: View {
                 if let seed = artist.radioSeed {
                     Button("Start radio") { actions.radio(from: seed, session: session, player: player) }
                 }
-                Button("Play next") { actions.enqueue(artist.songs, next: true, session: session, player: player) }
-                Button("Add to queue") { actions.enqueue(artist.songs, next: false, session: session, player: player) }
+                Button("Play next") { actions.enqueue(artist.songs, next: true, session: session, player: player, context: artist.name) }
+                Button("Add to queue") { actions.enqueue(artist.songs, next: false, session: session, player: player, context: artist.name) }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 22, weight: .bold)).foregroundStyle(DS.text2)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -128,10 +128,10 @@ private struct ArtistBody: View {
     }
 
     private func play(_ i: Int) {
-        actions.play(artist.songs, at: i, session: session, player: player)
+        actions.play(artist.songs, at: i, session: session, player: player, context: artist.name)
     }
 
     private func shuffle() {
-        actions.play(artist.songs.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player)
+        actions.play(artist.songs.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player, context: artist.name)
     }
 }

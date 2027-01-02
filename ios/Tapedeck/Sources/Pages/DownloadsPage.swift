@@ -119,7 +119,7 @@ struct DownloadsPage: View {
 
     private func playAll() {
         guard let client = session.client, !store.index.done.isEmpty else { return }
-        player.play(store.index.done.map(\.track), at: 0, client: client)
+        player.play(store.index.done.map(\.track), at: 0, client: client, context: "Downloads")
     }
 
     /// A downloaded song plays with the downloads after it queued; a failed one downloads again.
@@ -129,7 +129,7 @@ struct DownloadsPage: View {
         case .done:
             let songs = store.index.done
             guard let i = songs.firstIndex(where: { $0.id == e.id }) else { return }
-            player.play(songs.map(\.track), at: i, client: client)
+            player.play(songs.map(\.track), at: i, client: client, context: "Downloads")
         case .failed:
             store.download([e.track], client: client)
         case .waiting:

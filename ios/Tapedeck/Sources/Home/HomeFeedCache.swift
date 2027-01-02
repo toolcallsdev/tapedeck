@@ -42,9 +42,43 @@ enum HomeFeedCache {
         guard let key = key(session) else { return }
         memory[key] = feed
         misses.remove(key)
-        let url = file(key)
+        write(feed, to: file(key))
+    }
+
+    // MARK: the album of the day
+
+    private struct Daily: Codable {
+        var day: String
+        var album: Track
+    }
+    private static var daily: [String: Daily] = [:]
+
+    /// Today's album, out of the albums on Home. It is chosen once a day and kept: the feed changes with every refresh,
+    /// and a choice made again from other albums would be another album by the afternoon.
+    static func albumOfDay(from feed: Feed, for session: Session, date: Date = .now) -> Track? {
+        var seen = Set<String>()
+        let albums = feed.shelves.flatMap(\.items).filter { t in
+            guard t.kind == .album, t.cover != nil, let id = t.albumId, !id.isEmpty else { return false }
+            return seen.insert(id).inserted
+        }
+        guard let key = key(session).map({ $0 + "|album-of-day" }) else { return AlbumOfDay.pick(from: albums, date: date) }
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let day = "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
+        if daily[key] == nil, !misses.contains(key) {
+            daily[key] = (try? Data(contentsOf: file(key))).flatMap { try? Client.decoder.decode(Daily.self, from: $0) }
+            if daily[key] == nil { misses.insert(key) }
+        }
+        if let kept = daily[key], kept.day == day { return kept.album }
+        guard let album = AlbumOfDay.pick(from: albums, date: date) else { return nil }
+        let today = Daily(day: day, album: album)
+        daily[key] = today
+        write(today, to: file(key))
+        return album
+    }
+
+    private static func write(_ value: some Encodable & Sendable, to url: URL) {
         Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(feed) else { return }
+            guard let data = try? JSONEncoder().encode(value) else { return }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: url, options: .atomic)
         }
@@ -52,6 +86,7 @@ enum HomeFeedCache {
 
     /// Forgets every saved feed (sign-out), so the next account never opens on this one's Home.
     static func clear() {
+        daily.removeAll()
         memory.removeAll()
         misses.removeAll()
         // At once: Home asks for the saved feed again in the same breath, and must not find the old one.

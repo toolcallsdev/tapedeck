@@ -35,19 +35,20 @@ struct LibraryArt: View {
     let covers: [String]
     let size: CGFloat
     var round = false
+    var radius: CGFloat = DS.rArt
 
     var body: some View {
         if covers.count >= 4 {
-            let h = size / 2
+            let h = size / 2, px = h > 48 ? 300 : 144
             VStack(spacing: 0) {
-                HStack(spacing: 0) { Cover(url: covers[0], px: 144, size: h, radius: 0); Cover(url: covers[1], px: 144, size: h, radius: 0) }
-                HStack(spacing: 0) { Cover(url: covers[2], px: 144, size: h, radius: 0); Cover(url: covers[3], px: 144, size: h, radius: 0) }
+                HStack(spacing: 0) { Cover(url: covers[0], px: px, size: h, radius: 0); Cover(url: covers[1], px: px, size: h, radius: 0) }
+                HStack(spacing: 0) { Cover(url: covers[2], px: px, size: h, radius: 0); Cover(url: covers[3], px: px, size: h, radius: 0) }
             }
-            .clipShape(RoundedRectangle(cornerRadius: DS.rArt))
+            .clipShape(RoundedRectangle(cornerRadius: radius))
         } else if let first = covers.first {
-            Cover(url: first, px: size > 80 ? 300 : 192, size: size, radius: round ? size / 2 : DS.rArt)
+            Cover(url: first, px: size > 140 ? 600 : size > 80 ? 400 : 192, size: size, radius: round ? size / 2 : radius)
         } else {
-            SymbolTile(symbol: round ? "person.fill" : "music.note", size: size, tint: DS.text2, round: round)
+            SymbolTile(symbol: round ? "person.fill" : "music.note", size: size, tint: DS.text2, radius: radius, round: round)
         }
     }
 }
@@ -121,6 +122,35 @@ struct LibraryGridCell<Art: View>: View {
     }
 }
 
+/// A tile of the cover wall: the art alone, square and edge to edge. Its name is for VoiceOver, and on the tile itself
+/// when the art doesn't tell which one it is (`named`).
+struct LibraryWallTile<Art: View>: View {
+    let title: String
+    let subtitle: String
+    var named = false
+    var busy = false
+    let side: CGFloat
+    @ViewBuilder var art: () -> Art
+
+    var body: some View {
+        art().frame(width: side, height: side)
+            .overlay(alignment: .bottomLeading) {
+                if named {
+                    Text(title).font(DS.font(12, .semibold, relativeTo: .caption1)).foregroundStyle(DS.text).lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(8)
+                        .frame(width: side, alignment: .leading)
+                        .background(LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom))
+                }
+            }
+            .overlay { if busy { ZStack { Color.black.opacity(0.55); ProgressView().tint(DS.accent) } } }
+            .clipped()
+            .contentShape(Rectangle())
+            .accessibilityElement()
+            .accessibilityLabel("\(title), \(subtitle)")
+    }
+}
+
 /// The dark "+" tiles of an empty grid (Spotify "Add artists", "Import your music").
 struct LibraryPlaceholderTile: View {
     let symbol: String
@@ -185,7 +215,7 @@ struct LibraryCreateSheet: View {
             .frame(height: 72)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.98))
+        .buttonStyle(PressScale(scale: DS.pressMedia))
         .accessibilityIdentifier(id)
     }
 }
@@ -193,8 +223,10 @@ struct LibraryCreateSheet: View {
 /// The sort row (`library-1`): the sort glyph and the current sort (a menu), and the list or grid toggle at the right
 /// (none for the songs, which are always a list: `grid` is nil).
 struct LibrarySortRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var sort: LibrarySort
-    let grid: Binding<Bool>?
+    /// nil: the page has one layout (songs), and no button.
+    let density: Binding<LibraryDensity>?
 
     var body: some View {
         HStack {
@@ -212,14 +244,18 @@ struct LibrarySortRow: View {
             }
             .accessibilityIdentifier("library-sort")
             Spacer()
-            if let grid {
-                Button { Haptic.selection(); withAnimation(.snappy(duration: 0.2)) { grid.wrappedValue.toggle() } } label: {
-                    Image(systemName: grid.wrappedValue ? "list.bullet" : "square.grid.2x2").font(.system(size: 18))
+            if let density {
+                // The button shows the layout it goes to.
+                let next = density.wrappedValue.next
+                Button { Haptic.selection(); withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { density.wrappedValue = next } } label: {
+                    Image(systemName: next.symbol).font(.system(size: 18))
+                        .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(DS.text)
                         .frame(width: DS.minTap, height: DS.minTap, alignment: .trailing).contentShape(Rectangle())
                 }
-                .buttonStyle(PressScale())
-                .accessibilityLabel(grid.wrappedValue ? "Show as list" : "Show as grid")
+                .buttonStyle(PressScale(scale: DS.pressChrome))
+                .accessibilityLabel("Show as \(next.name)")
+                .accessibilityValue("Now a \(density.wrappedValue.name)")
                 .accessibilityIdentifier("library-grid-toggle")
             }
         }

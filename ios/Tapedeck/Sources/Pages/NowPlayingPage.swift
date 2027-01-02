@@ -25,6 +25,7 @@ struct NowPlayingPage: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 grabber
+                if let source = model.source(session: session, player: player) { playingFrom(source) }
                 if model.tab == .cover {
                     bigCover(track, isPlaying: song.isPlaying)
                 } else {
@@ -90,6 +91,21 @@ struct NowPlayingPage: View {
         .accessibilityLabel("Close")
         .accessibilityHint("Closes the player")
         .accessibilityIdentifier("now-playing-close")
+    }
+
+    /// "Playing from Currents": where the queue came from, above the cover.
+    private func playingFrom(_ source: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "play.circle").font(.system(size: 13, weight: .medium)).accessibilityHidden(true)
+            Text("Playing from \(source)").font(NP.context).lineLimit(1)
+        }
+        .foregroundStyle(NP.secondary)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, NP.inset)
+        .padding(.top, 8)
+        .padding(.bottom, -6)   // the cover keeps 14 pt under the line
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("now-playing-source")
     }
 
     private static var hasSystemDismiss: Bool {
@@ -255,7 +271,7 @@ struct NowPlayingPage: View {
                 .frame(width: 38, height: DS.minTap)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.88))
+        .buttonStyle(PressScale(scale: DS.pressChrome))
         .accessibilityLabel(liked ? "Remove from Likes" : "Like")
         .accessibilityIdentifier("now-playing-like")
     }

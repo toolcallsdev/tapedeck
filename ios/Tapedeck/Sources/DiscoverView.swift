@@ -2,8 +2,8 @@ import SwiftUI
 import TapeDeckKit
 
 /// Home, laid out as Spotify's (`home-1`..`home-4`): the avatar with filter chips beside it, a 2-column grid of
-/// shortcuts, "Start listening"-style song rows for the quick picks (`Shelf.drawsRows`), then a shelf of 145 pt cards
-/// for everything else, each with "Show all". The last feed is kept on disk and shown at once; a fresh one loads
+/// shortcuts, "Start listening"-style song rows for the quick picks (`Shelf.drawsRows`), the album of the day, then a
+/// shelf of 145 pt cards for everything else, each with "Show all". The last feed is kept on disk and shown at once; a fresh one loads
 /// behind it, and pulling down refreshes.
 struct DiscoverView: View {
     @Environment(Session.self) private var session
@@ -65,6 +65,7 @@ struct DiscoverView: View {
     private func page(_ feed: Feed) -> some View {
         let shelves = feed.shelves(for: chip)
         let picks = chip == .all ? ShortcutPick.picks(feed.shelves) : []
+        let daily = chip == .all || chip == .albums ? HomeFeedCache.albumOfDay(from: feed, for: session) : nil
         return LazyVStack(alignment: .leading, spacing: 0) {
             if let error {
                 // The last feed stays on screen when a refresh fails; the reason sits above it.
@@ -80,6 +81,9 @@ struct DiscoverView: View {
             ForEach(shelves) { shelf in
                 HomeShelf(shelf: shelf, rows: shelf.drawsRows || chip == .songs, showAll: { allShelf = shelf.id }, more: $more)
                     .padding(.bottom, DS.sectionGap)
+                if let daily, shelf.id == shelves.first?.id {
+                    AlbumOfDayCard(album: daily).padding(.bottom, DS.sectionGap)
+                }
             }
             // Room for the tab bar and the mini player.
             Color.clear.frame(height: 24)

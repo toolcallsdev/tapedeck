@@ -21,8 +21,8 @@ private struct PlaylistBarPill: View {
 
     var body: some View {
         Menu {
-            Button("Play next") { actions.enqueue(playlist.tracks, next: true, session: session, player: player) }
-            Button("Add to queue") { actions.enqueue(playlist.tracks, next: false, session: session, player: player) }
+            Button("Play next") { actions.enqueue(playlist.tracks, next: true, session: session, player: player, context: playlist.title) }
+            Button("Add to queue") { actions.enqueue(playlist.tracks, next: false, session: session, player: player, context: playlist.title) }
         } label: { DetailPillIcon(symbol: "plus") }
             .accessibilityLabel("Add")
             .accessibilityIdentifier("detail-add")
@@ -59,10 +59,10 @@ private struct PlaylistBody: View {
     }
 
     private func play(_ i: Int) {
-        actions.play(playlist.tracks, at: i, session: session, player: player)
+        actions.play(playlist.tracks, at: i, session: session, player: player, context: playlist.title)
     }
 
     private func shuffle() {
-        actions.play(playlist.tracks.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player)
+        actions.play(playlist.tracks.filter(ShelfQueue.playable).shuffled(), at: 0, session: session, player: player, context: playlist.title)
     }
 }

@@ -125,7 +125,7 @@ struct PlaylistDetailView: View {
 
     private func play(_ tracks: [Track], at i: Int) {
         guard let client = session.client else { return }
-        player.play(tracks, at: i, client: client)
+        player.play(tracks, at: i, client: client, context: model.page.ready?.name)
     }
 
     // MARK: the lines under the buttons

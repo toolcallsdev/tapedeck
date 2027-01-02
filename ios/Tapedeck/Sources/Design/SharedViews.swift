@@ -431,7 +431,7 @@ struct Banner: View {
 /// Plays the tapped song at once, with the rest of the shelf after it queued.
 @MainActor func playShelf(_ shelf: Shelf, from i: Int, session: Session, player: Player) {
     guard let client = session.client else { return }
-    player.play(Array(shelf.items[i...]), at: 0, client: client)
+    player.play(Array(shelf.items[i...]), at: 0, client: client, context: shelf.title)
 }
 
 extension View {

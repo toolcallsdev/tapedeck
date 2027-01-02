@@ -2,7 +2,8 @@ import SwiftUI
 import TapeDeckKit
 
 /// Your Library, as Spotify's: the avatar, "Your Library", search and "+"; filter chips that collapse to one; a sort
-/// row with a list or grid toggle; then Liked Songs and Recently played pinned over the playlists, albums and artists.
+/// row with a button that goes from list to grid to cover wall; the smart mixes; then Liked Songs and Recently played
+/// pinned over the playlists, albums and artists.
 /// Playlists open on the Playlists model's own screens (`PlaylistDetailView`, `PlaylistImportView`); Liked Songs,
 /// history, activity and downloads push inside this tab's stack.
 struct LibraryPage: View {
@@ -17,7 +18,7 @@ struct LibraryPage: View {
     @State private var path: [LibraryRoute] = []
     @State private var filter: LibraryFilter?
     @AppStorage("library.sort") private var sortName = LibrarySort.recents.rawValue
-    @AppStorage("library.grid") private var grid = false
+    @AppStorage(LibraryDensity.key) private var density = LibraryDensity.old()
     @State private var searching = false
     @State private var query = ""
     @State private var creating = false
@@ -113,14 +114,15 @@ struct LibraryPage: View {
                 ChipRow(items: filters, label: { $0.rawValue }, selection: $filter, collapses: true)
                     .frame(height: DS.minTap)
                 if filter != .downloaded {
-                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), grid: filter == .songs ? nil : $grid)
+                    LibrarySortRow(sort: Binding(get: { sort }, set: { sortName = $0.rawValue }), density: filter == .songs ? nil : $density)
                         .padding(.top, 4)
                 }
                 ScrollView {
                     content
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
                     Color.clear.frame(height: 24)
                 }
+                // The page's width, not the content's: a grid laid out for another width would report that one back.
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
                 .refreshable { await reload() }
                 .scrollDismissesKeyboard(.immediately)
             }
@@ -144,6 +146,7 @@ struct LibraryPage: View {
         case .likes: LikesPage().navigationTitle("").navigationBarTitleDisplayMode(.inline)
         case .history: HistoryPage().navigationTitle("Recently played").navigationBarTitleDisplayMode(.inline)
         case .activity: ActivityPage().navigationTitle("Download activity").navigationBarTitleDisplayMode(.inline)
+        case .mix(let id): SmartMixPage(mix: store.mixes.first { $0.id == id }, actions: actions) { await reload() }
         case .downloads: DownloadsPage().navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
         case .page(let page): BrowsePage(page: page)
         }
@@ -181,13 +184,8 @@ struct LibraryPage: View {
     private var showsPinned: Bool { (filter == nil || filter == .playlists) && (q.isEmpty || "liked songs".contains(q.lowercased())) }
     private var showsHistory: Bool { filter == nil && (q.isEmpty || "recently played".contains(q.lowercased())) }
 
-    /// A grid cell is about 100 pt wide: its second line is the kind alone ("Playlist", "Album", "Artist"), or the state.
-    private func gridSubtitle(_ e: LibraryEntry) -> String {
-        if e.subtitle.contains("Importing") { return "Importing" }
-        if e.subtitle.contains("Couldn") { return "Failed" }
-        if let b = e.book, b.started { return b.facts }
-        return e.subtitle.components(separatedBy: " \u{2022} ").first ?? e.subtitle
-    }
+    /// The mixes stand over everything in the library, and over the playlists; a search looks past them.
+    private var showsMixes: Bool { (filter == nil || filter == .playlists) && q.isEmpty && !store.mixes.isEmpty }
 
     private var likedSubtitle: String {
         guard let n = store.likes?.count else { return "Playlist" }
@@ -201,7 +199,18 @@ struct LibraryPage: View {
         // The list says why there are none; the grid has no words.
         case .albums where entries.isEmpty, .artists where entries.isEmpty, .books where entries.isEmpty, .podcasts where entries.isEmpty: listContent
         default:
-            if grid { gridContent } else { listContent }
+            VStack(spacing: 0) {
+                if showsMixes {
+                    SmartMixShelf(mixes: store.mixes, side: min(columns(3, gap: DS.inset, edge: DS.inset), 160)) { path.append(.mix($0.id)) }
+                        .transition(.opacity)
+                }
+                switch density {
+                case .list: listContent
+                case .grid: gridContent
+                case .wall: wallContent
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: showsMixes)
         }
     }
 
@@ -211,7 +220,7 @@ struct LibraryPage: View {
                 Button { path.append(.likes) } label: {
                     LibraryListRow(title: "Liked Songs", subtitle: likedSubtitle, pinned: true) { LikedTile(size: DS.libraryArt) }
                 }
-                .buttonStyle(PressScale(scale: 0.98))
+                .buttonStyle(PressScale(scale: DS.pressMedia))
                 .accessibilityIdentifier("library-liked")
             }
             if showsHistory {
@@ -220,7 +229,7 @@ struct LibraryPage: View {
                         SymbolTile(symbol: "clock.arrow.circlepath", size: DS.libraryArt)
                     }
                 }
-                .buttonStyle(PressScale(scale: 0.98))
+                .buttonStyle(PressScale(scale: DS.pressMedia))
                 .accessibilityIdentifier("library-history")
             }
             if filter == .books, shelves.state == .expired {
@@ -229,7 +238,7 @@ struct LibraryPage: View {
                         SymbolTile(symbol: "books.vertical.fill", size: DS.libraryArt)
                     }
                 }
-                .buttonStyle(PressScale(scale: 0.98))
+                .buttonStyle(PressScale(scale: DS.pressMedia))
                 .accessibilityIdentifier("library-books-expired")
             }
             ForEach(entries) { e in
@@ -238,45 +247,78 @@ struct LibraryPage: View {
                         LibraryArt(covers: e.covers, size: DS.libraryArt, round: e.kind == .artist)
                     }
                 }
-                .buttonStyle(PressScale(scale: 0.98))
+                .buttonStyle(PressScale(scale: DS.pressMedia))
                 .accessibilityIdentifier("library-entry")
             }
             tail
         }
     }
 
-    private var side: CGFloat { max(80, (gridWidth - 2 * DS.inset - 2 * DS.inset) / 3) }
+    /// How wide each of `n` columns is, with `gap` between them and `edge` on both sides of the page.
+    private func columns(_ n: CGFloat, gap: CGFloat, edge: CGFloat) -> CGFloat { max(80, (gridWidth - 2 * edge - (n - 1) * gap) / n) }
 
+    /// A phone has two columns of covers with names; a wider page as many as keep the covers under 200 pt.
     private var gridContent: some View {
-        let cols = Array(repeating: GridItem(.fixed(side), spacing: DS.inset, alignment: .top), count: 3)
+        let n = max(2, ((gridWidth - DS.inset) / 216).rounded(.up))
+        let side = columns(n, gap: DS.inset, edge: DS.inset)
+        let cols = Array(repeating: GridItem(.fixed(side), spacing: DS.inset, alignment: .top), count: Int(n))
         return LazyVGrid(columns: cols, spacing: 24) {
             if showsPinned {
                 Button { path.append(.likes) } label: {
-                    LibraryGridCell(title: "Liked Songs", subtitle: "Playlist", pinned: true, side: side) { LikedTile(size: side) }
-                }.buttonStyle(PressScale(scale: 0.97))
+                    LibraryGridCell(title: "Liked Songs", subtitle: likedSubtitle, pinned: true, side: side) { LikedTile(size: side) }
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
             }
             if showsHistory {
                 Button { path.append(.history) } label: {
                     LibraryGridCell(title: "Recently played", subtitle: "History", side: side) { SymbolTile(symbol: "clock.arrow.circlepath", size: side) }
-                }.buttonStyle(PressScale(scale: 0.97))
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
             }
             ForEach(entries) { e in
                 Button { open(e) } label: {
-                    LibraryGridCell(title: e.title, subtitle: gridSubtitle(e), busy: e.playlist?.state == "importing", side: side) {
+                    LibraryGridCell(title: e.title, subtitle: e.subtitle, busy: e.playlist?.state == "importing", side: side) {
                         LibraryArt(covers: e.covers, size: side, round: e.kind == .artist)
                     }
-                }.buttonStyle(PressScale(scale: 0.97))
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
                 .accessibilityIdentifier("library-entry")
             }
             if filter == nil || filter == .playlists {
                 Button { creating = true } label: { LibraryPlaceholderTile(symbol: "plus", label: "Add a playlist", side: side) }
-                    .buttonStyle(PressScale(scale: 0.97))
+                    .buttonStyle(PressScale(scale: DS.pressMedia))
                 Button { linkFirst = false; bringing = true } label: { LibraryPlaceholderTile(symbol: "square.and.arrow.down", label: "Import your music", side: side) }
-                    .buttonStyle(PressScale(scale: 0.97))
+                    .buttonStyle(PressScale(scale: DS.pressMedia))
             }
         }
         .padding(.horizontal, DS.inset)
         .padding(.top, 8)
+    }
+
+    /// The covers alone, three to a row with nothing between them (more on a wide page). "New playlist" and the import
+    /// are behind the "+" at the top of the page.
+    private var wallContent: some View {
+        let n = max(3, (gridWidth / 180).rounded(.down))
+        let side = columns(n, gap: 0, edge: 0)
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(side), spacing: 0), count: Int(n)), spacing: 0) {
+            if showsPinned {
+                Button { path.append(.likes) } label: {
+                    LibraryWallTile(title: "Liked Songs", subtitle: likedSubtitle, named: true, side: side) { LikedTile(size: side, radius: 0) }
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
+            }
+            if showsHistory {
+                Button { path.append(.history) } label: {
+                    LibraryWallTile(title: "Recently played", subtitle: "History", named: true, side: side) {
+                        SymbolTile(symbol: "clock.arrow.circlepath", size: side, radius: 0)
+                    }
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
+            }
+            ForEach(entries) { e in
+                Button { open(e) } label: {
+                    LibraryWallTile(title: e.title, subtitle: e.subtitle, named: e.covers.isEmpty, busy: e.playlist?.state == "importing", side: side) {
+                        LibraryArt(covers: e.covers, size: side, radius: 0)
+                    }
+                }.buttonStyle(PressScale(scale: DS.pressMedia))
+                .accessibilityIdentifier("library-entry")
+            }
+        }
     }
 
     /// Under the list: a banner when the playlists can't load, dots while they do, and the empty state.
@@ -364,14 +406,14 @@ struct LibraryPage: View {
                     SymbolTile(symbol: "arrow.down.circle.fill", size: DS.libraryArt)
                 }
             }
-            .buttonStyle(PressScale(scale: 0.98))
+            .buttonStyle(PressScale(scale: DS.pressMedia))
             .accessibilityIdentifier("library-downloads")
             Button { path.append(.activity) } label: {
                 LibraryListRow(title: "Download activity", subtitle: "Jobs sent to your library") {
                     SymbolTile(symbol: "arrow.triangle.2.circlepath", size: DS.libraryArt)
                 }
             }
-            .buttonStyle(PressScale(scale: 0.98))
+            .buttonStyle(PressScale(scale: DS.pressMedia))
             .accessibilityIdentifier("library-activity")
         }
     }
@@ -431,7 +473,8 @@ struct LibraryPage: View {
         go(router.section)
         #if DEBUG
         switch BrowseDemo.argument("-TapedeckLibrary") {
-        case "grid": grid = true
+        case "grid": density = .grid
+        case "wall": density = .wall
         case "songs": filter = .songs
         case "albums": filter = .albums
         case "artists": filter = .artists
@@ -439,7 +482,7 @@ struct LibraryPage: View {
         case "create": creating = true
         case "search": searching = true
         case "alpha": sortName = LibrarySort.alpha.rawValue
-        case "list": grid = false
+        case "list": density = .list
         default: break
         }
         #endif

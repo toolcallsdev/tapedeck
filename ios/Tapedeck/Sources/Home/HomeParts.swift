@@ -124,7 +124,7 @@ struct ShortcutGrid: View {
             .clipShape(RoundedRectangle(cornerRadius: DS.rArt))
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.98))
+        .buttonStyle(PressScale(scale: DS.pressMedia))
         .accessibilityLabel(t.title)
         .keepsStart(of: t)
     }
@@ -186,7 +186,7 @@ struct ShelfCard: View {
             .frame(width: size, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.97))
+        .buttonStyle(PressScale(scale: DS.pressMedia))
         .accessibilityElement(children: .combine)
         .keepsStart(of: track)
     }

@@ -16,6 +16,7 @@ import TapeDeckKit
 struct NPScrubber: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
+    @Environment(\.dynamicTypeSize) private var type
     let duration: Double
     let isPlaying: Bool
     let enabled: Bool
@@ -31,6 +32,7 @@ struct NPScrubber: View {
         let length = max(duration, 1)
         let fill = min(max((dragged ?? shown) / length, 0), 1)
         let active = touching || dragged != nil
+        let format = NowPlayingModel.shared.format(session: session, player: player)?.label
         VStack(spacing: 2) {
             GeometryReader { geo in
                 Capsule().fill(NP.rail)
@@ -52,6 +54,12 @@ struct NPScrubber: View {
             }
             .font(NP.time)
             .foregroundStyle(active ? NP.timeInkActive : NP.timeInk)
+            // Over the row, not in it: the times and everything under them stay where they are when it comes and goes.
+            // At the accessibility text sizes the two times need the whole row.
+            .overlay {
+                if let format, !type.isAccessibilitySize { NPFormatPill(label: format).transition(.opacity) }
+            }
+            .animation(.easeOut(duration: 0.25), value: format)
             .accessibilityHidden(true)
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: active)
@@ -71,6 +79,7 @@ struct NPScrubber: View {
         .accessibilityElement()
         .accessibilityLabel("Position")
         .accessibilityValue("\(clock(position)) of \(clock(duration))")
+        .accessibilityCustomContent(AccessibilityCustomContentKey("Audio format"), format.map { Text(verbatim: $0) })
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: player.seek(to: min(position + 10, length))
@@ -104,10 +113,33 @@ struct NPScrubber: View {
     private static func clamp(_ value: Double, _ length: Double) -> Double { min(max(value, 0), length) }
 }
 
+/// What the song is made of, between the two times: the codec, then its bitrate or sample rate a shade quieter.
+private struct NPFormatPill: View {
+    /// "AAC 128 kbps", "MP3 320/44.1kHz".
+    let label: String
+
+    var body: some View {
+        let parts = label.split(separator: " ", maxSplits: 1)
+        HStack(spacing: 5) {
+            Image(systemName: "waveform").font(.system(size: 10, weight: .semibold))
+            Text(parts.first ?? "").foregroundStyle(NP.pillInk)
+            if parts.count > 1 { Text(parts[1]) }
+        }
+        .font(NP.pill)
+        .foregroundStyle(NP.pillInk2)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 9)
+        .frame(height: NP.pillH)
+        .background(NP.pillFill, in: Capsule())
+    }
+}
+
 // MARK: Transport
 
 /// Previous, Play/Pause and Next: bare white SF Symbols on Apple's 106 pt pitch. The play glyph morphs into pause;
-/// every button shrinks under the finger and gives a tap you can feel. In a book the outer two jump 15 seconds back and 30 on.
+/// every button shrinks under the finger and gives a tap you can feel. In a book the outer two jump back and on by the
+/// seconds chosen in Sound settings.
 struct NPTransport: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
@@ -116,14 +148,16 @@ struct NPTransport: View {
         let now = NowPlayingModel.shared.now(session: session, player: player)
         // Under Repeat All the last song's Next goes back to the first.
         let book = now.track?.book != nil
+        let back = player.soundSettings.audiobookRewindSeconds, on = player.soundSettings.audiobookForwardSeconds
         let canNext = book || !now.upcoming.isEmpty || (player.editableQueue?.repeatMode == .all && now.track != nil)
         HStack(spacing: 0) {
             Button { Haptic.light(); player.previous() } label: {
-                Image(systemName: book ? "gobackward.15" : "backward.fill").font(.system(size: NP.skipSize, weight: .regular))
+                if book { SkipGlyph(way: .back, seconds: back, size: NP.skipSize) }
+                else { Image(systemName: "backward.fill").font(.system(size: NP.skipSize, weight: .regular)) }
             }
             .buttonStyle(NPPress())
             .frame(width: NP.transportGap)
-            .accessibilityLabel(book ? "Back 15 seconds" : "Previous")
+            .accessibilityLabel(book ? SkipGlyph.label(.back, back) : "Previous")
             .accessibilityIdentifier("now-playing-previous")
             Button { Haptic.soft(); player.toggle() } label: {
                 Image(systemName: now.isPlaying ? "pause.fill" : "play.fill")
@@ -135,13 +169,14 @@ struct NPTransport: View {
             .accessibilityLabel(now.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("now-playing-play")
             Button { Haptic.light(); player.next() } label: {
-                Image(systemName: book ? "goforward.30" : "forward.fill").font(.system(size: NP.skipSize, weight: .regular))
+                if book { SkipGlyph(way: .forward, seconds: on, size: NP.skipSize) }
+                else { Image(systemName: "forward.fill").font(.system(size: NP.skipSize, weight: .regular)) }
             }
             .buttonStyle(NPPress())
             .frame(width: NP.transportGap)
             .disabled(!canNext)
             .opacity(canNext ? 1 : 0.35)
-            .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
+            .accessibilityLabel(book ? SkipGlyph.label(.forward, on) : "Next")
             .accessibilityIdentifier("now-playing-next")
         }
         .foregroundStyle(.white)
@@ -149,14 +184,16 @@ struct NPTransport: View {
     }
 }
 
-/// A transport button: a 64 pt target that shrinks to 0.85 on a spring, with a faint round highlight, as Apple's.
+/// A transport button: a 64 pt target that shrinks a little under the finger, with a faint round highlight, as Apple's.
 struct NPPress: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .frame(width: 64, height: 64)
             .background(Circle().fill(Color.white.opacity(configuration.isPressed ? 0.12 : 0)))
-            .scaleEffect(configuration.isPressed ? 0.85 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.65), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? DS.pressChrome : 1)
+            .animation(DS.press, value: configuration.isPressed)
             .contentShape(Circle())
     }
 }
@@ -290,7 +327,7 @@ struct NPBottomRow: View {
                 .frame(width: NP.toggle + 6, height: DS.minTap)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.88))
+        .buttonStyle(PressScale(scale: DS.pressChrome))
         .accessibilityLabel(label)
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier(id)

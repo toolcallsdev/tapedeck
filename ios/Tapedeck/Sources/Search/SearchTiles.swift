@@ -105,7 +105,7 @@ struct BrowseTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: DS.rCard))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.97))
+        .buttonStyle(PressScale(scale: DS.pressMedia))
         .accessibilityLabel(spec.title)
         .accessibilityIdentifier("tile-\(spec.id)")
     }

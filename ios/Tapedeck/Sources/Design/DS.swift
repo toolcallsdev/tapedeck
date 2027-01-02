@@ -76,6 +76,14 @@ enum DS {
     static let sectionGap: CGFloat = 32
     static let minTap: CGFloat = 44
 
+    // MARK: motion. A press starts at once and lands softly: no bounce.
+    /// How far a control (a transport button, a header tool) and a piece of media (a row, a cover) shrink under the finger.
+    static let pressChrome: CGFloat = 0.91
+    static let pressMedia: CGFloat = 0.982
+    static let press = Animation.spring(response: 0.25, dampingFraction: 1)
+    /// Something dragged goes back to its place.
+    static let settle = Animation.spring(response: 0.32, dampingFraction: 0.95)
+
     private static func hex(_ v: UInt32) -> Color {
         Color(.sRGB, red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
     }
@@ -132,7 +140,7 @@ struct HeaderTool: View {
             Image(systemName: symbol).font(.system(size: 22, weight: .regular)).foregroundStyle(DS.text)
                 .frame(width: DS.minTap, height: DS.minTap).contentShape(Rectangle())
         }
-        .buttonStyle(PressScale())
+        .buttonStyle(PressScale(scale: DS.pressChrome))
         .accessibilityLabel(label)
         .accessibilityIdentifier(id ?? label)
     }
@@ -157,7 +165,7 @@ struct AccountAvatar: View {
                 .frame(width: DS.minTap, height: DS.minTap, alignment: .leading)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale())
+        .buttonStyle(PressScale(scale: DS.pressChrome))
         .accessibilityLabel("Account")
         .accessibilityIdentifier("account-menu")
     }
@@ -253,18 +261,24 @@ struct ChipRow<T: Hashable>: View {
 // MARK: - Equaliser (the playing row's three bars, Spotify and Apple Music)
 
 struct EqualizerGlyph: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var playing: Bool
     var color: Color = DS.accent
     var size: CGFloat = 14
 
+    init(playing: Bool, color: Color = DS.accent, size: CGFloat = 14) {
+        self.playing = playing; self.color = color; self.size = size
+    }
+
     var body: some View {
-        // Bars move only while playing; paused, they rest at three heights. A TimelineView at 8 fps keeps this off
+        // Bars move only while playing; paused, or with Reduce Motion on, they rest at three heights. A TimelineView at 8 fps keeps this off
         // the rest of the row: only these three rectangles redraw.
-        TimelineView(.animation(minimumInterval: 1 / 8, paused: !playing)) { ctx in
+        let moving = playing && !reduceMotion
+        TimelineView(.animation(minimumInterval: 1 / 8, paused: !moving)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             HStack(alignment: .bottom, spacing: size * 0.12) {
                 ForEach(0..<3, id: \.self) { i in
-                    let phase = playing ? (sin(t * (5 + Double(i) * 1.7) + Double(i)) + 1) / 2 : [0.5, 0.8, 0.35][i]
+                    let phase = moving ? (sin(t * (5 + Double(i) * 1.7) + Double(i)) + 1) / 2 : [0.5, 0.8, 0.35][i]
                     RoundedRectangle(cornerRadius: 1)
                         .fill(color)
                         .frame(width: size * 0.22, height: max(size * 0.2, size * phase))
@@ -345,14 +359,19 @@ struct OutlinePill: View {
     }
 }
 
-/// Every tappable surface: shrinks a little and dims while pressed (both reference apps do this, on a spring).
+/// Every tappable surface: shrinks a little and dims while pressed (both reference apps do this). With Reduce Motion on
+/// it only dims.
 struct PressScale: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var scale: CGFloat = 0.96
+
+    init(scale: CGFloat = 0.96) { self.scale = scale }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? 0.7 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .animation(DS.press, value: configuration.isPressed)
     }
 }
 

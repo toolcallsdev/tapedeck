@@ -14,6 +14,7 @@ artist -TapedeckDemo -TapedeckOpen Search -TapedeckPush artist
 playlist -TapedeckDemo -TapedeckOpen Search -TapedeckPush playlist
 library -TapedeckDemo -TapedeckOpen Library
 library-grid -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary grid
+library-wall -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary wall
 library-albums -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary albums
 library-songs -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary songs
 library-downloaded -TapedeckDemo -TapedeckOpen Library -TapedeckLibrary downloaded
@@ -27,6 +28,8 @@ profile-lists -TapedeckDemo -TapedeckOpen Profile -TapedeckScrollTo playlists
 profile-pair -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms unpaired
 profile-listening -TapedeckDemo -TapedeckOpen Profile -TapedeckBackrooms listening
 history -TapedeckDemo -TapedeckOpen History
+sound -TapedeckDemo -TapedeckOpen Sound
+equalizer -TapedeckDemo -TapedeckOpen Equalizer
 privacy -TapedeckDemo -TapedeckOpen Privacy
 privacy-rules -TapedeckDemo -TapedeckOpen Privacy -TapedeckScrollTo rules
 system -TapedeckDemo -TapedeckOpen System

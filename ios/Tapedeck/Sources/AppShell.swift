@@ -12,7 +12,9 @@ final class Router {
     /// Names `-TapedeckOpen` takes; Your Library maps each to its place (Liked Songs and history push, Playlists is a chip).
     enum Section: String { case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity" }
     /// The pages of the account sheet (the avatar at the top left of every tab opens it, as Spotify's).
-    enum Account: String, CaseIterable, Hashable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
+    enum Account: String, CaseIterable, Hashable {
+        case profile = "Profile", sound = "Sound", equalizer = "Equalizer", privacy = "Privacy", downloads = "Downloads", system = "System"
+    }
 
     var tab = Tab.discover
     var section = Section.library
@@ -103,9 +105,9 @@ struct AppShell: View {
             guard DebugLaunch.has("-TapedeckPlaying"), player.current == nil, let client = session.client else { return }
             // `-TapedeckPlaying album` plays the recorded album from its second song, so its page shows a playing row.
             if DebugLaunch.value("-TapedeckPlaying") == "album", let album: Album = try? BrowseDemo.fixture("album.json") {
-                player.play(album.tracks, at: min(1, album.tracks.count - 1), client: client)
+                player.play(album.tracks, at: min(1, album.tracks.count - 1), client: client, context: album.title)
             } else if let songs = session.demoFeed?.shelves.first?.items.filter({ ShelfQueue.playable($0) }), !songs.isEmpty {
-                player.play(songs, at: 0, client: client)
+                player.play(songs, at: 0, client: client, context: session.demoFeed?.shelves.first?.title)
             }
         }
         #endif
@@ -298,11 +300,14 @@ struct MiniCapsule: View {
     @Environment(\.nowPlayingZoom) private var zoom
     @Environment(Player.self) private var player
     @Environment(Router.self) private var router
+    /// How far the cover and title lean with a sideways swipe.
+    @State private var pull: CGFloat = 0
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Th.rCapsule)
         let artists = player.line
         let book = player.current?.book != nil
+        let on = player.soundSettings.audiobookForwardSeconds
         HStack(spacing: Th.pCapsuleItemGap) {
             Button { router.nowPlayingOpen = true } label: {
                 HStack(spacing: Th.pCapsuleTextGap) {
@@ -316,9 +321,10 @@ struct MiniCapsule: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: .infinity)
+                .miniLean(pull)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PressFade())
+            .buttonStyle(PressScale(scale: DS.pressMedia))
             .accessibilityElement(children: .combine)
             .accessibilityHint("Opens Now Playing")
             .accessibilityIdentifier("capsule")
@@ -337,7 +343,7 @@ struct MiniCapsule: View {
             Button { player.next() } label: {
                 Group {
                     if book {
-                        Image(systemName: "goforward.30").font(.system(size: Th.iconCapsule390 - 2)).foregroundStyle(Th.text)
+                        SkipGlyph(way: .forward, seconds: on, size: Th.iconCapsule390 - 2).foregroundStyle(Th.text)
                     } else {
                         Glyph(icon: .skipForward, size: Th.iconCapsule390)
                     }
@@ -345,8 +351,8 @@ struct MiniCapsule: View {
                     .frame(width: Th.minTap, height: Th.minTap)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(PressFade())
-            .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
+            .buttonStyle(PressScale(scale: DS.pressChrome))
+            .accessibilityLabel(book ? SkipGlyph.label(.forward, on) : "Next")
             .accessibilityIdentifier("capsule-next")
         }
         .padding(.leading, Th.pCapsulePadL)
@@ -368,6 +374,8 @@ struct MiniCapsule: View {
         }
         .clipShape(shape)
         .glass(shape)
+        .contentShape(shape)
+        .miniSwipe(pull: $pull)
     }
 
     /// The space between the line and the border: half of what is left under the cover once the line is in.
@@ -393,8 +401,8 @@ struct RoundPlay: ButtonStyle {
 
 // MARK: the account sheet
 
-/// Spotify's account drawer, as a sheet: who is signed in and the server, then Profile, Privacy, Downloads, System and
-/// Sign out. Each page pushes inside the sheet with an inline title.
+/// Spotify's account drawer, as a sheet: who is signed in and the server, then Profile, Sound, Privacy, Downloads, System
+/// and Sign out. Each page pushes inside the sheet with an inline title.
 struct AccountSheet: View {
     @Environment(Session.self) private var session
     @Environment(Router.self) private var router
@@ -421,6 +429,7 @@ struct AccountSheet: View {
                     .accessibilityIdentifier("profile")
                 }
                 Section {
+                    row("slider.horizontal.3", "Sound", .sound)
                     row("lock.shield", "Privacy", .privacy)
                     row("arrow.down.circle", "Downloads", .downloads)
                     row("externaldrive", "System", .system)
@@ -450,6 +459,8 @@ struct AccountSheet: View {
                 Group {
                     switch page {
                     case .profile: ProfilePage()
+                    case .sound: SoundSettingsPage()
+                    case .equalizer: EqualizerPage()
                     case .privacy: PrivacyPage()
                     case .downloads: DownloadsPage()
                     case .system: SystemPage()

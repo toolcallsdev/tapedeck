@@ -22,7 +22,7 @@ private struct BookBody: View {
         let open = player.current?.book?.id == book.id
         DetailHero(covers: [book.cover].compactMap { $0 }, topInset: top, byline: book.author, meta: facts) { DetailTitle(text: book.title) }
         BookPlayPill(playing: open && player.isPlaying, enabled: !book.files.isEmpty) {
-            if open { player.toggle() } else { player.playBook(book.id, session: session) }
+            if open { player.toggle() } else { player.playBook(book.id, session: session, context: book.title) }
         }
         if book.chapters.count > 1 {
             DetailSectionHead(title: "Chapters").padding(.top, 14).padding(.bottom, 4)
@@ -65,7 +65,7 @@ private struct PodcastBody: View {
         DetailHero(covers: [show.cover].compactMap { $0 }, topInset: top, byline: show.author,
                    meta: "Podcast \u{00B7} \(PlayedWhen.plural(show.episodes.count, "episode"))") { DetailTitle(text: show.title) }
         BookPlayPill(playing: open && player.isPlaying, enabled: show.next != nil) {
-            if open { player.toggle() } else if let next = show.next { player.playBook(next.id, session: session) }
+            if open { player.toggle() } else if let next = show.next { player.playBook(next.id, session: session, context: show.title) }
         }
         if show.episodes.isEmpty {
             DSEmpty(symbol: "dot.radiowaves.left.and.right", title: "No episodes yet",
@@ -76,7 +76,7 @@ private struct PodcastBody: View {
             let current = player.current?.book?.id == e.id
             BookRow(lead: e.place == nil ? "\u{2022}" : "", title: e.title, sub: Self.line(e), length: BookText.hours(e.duration), current: current) {
                 Haptic.light()
-                if current { player.toggle() } else { player.playBook(e.id, session: session) }
+                if current { player.toggle() } else { player.playBook(e.id, session: session, context: show.title) }
             }
             .accessibilityIdentifier("episode")
             .padding(.leading, 14).padding(.trailing, DS.inset)

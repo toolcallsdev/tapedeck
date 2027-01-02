@@ -147,7 +147,7 @@ struct LibrarySongRow<Trailing: View>: View {
                 .frame(minHeight: DS.rowPitch)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PressScale(scale: 0.99))
+            .buttonStyle(PressScale(scale: DS.pressMedia))
             trailing
         }
         .padding(.leading, DS.inset)

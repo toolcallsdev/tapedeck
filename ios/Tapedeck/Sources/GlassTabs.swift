@@ -73,7 +73,7 @@ struct BottomScrim: View {
 }
 
 /// The mini player in the tab bar's accessory (Apple Music's floating capsule). The system draws its glass.
-/// Expanded: cover, title over artist, play or pause, next (in a book: 30 seconds on). Inline beside the shrunk bar: cover, title, play or pause.
+/// Expanded: cover, title over artist, play or pause, next (in a book: on by the seconds chosen in Sound settings). Inline beside the shrunk bar: cover, title, play or pause.
 /// A tap opens Now Playing, which zooms out of the cover; a sideways swipe skips, as Selfstream's mini player does.
 @available(iOS 26.1, *)
 private struct AccessoryPlayer: View {
@@ -81,11 +81,14 @@ private struct AccessoryPlayer: View {
     @Environment(Router.self) private var router
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     @Environment(\.nowPlayingZoom) private var zoom
+    /// How far the cover and title lean with a sideways swipe.
+    @State private var pull: CGFloat = 0
 
     var body: some View {
         let inline = placement == .inline
         let artists = player.line
         let book = player.current?.book != nil
+        let on = player.soundSettings.audiobookForwardSeconds
         HStack(spacing: 10) {
             Button { Haptic.light(); router.nowPlayingOpen = true } label: {
                 HStack(spacing: 10) {
@@ -99,9 +102,10 @@ private struct AccessoryPlayer: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .miniLean(pull)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScale(scale: DS.pressMedia))
             .accessibilityElement(children: .combine)
             .accessibilityHint("Opens Now Playing")
             .accessibilityIdentifier("capsule")
@@ -112,30 +116,27 @@ private struct AccessoryPlayer: View {
                     .frame(width: 40, height: DS.minTap)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(PressScale(scale: 0.85))
+            .buttonStyle(PressScale(scale: DS.pressChrome))
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
             .accessibilityIdentifier("capsule-toggle")
             if !inline {
                 Button { Haptic.light(); player.next() } label: {
-                    Image(systemName: book ? "goforward.30" : "forward.fill")
-                        .font(.system(size: 18, weight: .semibold))
+                    Group {
+                        if book { SkipGlyph(way: .forward, seconds: on, size: 18, weight: .semibold) }
+                        else { Image(systemName: "forward.fill").font(.system(size: 18, weight: .semibold)) }
+                    }
                         .foregroundStyle(book || player.hasNext ? DS.text : DS.text3)
                         .frame(width: 40, height: DS.minTap)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(PressScale(scale: 0.85))
-                .accessibilityLabel(book ? "Forward 30 seconds" : "Next")
+                .buttonStyle(PressScale(scale: DS.pressChrome))
+                .accessibilityLabel(book ? SkipGlyph.label(.forward, on) : "Next")
                 .accessibilityIdentifier("capsule-next")
             }
         }
         .padding(.leading, 10)
         .padding(.trailing, 4)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24).onEnded { g in
-                guard abs(g.translation.width) > 60, abs(g.translation.width) > abs(g.translation.height) * 1.5 else { return }
-                Haptic.light()
-                if g.translation.width < 0 { player.next() } else { player.previous() }
-            }
-        )
+        .contentShape(Rectangle())
+        .miniSwipe(pull: $pull)
     }
 }

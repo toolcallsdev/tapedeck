@@ -167,7 +167,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let items = CarLists.queue(count: tracks.count, index: index, limit: CPListTemplate.maximumItemCount).map { i in
             row(tracks[i]) { [weak self] in
                 guard let self, let player = self.player, let client = player.client ?? self.session?.client else { return }
-                if i != index { player.play(tracks, at: i, client: client) }
+                if i != index { player.play(tracks, at: i, client: client, context: player.queueContextTitle) }
                 self.showNowPlaying()
             }
         }

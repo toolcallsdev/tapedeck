@@ -35,6 +35,11 @@ enum NP {
     static let railFillActive = Color.white
     static let timeInk = Color.white.opacity(0.5)
     static let timeInkActive = Color.white.opacity(0.85)
+    /// The format pill between the two times.
+    static let pillH: CGFloat = 22
+    static let pillFill = Color.white.opacity(0.12)
+    static let pillInk = Color.white.opacity(0.85)
+    static let pillInk2 = Color.white.opacity(0.6)
     /// Centres of Previous, Play and Next are this far apart.
     static let transportGap: CGFloat = 106
     static let skipSize: CGFloat = 30
@@ -58,6 +63,9 @@ enum NP {
     static let rowArt: CGFloat = 48
     static let rowRadius: CGFloat = 5
     static let handleInk = Color.white.opacity(0.4)
+    /// The playing song's row, and the shade on its cover that the moving bars sit on.
+    static let rowOn = Color.white.opacity(0.10)
+    static let artShade = Color.black.opacity(0.5)
     static let fade: CGFloat = 40
 
     // MARK: lyrics
@@ -75,6 +83,9 @@ enum NP {
     static let headTitle = DS.font(17, .semibold, relativeTo: .headline)
     static let headArtist = DS.font(17, .regular, relativeTo: .headline)
     static let time = DS.font(13, .medium, relativeTo: .footnote).monospacedDigit()
+    static let pill = DS.font(11, .medium, relativeTo: .caption2).monospacedDigit()
+    /// "Playing from ...", above the cover.
+    static let context = DS.font(13, .medium, relativeTo: .footnote)
     static let route = DS.font(13, .semibold, relativeTo: .footnote)
     static let section = DS.font(20, .bold, relativeTo: .title3)
     static let rowTitle = DS.font(17, .regular, relativeTo: .body)

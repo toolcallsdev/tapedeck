@@ -108,18 +108,18 @@ final class BrowseActions {
 
     func open(_ page: Track.Page) { self.page = page }
 
-    /// Plays `tracks[index]` at once, with the rest of the list after it.
-    func play(_ tracks: [Track], at index: Int, session: Session, player: Player) {
+    /// Plays `tracks[index]` at once, with the rest of the list after it. `context` names the list on Now Playing.
+    func play(_ tracks: [Track], at index: Int, session: Session, player: Player, context: String? = nil) {
         guard let client = session.client else { return }
-        player.play(tracks, at: index, client: client)
+        player.play(tracks, at: index, client: client, context: context)
     }
 
     /// "Play next" / "Add to queue" for a whole album or playlist. With nothing playing, it just plays them.
-    func enqueue(_ tracks: [Track], next: Bool, session: Session, player: Player) {
+    func enqueue(_ tracks: [Track], next: Bool, session: Session, player: Player, context: String? = nil) {
         guard let client = session.client else { return }
         let list = tracks.filter(QueueController.playable)
         guard !list.isEmpty else { return }
-        if player.current == nil { player.play(list, at: 0, client: client); return }
+        if player.current == nil { player.play(list, at: 0, client: client, context: context); return }
         for t in (next ? list.reversed() : list) { player.enqueue(t, next: next, client: client) }
     }
 

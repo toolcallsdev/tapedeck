@@ -12,9 +12,32 @@ enum LibrarySort: String, CaseIterable {
     case recents = "Recents", added = "Recently added", alpha = "Alphabetical", artist = "Artist"
 }
 
+/// How Your Library is laid out. The button in the sort row goes through them in this order.
+enum LibraryDensity: String, CaseIterable {
+    /// Rows; two columns of covers with their names; three columns of covers alone, edge to edge.
+    case list, grid, wall
+
+    static let key = "library.density"
+
+    /// What the list-or-grid switch before this was set to, for someone who has not used the new button yet.
+    static func old(_ d: UserDefaults = .standard) -> LibraryDensity { d.bool(forKey: "library.grid") ? .grid : .list }
+
+    var next: LibraryDensity {
+        switch self { case .list: .grid; case .grid: .wall; case .wall: .list }
+    }
+    var symbol: String {
+        switch self { case .list: "list.bullet"; case .grid: "square.grid.2x2"; case .wall: "square.grid.3x3.fill" }
+    }
+    var name: String {
+        switch self { case .list: "list"; case .grid: "grid"; case .wall: "cover wall" }
+    }
+}
+
 /// Where a tap in Your Library goes inside its own navigation stack.
 enum LibraryRoute: Hashable {
     case likes, history, activity, downloads
+    /// A smart mix, by its id.
+    case mix(String)
     case page(Track.Page)
 }
 
@@ -60,6 +83,7 @@ final class LibraryStore {
     private(set) var failure: ClientError?
     private(set) var albums: [LibraryEntry] = []
     private(set) var artists: [LibraryEntry] = []
+    private(set) var mixes: [SmartMix] = []
     /// The first covers of each playlist, for its collage.
     private(set) var playlistCovers: [String: [String]] = [:]
     private var coverCount: [String: Int] = [:]
@@ -70,15 +94,24 @@ final class LibraryStore {
             songs = LibraryDemo.library
             likes = LibraryDemo.likes(demoFeed)
             derive()
+            mix(demoFeed.map(ProfileDemo.history) ?? [])
             return
         }
         #endif
         guard let client else { return }
+        // Asked for beside the songs: without an answer there is no "Most played", and the rest is as it was.
+        async let played = try? client.history()
         var firstError: ClientError?
         do { songs = try await client.library() } catch ClientError.unauthorized { signedOut(); return } catch { firstError = libraryError(error) }
         do { likes = try await client.likes() } catch ClientError.unauthorized { signedOut(); return } catch { firstError = firstError ?? libraryError(error) }
         failure = songs == nil ? firstError : nil   // the songs were asked for first
         derive()
+        mix(await played ?? [])
+    }
+
+    /// The smart mixes. The history also holds a line for a song's end, a skip and a like: only its plays count.
+    private func mix(_ history: [HistoryEntry]) {
+        mixes = SmartMix.build(likes: likes ?? [], history: history.filter { $0.event == "play" }.map(\.track), library: songs ?? [])
     }
 
     /// Reads each playlist's first songs once (again when its song count changes), for the collage on its tile.

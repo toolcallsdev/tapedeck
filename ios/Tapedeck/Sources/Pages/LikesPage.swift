@@ -133,7 +133,7 @@ struct LikesPage: View {
 
     private func play(_ list: [Track], at i: Int) {
         guard let client = session.client, !list.isEmpty else { return }
-        player.play(list, at: i, client: client)
+        player.play(list, at: i, client: client, context: "Liked Songs")
     }
 
     private func load() async {

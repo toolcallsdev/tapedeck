@@ -3,7 +3,7 @@ import SwiftUI
 // Settings parts in Apple's inset-grouped style (the Settings app, Apple Music's settings): a small grey header, a
 // rounded group of rows, a grey footer that explains the setting in one plain sentence. Rows are 17 pt SF Pro with an
 // SF Symbol in a tinted rounded square; switches are the system's, tinted mint; destructive actions are red text rows
-// that ask first. Used by Privacy, System and the agent permissions.
+// that ask first. Used by Privacy, Sound, System and the agent permissions.
 
 extension View {
     /// Makes the tap target larger than the drawn control by `x` and `y` on each side, without moving anything.
@@ -110,6 +110,83 @@ extension SettingsRow where Control == EmptyView {
     /// A row with nothing on the right.
     init(symbol: String, title: String, line: String? = nil) {
         self.init(symbol: symbol, title: title, line: line) { EmptyView() }
+    }
+}
+
+/// A row with a switch. VoiceOver reads the row and its switch as one control.
+struct SettingsSwitch: View {
+    let symbol: String
+    let title: String
+    var line: String? = nil
+    @Binding var isOn: Bool
+    let id: String
+
+    var body: some View {
+        SettingsRow(symbol: symbol, title: title, line: line) {
+            Toggle(title, isOn: $isOn).labelsHidden().tint(DS.accent)
+                .accessibilityHint(line ?? "")
+                .accessibilityIdentifier(id)
+        }
+        .onChange(of: isOn) { _, _ in Haptic.selection() }
+    }
+}
+
+/// A row with its value on the right and a slider under it, in line with the title.
+struct SettingsSlider: View {
+    let symbol: String
+    let title: String
+    let value: String
+    /// The value in words, for VoiceOver.
+    let spoken: String
+    @Binding var amount: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    let id: String
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SettingsRow(symbol: symbol, title: title) { SettingsValue(value).monospacedDigit() }
+                .accessibilityHidden(true)   // the slider says both
+            Slider(value: $amount, in: range, step: step) { Text(title) }
+                .tint(DS.accent)
+                .padding(.leading, DS.inset + SettingsMetrics.tile + 12)
+                .padding(.trailing, DS.inset)
+                .padding(.bottom, 10)
+                .accessibilityValue(spoken)
+                .accessibilityIdentifier(id)
+        }
+        .onChange(of: amount) { _, _ in Haptic.selection() }
+    }
+}
+
+/// A row with a menu of choices: the chosen one and the up-down arrows on the right, as Apple's Settings draws it.
+struct SettingsChoice: View {
+    let symbol: String
+    let title: String
+    let options: [Int]
+    let label: (Int) -> String
+    let spoken: (Int) -> String
+    @Binding var selection: Int
+    let id: String
+
+    var body: some View {
+        SettingsRow(symbol: symbol, title: title) {
+            Menu {
+                Picker(title, selection: $selection) { ForEach(options, id: \.self) { Text(label($0)).tag($0) } }
+            } label: {
+                HStack(spacing: 6) {
+                    SettingsValue(label(selection))
+                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(DS.text3)
+                }
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
+                .tapReach(x: 12, y: 8)
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue(spoken(selection))
+            .accessibilityIdentifier(id)
+        }
+        .onChange(of: selection) { _, _ in Haptic.selection() }
     }
 }
 

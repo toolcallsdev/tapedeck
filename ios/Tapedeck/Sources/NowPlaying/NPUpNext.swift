@@ -147,7 +147,7 @@ struct NPUpNext: View {
                             .padding(.horizontal, NP.inset).padding(.top, 16).padding(.bottom, 4)
                             .accessibilityAddTraits(.isHeader)
                         NPQueueRow(track: track, playing: true, isPlaying: now.isPlaying)
-                            .padding(.leading, NP.inset).padding(.trailing, NP.inset - 8).frame(height: NP.rowH)
+                            .padding(.leading, NP.inset - 8).padding(.trailing, NP.inset - 16)
                     }
                 }
                 if now.track?.book == nil || !entries.isEmpty { VStack(alignment: .leading, spacing: 2) {
@@ -226,20 +226,31 @@ struct NPQueueEntry: Identifiable {
 /// A queue row: 48 pt cover, title over artist, and the handle that says it can be dragged.
 private struct NPQueueRow: View {
     let track: Track
-    /// The song that plays now: no handle, a mint equaliser and title.
+    /// The song that plays now: a light surface under it, the bars moving on its cover, a mint title, and its length
+    /// where the others have a handle.
     var playing = false
     var isPlaying = false
 
     var body: some View {
         HStack(spacing: 12) {
             Cover(url: track.cover, px: 144, size: NP.rowArt, radius: NP.rowRadius)
+                .overlay {
+                    if playing {
+                        RoundedRectangle(cornerRadius: NP.rowRadius).fill(NP.artShade)
+                            .overlay { EqualizerGlyph(playing: isPlaying, size: 20) }
+                    }
+                }
             VStack(alignment: .leading, spacing: 1) {
-                Text(track.title).font(NP.rowTitle).foregroundStyle(playing ? DS.accent : .white).lineLimit(1)
+                Text(track.title).font(playing ? NP.headTitle : NP.rowTitle).foregroundStyle(playing ? DS.accent : .white).lineLimit(1)
                 Text(track.rowSubtitle).font(NP.rowArtist).foregroundStyle(NP.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if playing {
-                EqualizerGlyph(playing: isPlaying, size: 14).frame(width: 30, height: DS.minTap)
+                if track.book == nil, let length = track.duration, length > 0 {
+                    Text(NowPlayingPage.clock(Double(length))).font(NP.time).foregroundStyle(NP.secondary)
+                        .padding(.trailing, 6)
+                        .accessibilityLabel(Text(Duration.seconds(length), format: .units(allowed: [.hours, .minutes, .seconds], width: .wide)))
+                }
             } else {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 17, weight: .regular))
@@ -248,6 +259,9 @@ private struct NPQueueRow: View {
                     .accessibilityHidden(true)
             }
         }
+        .padding(playing ? 8 : 0)
+        .background { if playing { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(NP.rowOn) } }
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(playing ? .isSelected : [])
     }
 }

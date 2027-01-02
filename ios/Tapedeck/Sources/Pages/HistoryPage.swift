@@ -122,7 +122,7 @@ struct HistoryPage: View {
             .frame(minHeight: DS.rowPitch)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressScale(scale: 0.99))
+        .buttonStyle(PressScale(scale: DS.pressMedia))
         .accessibilityElement(children: .combine)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) { remove(e) } label: { Text("Remove") }
@@ -144,7 +144,7 @@ struct HistoryPage: View {
 
     private func play(_ e: HistoryEntry) {
         guard let client = session.client, ShelfQueue.playable(e.track) else { return }
-        player.play([e.track], at: 0, client: client)
+        player.play([e.track], at: 0, client: client, context: "Recently played")
     }
 
     // MARK: the server

@@ -88,6 +88,23 @@ final class NowPlayingModel {
         return player.time
     }
 
+    /// The sound's codec and bitrate, once the player knows them. Demo mode streams nothing, so it gets a typical one.
+    func format(session: Session, player: Player) -> StreamFormatInfo? {
+        #if DEBUG
+        if player.streamFormat == nil, session.demoFeed != nil { return StreamFormatInfo(codec: "aac", bitrateKbps: 128) }
+        #endif
+        return player.streamFormat
+    }
+
+    /// Where the playing song came from: an album, a playlist, a shelf. A song Autoplay added came from none of them.
+    func source(session: Session, player: Player) -> String? {
+        #if DEBUG
+        if player.current == nil, let shelf = session.demoFeed?.shelves.first { return shelf.title }
+        #endif
+        if let id = player.current?.videoId, player.editableQueue?.state.isAuto(id) == true { return nil }
+        return player.queueContextTitle
+    }
+
     /// The page appeared, or its song changed: tint the window from the cover and ask for the lyrics.
     func show(_ track: Track?, session: Session, player: Player) {
         self.session = session

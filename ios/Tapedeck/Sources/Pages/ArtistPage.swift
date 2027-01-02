@@ -72,6 +72,7 @@ private struct ArtistBody: View {
                 }
                 Button("Play next") { actions.enqueue(artist.songs, next: true, session: session, player: player) }
                 Button("Add to queue") { actions.enqueue(artist.songs, next: false, session: session, player: player) }
+                ArtistBlockItem(name: artist.name)
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 22, weight: .bold)).foregroundStyle(DS.text2)
                     .frame(width: 44, height: 44).contentShape(Rectangle())

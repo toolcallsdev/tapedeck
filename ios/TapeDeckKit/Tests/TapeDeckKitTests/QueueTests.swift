@@ -40,6 +40,21 @@ final class QueueTests: XCTestCase {
         XCTAssertNotEqual(Array(ids(q).dropFirst(3)), ["d", "e", "f", "g", "h"])
     }
 
+    /// "Start with a song": its radio goes behind what the listener queued and before Autoplay's picks, each song once.
+    func testARadioFollowsTheSongBeforeAutoplaysPicks() throws {
+        var q = Queue()
+        let fx = q.playList([song("a")], start: 0, position: 0)
+        let g = try XCTUnwrap(fetchGen(fx + q.onProgress(position: 1, duration: 200)))
+        _ = q.autoplayArrived(generation: g, tracks: [song("x"), song("y")])
+        _ = q.enqueue(song("mine"), next: false, position: 0)
+        q.follow(with: [song("a"), song("r1"), song("x"), song("r1"), Track(title: "No id"), Track(title: "Album", videoId: "z", kind: .album), song("r2")])
+        XCTAssertEqual(ids(q), ["a", "mine", "r1", "r2", "x", "y"])
+        XCTAssertEqual(q.current?.videoId, "a")
+        var empty = Queue()
+        empty.follow(with: [song("r1")])
+        XCTAssertTrue(empty.tracks.isEmpty, "a radio alone starts nothing")
+    }
+
     func testPlayNextMovesInsteadOfDuplicating() {
         var q = Queue()
         _ = q.playList(["a", "b", "c", "d", "e"].map(song), start: 0, position: 0)

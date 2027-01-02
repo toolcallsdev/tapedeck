@@ -19,14 +19,20 @@ struct DiscoverView: View {
     /// The shelf whose "Show all" page is open.
     @State private var allShelf: String?
     @State private var more: MoreTarget?
+    /// The Flows page is pushed; the Bridge sheet is up.
+    @State private var flowsOpen = false
+    @State private var bridging = false
+    @State private var launched = false
+    @Environment(Player.self) private var player
 
     var body: some View {
         // The feed on screen, else the one saved last time (read once, then kept in memory).
         let current = feedClears == session.clears ? feed : nil
         let shown = (current ?? session.demoFeed ?? HomeFeedCache.cached(session))?.without(Set(session.turnedDown.keys))
+            .without(where: TasteStore.shared.hides)
         // The person looks at Home: the app is open, on this tab, without a "Show all" page over it (a new feed may not have
         // its shelf). Coming back to the app is not an appearance, nor is coming back to this tab under the dock.
-        let showing = phase != .background && router.tab == .discover && allShelf == nil
+        let showing = phase != .background && router.tab == .discover && allShelf == nil && !flowsOpen
         NavigationStack {
             GeometryReader { geo in
                 ScrollView {
@@ -56,7 +62,10 @@ struct DiscoverView: View {
                     ShelfGridPage(shelf: shelf, actions: actions)
                 }
             }
+            .navigationDestination(isPresented: $flowsOpen) { FlowsPage() }
             .sheet(item: $more) { SongSheet(track: $0.track) }
+            .sheet(isPresented: $bridging) { BridgeSheet() }
+            .onAppear { launch() }
         }
         .tint(DS.text)
         .task(id: showing ? session.clears : -1) { if showing { await load(refresh: false) } }
@@ -73,6 +82,12 @@ struct DiscoverView: View {
             if !picks.isEmpty {
                 ShortcutGrid(picks: picks).padding(.top, 4).padding(.bottom, 16)
             }
+            if chip == .all || chip == .songs, !feed.startWithSong.isEmpty {
+                StartWithSongStrip(songs: feed.startWithSong).padding(.bottom, 16)
+            }
+            if chip == .all, session.has(.flows) || session.has(.songBridge) {
+                MixTiles(flows: { flowsOpen = true }, bridge: { bridging = true }).padding(.bottom, 24)
+            }
             if shelves.isEmpty {
                 DSEmpty(symbol: "music.note.list", title: "Nothing here yet", message: "Nothing in your feed matches this filter.")
                     .padding(.top, 48)
@@ -84,6 +99,20 @@ struct DiscoverView: View {
             // Room for the tab bar and the mini player.
             Color.clear.frame(height: 24)
         }
+    }
+
+    /// Debug builds: `-TapedeckAurral <screen>` opens Flows or the Bridge sheet, for CI's screenshots.
+    private func launch() {
+        #if DEBUG
+        guard !launched, let feed = session.demoFeed, let screen = DebugLaunch.value("-TapedeckAurral") else { return }
+        launched = true
+        let song = AurralDemo.songs(feed).first
+        switch screen {
+        case "song": more = song.map { MoreTarget(track: $0) }
+        case "undo": TasteStore.shared.block(artist: song?.artists.first ?? "", player: player)
+        default: if screen.hasPrefix("flow") { flowsOpen = true } else if screen.hasPrefix("bridge") { bridging = true }
+        }
+        #endif
     }
 
     /// Loads the feed. A feed loaded a moment ago is kept unless this is a pull to refresh.

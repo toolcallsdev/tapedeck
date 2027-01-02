@@ -11,6 +11,8 @@ struct DetailTrackRow: View {
     let track: Track
     let lead: Lead
     var sub: String? = nil
+    /// A third line: why the song is here (a Flow's songs).
+    var note: String? = nil
     var here: Track.Page? = nil
     let play: () -> Void
 
@@ -26,7 +28,11 @@ struct DetailTrackRow: View {
                             Text(track.title).font(titleFont).foregroundStyle(current ? DS.accent : DS.text).lineLimit(1)
                         }
                         if let sub, !sub.isEmpty { Text(sub).font(DS.rowSubtitle).foregroundStyle(DS.text2).lineLimit(1) }
+                        if let note, !note.isEmpty {
+                            Text(note).font(DS.small).foregroundStyle(DS.accent.opacity(0.85)).lineLimit(1)
+                        }
                     }
+                    .padding(.vertical, note == nil ? 0 : 8)
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, leadPad)
@@ -108,6 +114,7 @@ struct BrowseMenuItems: View {
         if let radio { Button("Start radio") { actions.radio(from: radio, session: session, player: player) } }
         if let album { Button("Go to album") { actions.open(album) } }
         if let artist { Button("Go to artist") { actions.open(artist) } }
+        TasteMenuItems(track: track)
         if let link = track.songLink { Button("Copy link") { UIPasteboard.general.string = link } }
     }
 }

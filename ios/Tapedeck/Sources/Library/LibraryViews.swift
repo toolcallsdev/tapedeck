@@ -148,6 +148,8 @@ struct LibraryCreateSheet: View {
     let newPlaylist: () -> Void
     let importLink: () -> Void
     let bring: () -> Void
+    /// nil on a server without it.
+    var bridge: (() -> Void)? = nil
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -161,6 +163,7 @@ struct LibraryCreateSheet: View {
                 row("music.note.list", "New playlist", "Make a playlist and add songs", "create-playlist", newPlaylist)
                 row("link", "Import from a link", "Bring in a playlist or album", "create-import-link", importLink)
                 row("square.and.arrow.down", "Bring your library", "Import music from another service", "create-bring", bring)
+                if let bridge { row(BridgeSheet.symbol, "Bridge two songs", "A mix that leads from one song to another", "create-bridge", bridge) }
             }
             .padding(.vertical, 8)
             .background(DS.elevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

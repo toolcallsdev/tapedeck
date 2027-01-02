@@ -149,40 +149,10 @@ final class NowPlayingModel {
         return session.demoFeed != nil ? URL(string: cover) : session.client?.coverURL(cover, px: Self.coverPx)
     }
 
-    /// The cover scaled to 12 x 12, averaged in 4 x 4 blocks into a 3 x 3 grid that keeps each colour where it sits
-    /// on the cover, then desaturated by a fifth and darkened to Apple Music's 20-45 % brightness, the bottom row
-    /// darker still so the controls read.
+    /// The cover scaled to 12 x 12 and averaged into a 3 x 3 grid that keeps each colour where it sits on the cover, each
+    /// dark enough that the titles, times and controls keep their contrast on it (`ArtworkTint`).
     nonisolated private static func palette(of image: CGImage) -> [Color]? {
-        let side = 12
-        var bytes = [UInt8](repeating: 0, count: side * side * 4)
-        let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
-                                          bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
-            context.interpolationQuality = .medium
-            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-            return true
-        }
-        guard drawn else { return nil }
-        var colors: [Color] = []
-        for gy in 0..<3 {
-            for gx in 0..<3 {
-                var r = 0.0, g = 0.0, b = 0.0
-                for y in gy * 4..<gy * 4 + 4 {
-                    for x in gx * 4..<gx * 4 + 4 {
-                        let i = (y * side + x) * 4
-                        r += Double(bytes[i]); g += Double(bytes[i + 1]); b += Double(bytes[i + 2])
-                    }
-                }
-                let ui = UIColor(red: r / 4080, green: g / 4080, blue: b / 4080, alpha: 1)
-                var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0, a: CGFloat = 0
-                ui.getHue(&h, saturation: &s, brightness: &v, alpha: &a)
-                let floor = gy == 2 ? 0.14 : 0.2
-                let span = gy == 2 ? 0.2 : 0.26
-                colors.append(Color(hue: h, saturation: s * 0.8, brightness: floor + span * v))
-            }
-        }
-        return colors
+        CoverPixels.sample(image, side: 12).flatMap { ArtworkTint.nowPlayingMesh($0, side: 12) }?.map { Color($0) }
     }
 
     // MARK: Lyrics

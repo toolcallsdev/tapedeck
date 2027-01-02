@@ -96,6 +96,15 @@ public struct MyPlaylist: Decodable, Identifiable, Hashable, Sendable {
 public struct NewPlaylist: Decodable, Equatable, Sendable {
     public var id: String
     public var name: String
+
+    enum CodingKeys: String, CodingKey { case id, name, playlistId }
+
+    /// Saving a Flow names the id `playlist_id`; making a playlist names it `id`.
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .playlistId) ?? c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+    }
 }
 
 /// `POST /api/my/playlists/import` answer: the playlist exists; its songs fill in over a few seconds.

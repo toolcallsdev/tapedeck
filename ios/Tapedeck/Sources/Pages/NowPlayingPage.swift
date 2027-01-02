@@ -52,6 +52,9 @@ struct NowPlayingPage: View {
             }
             NPScrubber(duration: song.duration, isPlaying: song.isPlaying, enabled: track != nil)
                 .padding(.horizontal, NP.inset)
+                // Between the two times; its tap target reaches into the space above the transport.
+                .overlay(alignment: .bottom) { NPSmartRepeat().offset(y: NPSmartRepeat.reach + 4) }
+                .zIndex(1)
             NPTransport().padding(.top, 31)
             NPVolume()
                 .padding(.horizontal, NP.inset - 4)
@@ -73,6 +76,7 @@ struct NowPlayingPage: View {
             // Above the scrubber: here there is no mini player, but the controls fill the bottom of the screen.
             Color.clear.libraryToast(player.noticeBinding).padding(.bottom, NP.toastLift).allowsHitTesting(false)
         }
+        .tasteToast(lift: NP.toastLift)
         .accessibilityAction(.escape) { dismiss() }
     }
 
@@ -335,6 +339,7 @@ struct NowPlayingPage: View {
         } else if let artist = track.artistId {
             Button("Go to Artist", systemImage: "music.microphone") { opened = OpenedPage(page: .artist(artist)) }
         }
+        TasteMenuItems(track: track)
         if let link = track.songLink {
             Button("Copy Link", systemImage: "link") {
                 UIPasteboard.general.string = link

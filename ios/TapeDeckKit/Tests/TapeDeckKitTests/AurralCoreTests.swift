@@ -175,7 +175,7 @@ final class AurralCoreTests: XCTestCase {
         {
           "id": "f1",
           "name": "Night Drive",
-          "recipe": { "name": "Night Drive", "size": 25, "mix": { "discover": 50, "mix": 50 } },
+          "size": 25, "mix": { "discover": 50, "library": 50 },
           "tracks": [
             { "title": "Flat Song", "artists": ["A"], "video_id": "aaaaaaaaaaa", "reason": "Late night" },
             { "track": { "title": "Nested Song", "artists": ["B"], "video_id": "bbbbbbbbbbb" }, "reason": "Similar BPM" }
@@ -191,7 +191,7 @@ final class AurralCoreTests: XCTestCase {
         XCTAssertEqual(detail.tracks[1].track.title, "Nested Song")
         XCTAssertEqual(detail.tracks[1].reason, "Similar BPM")
 
-        let bareFlows = try Client.decoder.decode(FlowsResponse.self, from: Data(#"[{"id":"f1","name":"Drive","count":10}]"#.utf8))
+        let bareFlows = try Client.decoder.decode(FlowsResponse.self, from: Data(#"[{"id":"f1","name":"Drive"}]"#.utf8))
         XCTAssertEqual(bareFlows.flows.count, 1)
         XCTAssertTrue(bareFlows.templates.isEmpty)
 
@@ -244,7 +244,7 @@ final class AurralCoreTests: XCTestCase {
             case ("GET", "/api/taste/blocklist"):
                 return (200, Data(#"[{"id":2,"kind":"artist","key":"ar1","label":"Daft Punk"}]"#.utf8))
             case ("GET", "/api/flows"):
-                return (200, Data(#"{"flows":[{"id":"f1","name":"Drive","count":15}],"templates":[{"id":"tpl1","name":"Focus"}]}"#.utf8))
+                return (200, Data(#"{"flows":[{"id":"f1","name":"Drive"}],"templates":[{"id":"tpl1","name":"Focus"}]}"#.utf8))
             case ("POST", "/api/bridge"):
                 return (200, Data(#"{"tracks":[{"title":"A","video_id":"aaaaaaaaaaa"}],"source":"graph"}"#.utf8))
             case ("GET", "/api/track/missing1234/smart-repeat"):

@@ -23,6 +23,7 @@ struct LibraryPage: View {
     @State private var creating = false
     @State private var bringing = false
     @State private var linkFirst = false
+    @State private var bridging = false
     @State private var gridWidth: CGFloat = 393
     @State private var toast: String?
     @State private var undoJob = 0
@@ -68,13 +69,15 @@ struct LibraryPage: View {
                     close: { creating = false },
                     newPlaylist: { creating = false; Task { await model.newPlaylist() } },
                     importLink: { creating = false; linkFirst = true; bringing = true },
-                    bring: { creating = false; linkFirst = false; bringing = true })
+                    bring: { creating = false; linkFirst = false; bringing = true },
+                    bridge: session.has(.songBridge) ? { creating = false; bridging = true } : nil)
                 .transition(.opacity)
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: creating)
         .onChange(of: creating) { _, on in router.scrimHidden = on }
         .onDisappear { router.scrimHidden = false }
+        .sheet(isPresented: $bridging) { BridgeSheet() }
         .confirmationDialog("Delete the files download #\(undoJob) added to your library?", isPresented: $askUndo, titleVisibility: .visible) {
             Button("Undo", role: .destructive) { Task { await undo(undoJob) } }
         }
@@ -145,6 +148,7 @@ struct LibraryPage: View {
         case .history: HistoryPage().navigationTitle("Recently played").navigationBarTitleDisplayMode(.inline)
         case .activity: ActivityPage().navigationTitle("Download activity").navigationBarTitleDisplayMode(.inline)
         case .downloads: DownloadsPage().navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline)
+        case .flows: FlowsPage()
         case .page(let page): BrowsePage(page: page)
         }
     }
@@ -179,6 +183,7 @@ struct LibraryPage: View {
     private static func entries(_ podcasts: [Podcast]) -> [LibraryEntry] { podcasts.enumerated().map { LibraryEntry($1, at: $0) } }
 
     private var showsPinned: Bool { (filter == nil || filter == .playlists) && (q.isEmpty || "liked songs".contains(q.lowercased())) }
+    private var showsFlows: Bool { session.has(.flows) && (filter == nil || filter == .playlists) && (q.isEmpty || "flows".contains(q.lowercased())) }
     private var showsHistory: Bool { filter == nil && (q.isEmpty || "recently played".contains(q.lowercased())) }
 
     /// A grid cell is about 100 pt wide: its second line is the kind alone ("Playlist", "Album", "Artist"), or the state.
@@ -223,6 +228,15 @@ struct LibraryPage: View {
                 .buttonStyle(PressScale(scale: 0.98))
                 .accessibilityIdentifier("library-history")
             }
+            if showsFlows {
+                Button { path.append(.flows) } label: {
+                    LibraryListRow(title: "Flows", subtitle: "Mixes that refresh themselves") {
+                        SymbolTile(symbol: "water.waves", size: DS.libraryArt)
+                    }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("library-flows")
+            }
             if filter == .books, shelves.state == .expired {
                 Button { router.account = .system } label: {
                     LibraryListRow(title: "Audiobookshelf", subtitle: "Sign in again") {
@@ -239,6 +253,7 @@ struct LibraryPage: View {
                     }
                 }
                 .buttonStyle(PressScale(scale: 0.98))
+                .contextMenu { if let p = e.playlist { PlaylistTasteItem(id: p.id) } }
                 .accessibilityIdentifier("library-entry")
             }
             tail
@@ -260,12 +275,18 @@ struct LibraryPage: View {
                     LibraryGridCell(title: "Recently played", subtitle: "History", side: side) { SymbolTile(symbol: "clock.arrow.circlepath", size: side) }
                 }.buttonStyle(PressScale(scale: 0.97))
             }
+            if showsFlows {
+                Button { path.append(.flows) } label: {
+                    LibraryGridCell(title: "Flows", subtitle: "Mixes", side: side) { SymbolTile(symbol: "water.waves", size: side) }
+                }.buttonStyle(PressScale(scale: 0.97))
+            }
             ForEach(entries) { e in
                 Button { open(e) } label: {
                     LibraryGridCell(title: e.title, subtitle: gridSubtitle(e), busy: e.playlist?.state == "importing", side: side) {
                         LibraryArt(covers: e.covers, size: side, round: e.kind == .artist)
                     }
                 }.buttonStyle(PressScale(scale: 0.97))
+                .contextMenu { if let p = e.playlist { PlaylistTasteItem(id: p.id) } }
                 .accessibilityIdentifier("library-entry")
             }
             if filter == nil || filter == .playlists {

@@ -378,6 +378,16 @@ public struct Queue: Sendable {
         return [.toast(next ? "Playing next: \(t.title)" : "Added to queue: \(t.title)")]
     }
 
+    /// Puts a radio behind the listener's own songs and before Autoplay's picks, without a word. Songs already queued stay
+    /// where they are.
+    public mutating func follow(with list: [Track]) {
+        guard currentIndex != nil else { return }
+        var queued = Set(tracks.compactMap(\.videoId))
+        let new = list.filter { t in t.kind == .song && t.videoId.map { !$0.isEmpty && queued.insert($0).inserted } == true }
+        let own = (tracks.lastIndex { !auto.contains($0.videoId ?? "") } ?? -1) + 1
+        tracks.insert(contentsOf: new, at: max(own, (currentIndex ?? -1) + 1))
+    }
+
     /// Mix up the songs after the playing one (the queue's Shuffle). The playing song and the ones before it stay.
     public mutating func shuffleUpcoming<G: RandomNumberGenerator>(using rng: inout G) {
         let start = (currentIndex ?? -1) + 1

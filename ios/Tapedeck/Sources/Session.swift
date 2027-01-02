@@ -25,6 +25,20 @@ final class Session {
     /// Where they are in a book, for the server's last word from this sign-in (`Player.lastPlaces`).
     @ObservationIgnored var lastPlaces: () -> [BookReport] = { [] }
 
+    /// What this server can do beyond the older ones (`/api/health` "features"). A page that needs one shows nothing without it.
+    enum Feature: String {
+        case flows, songBridge = "song_bridge", smartRepeat = "smart_repeat", tasteExclusions = "taste_exclusions", tasteBlocklist = "taste_blocklist"
+    }
+    /// The server's last answer; nil before the first one.
+    private(set) var server: Health?
+    func has(_ feature: Feature) -> Bool { demoFeed != nil || server?.hasFeature(feature.rawValue) == true }
+
+    /// Asks the server what it can do. Without an answer the last one stays.
+    func askServer() async {
+        guard demoFeed == nil, let client, let said = try? await client.health().answer, self.client?.base == client.base else { return }
+        server = said
+    }
+
     static let addressKey = "server-address"
     static let accountKey = "account"
 
@@ -44,7 +58,10 @@ final class Session {
             let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
             let file = repo.appendingPathComponent("player/core/tests/fixtures/feed_public.json")
-            if let data = try? Data(contentsOf: file), let feed = try? Client.decoder.decode(Feed.self, from: data) {
+            if let data = try? Data(contentsOf: file), var feed = try? Client.decoder.decode(Feed.self, from: data) {
+                AurralDemo.plainCover(&feed)
+                // The recording is from before "Start with a song": a few of its songs stand in.
+                if feed.startWithSong.isEmpty { feed.startWithSong = Array(AurralDemo.songs(feed).prefix(6)) }
                 demoFeed = feed
                 demoWho = (try? Data(contentsOf: file.deletingLastPathComponent().appendingPathComponent("whoami_public.json")))
                     .flatMap { try? Client.decoder.decode(WhoAmI.self, from: $0) }
@@ -139,6 +156,7 @@ final class Session {
         UserDefaults.standard.removeObject(forKey: Self.accountKey)
         client = nil
         account = nil
+        server = nil
         turnedDown = [:]
         hearts = Hearts()
         await Outbox.app.flush()   // what this account played, while its token still works
@@ -154,6 +172,7 @@ final class Session {
         BookStore.shared.clear()
         Keychain.delete()
         client = nil
+        server = nil
         turnedDown = [:]
         hearts = Hearts()
         Outbox.app.setAccount(nil, sender: nil)

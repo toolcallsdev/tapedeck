@@ -137,13 +137,15 @@ public struct Feed: Codable, Sendable {
 
     /// Home without these songs, at once: the server leaves them out of the next feed ("Don't recommend this").
     public func without(_ songs: Set<String>) -> Feed {
-        guard !songs.isEmpty else { return self }
+        songs.isEmpty ? self : without(where: { $0.kind == .song && $0.videoId.map(songs.contains) == true })
+    }
+
+    /// Home without what `unwanted` says; a shelf left empty goes.
+    public func without(where unwanted: (Track) -> Bool) -> Feed {
         var feed = self
-        for i in feed.shelves.indices {
-            feed.shelves[i].items.removeAll { $0.kind == .song && $0.videoId.map(songs.contains) == true }
-        }
+        for i in feed.shelves.indices { feed.shelves[i].items.removeAll(where: unwanted) }
         feed.shelves.removeAll { $0.items.isEmpty }
-        feed.startWithSong.removeAll { $0.kind == .song && $0.videoId.map(songs.contains) == true }
+        feed.startWithSong.removeAll(where: unwanted)
         return feed
     }
 }

@@ -93,6 +93,7 @@ struct SongSheet: View {
                         }
                     }
                 }
+                tasteRows
                 if let link = track.songLink, let url = URL(string: link) {
                     ShareLink(item: url) {
                         rowLabel("square.and.arrow.up", "Share", tint: DS.text)
@@ -110,6 +111,23 @@ struct SongSheet: View {
             .padding(.bottom, 24)
         }
         .scrollBounceBehavior(.basedOnSize)
+    }
+
+    /// Leave the song out of the taste profile, and don't recommend its artist.
+    @ViewBuilder private var tasteRows: some View {
+        let taste = TasteStore.shared
+        if track.kind == .song, let id = track.videoId, !id.isEmpty, session.has(.tasteExclusions) {
+            let out = taste.isExcluded("track", id)
+            row(out ? "waveform.badge.plus" : "waveform.slash", out ? "Include in taste profile" : "Exclude from taste profile", id: "song-taste") {
+                taste.setExcluded(!out, "track", id, player: player)
+            }
+        }
+        if let name = track.leadArtist, session.has(.tasteBlocklist) {
+            let blocked = taste.isBlocked(artist: name)
+            row(blocked ? "arrow.uturn.backward" : "hand.raised", blocked ? "Recommend artist again" : "Don't recommend artist", id: "song-block-artist") {
+                if blocked { taste.unblock(artist: name, player: player) } else { taste.block(artist: name, player: player) }
+            }
+        }
     }
 
     private func enqueue(next: Bool) {
@@ -173,6 +191,9 @@ final class CoverLoader {
     }()
 
     private var inflight: [URL: Task<UIImage?, Never>] = [:]
+
+    /// Puts an image in memory for `url` (the demo's plain covers).
+    func keep(_ image: UIImage, for url: URL) { memory.setObject(image, forKey: url as NSURL) }
 
     func cached(_ url: URL) -> UIImage? {
         memory.object(forKey: url as NSURL)

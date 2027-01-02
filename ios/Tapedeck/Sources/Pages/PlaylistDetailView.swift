@@ -50,6 +50,7 @@ struct PlaylistDetailView: View {
     private var more: some View {
         Menu {
             Button("Rename") { if let p = model.page.ready { beginRename(p) } }
+            if let id = model.page.ready?.id { PlaylistTasteItem(id: id) }
             Button("Delete", role: .destructive) { confirmDelete = true }
         } label: {
             DetailPillIcon(symbol: "ellipsis")
@@ -239,6 +240,7 @@ struct PlaylistDetailView: View {
     @ViewBuilder private func rowMenu(_ item: MyPlaylistItem) -> some View {
         if QueueController.playable(item.track) { QueueMenuItems(track: item.track) }
         AddToPlaylistMenu(track: item.track, here: model.openID)
+        TasteMenuItems(track: item.track)
         Button("Remove from playlist", role: .destructive) { Task { await model.remove(item: item.id) } }
     }
 }

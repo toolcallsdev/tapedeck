@@ -12,7 +12,10 @@ final class Router {
     /// Names `-TapedeckOpen` takes; Your Library maps each to its place (Liked Songs and history push, Playlists is a chip).
     enum Section: String { case library = "Library", likes = "Likes", playlists = "Playlists", history = "History", activity = "Activity" }
     /// The pages of the account sheet (the avatar at the top left of every tab opens it, as Spotify's).
-    enum Account: String, CaseIterable, Hashable { case profile = "Profile", privacy = "Privacy", downloads = "Downloads", system = "System" }
+    enum Account: String, CaseIterable, Hashable { 
+        case profile = "Profile", privacy = "Privacy", downloads = "Downloads", listening = "Listening", system = "System"
+        var title: String { self == .listening ? "Listening & Blocklist" : rawValue }
+    }
 
     var tab = Tab.discover
     var section = Section.library
@@ -63,6 +66,7 @@ struct AppShell: View {
     @Environment(Session.self) private var session
     @Environment(Player.self) private var player
     @Environment(BackroomsLink.self) private var link
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         Group {
@@ -81,6 +85,7 @@ struct AppShell: View {
         .overlay {
             Color.clear.libraryToast(player.noticeBinding).padding(.bottom, Th.rootToastLift).allowsHitTesting(false)
         }
+        .tasteToast(lift: Th.rootToastLift)
         .sheet(isPresented: $router.accountOpen, onDismiss: { router.accountPath.removeAll() }) {
             AccountSheet()
                 .environment(session).environment(player).environment(router).environment(link)
@@ -91,6 +96,8 @@ struct AppShell: View {
         }
         .environment(router)
         .environment(\.nowPlayingZoom, zoom)
+        .task(id: session.client?.token) { await learnServer() }
+        .onChange(of: phase) { _, now in if now == .active, session.server == nil { Task { await learnServer() } } }
         // iOS stops the downloads when the app is swiped away: the songs still waiting start again with the app.
         .task {
             guard session.demoFeed == nil, let client = session.client else { return }
@@ -109,6 +116,13 @@ struct AppShell: View {
             }
         }
         #endif
+    }
+
+    /// What the server can do, and then what this person told it about their taste, so every menu knows.
+    private func learnServer() async {
+        await session.askServer()
+        TasteStore.shared.attach(session)
+        if session.has(.tasteExclusions) || session.has(.tasteBlocklist) { await TasteStore.shared.load() }
     }
 
     /// Before iOS 26: the web player's dock, drawn by the app.
@@ -393,7 +407,7 @@ struct RoundPlay: ButtonStyle {
 
 // MARK: the account sheet
 
-/// Spotify's account drawer, as a sheet: who is signed in and the server, then Profile, Privacy, Downloads, System and
+/// Spotify's account drawer, as a sheet: who is signed in and the server, then Profile, Privacy, Downloads, Listening, System and
 /// Sign out. Each page pushes inside the sheet with an inline title.
 struct AccountSheet: View {
     @Environment(Session.self) private var session
@@ -423,6 +437,9 @@ struct AccountSheet: View {
                 Section {
                     row("lock.shield", "Privacy", .privacy)
                     row("arrow.down.circle", "Downloads", .downloads)
+                    if session.has(.tasteExclusions) || session.has(.tasteBlocklist) {
+                        row("waveform", Router.Account.listening.title, .listening)
+                    }
                     row("externaldrive", "System", .system)
                 } footer: {
                     if let server { Text(server).font(DS.small).foregroundStyle(DS.text3).lineLimit(1).truncationMode(.middle) }
@@ -452,11 +469,12 @@ struct AccountSheet: View {
                     case .profile: ProfilePage()
                     case .privacy: PrivacyPage()
                     case .downloads: DownloadsPage()
+                    case .listening: ListeningPage()
                     case .system: SystemPage()
                     }
                 }
                 .background(DS.bg.ignoresSafeArea())
-                .navigationTitle(page.rawValue)
+                .navigationTitle(page.title)
                 .navigationBarTitleDisplayMode(.inline)
             }
         }

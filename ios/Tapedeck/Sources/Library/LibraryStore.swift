@@ -14,7 +14,7 @@ enum LibrarySort: String, CaseIterable {
 
 /// Where a tap in Your Library goes inside its own navigation stack.
 enum LibraryRoute: Hashable {
-    case likes, history, activity, downloads
+    case likes, history, activity, downloads, flows
     case page(Track.Page)
 }
 

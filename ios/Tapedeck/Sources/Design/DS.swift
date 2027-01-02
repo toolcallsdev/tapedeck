@@ -311,8 +311,9 @@ struct TwinPill: View {
         Button { Haptic.light(); action() } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).font(.system(size: 16, weight: .semibold))
-                Text(label).font(DS.font(17, .semibold, relativeTo: .headline))
+                Text(label).font(DS.font(17, .semibold, relativeTo: .headline)).lineLimit(1).minimumScaleFactor(0.75)
             }
+            .padding(.horizontal, 10)
             .foregroundStyle(DS.accent)
             .frame(maxWidth: .infinity, minHeight: 47)
             .background(Color.white.opacity(0.10), in: Capsule())
@@ -458,8 +459,22 @@ struct MoreDots: View {
 
 struct DSToast: View {
     let text: String
+    /// A button at the right ("Undo").
+    var action: (label: String, run: () -> Void)? = nil
     var body: some View {
-        Text(text).font(DS.font(14, .semibold)).foregroundStyle(.black).lineLimit(2)
+        HStack(spacing: 8) {
+            Text(text).font(DS.font(14, .semibold)).foregroundStyle(.black).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let action {
+                Button(action: action.run) {
+                    // The mint is too light for words on white: its dark ink instead.
+                    Text(action.label).font(DS.font(14, .bold)).foregroundStyle(Color(red: 0.03, green: 0.42, blue: 0.29))
+                        .frame(minWidth: DS.minTap, minHeight: DS.minTap).contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityIdentifier("toast-action")
+            }
+        }
             .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .background(.white, in: RoundedRectangle(cornerRadius: DS.rCard))
             .shadow(color: .black.opacity(0.35), radius: 12, y: 6)

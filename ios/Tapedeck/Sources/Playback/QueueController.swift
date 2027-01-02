@@ -134,6 +134,12 @@ final class QueueController: PlayQueue {
         if let play = run(state.enqueue(track, next: next, position: position)) { onMoved?(play) } else { onUpcoming?() }
     }
 
+    /// A song's radio, queued behind it in one go (`Queue.follow`).
+    func follow(with tracks: [Track]) {
+        state.follow(with: tracks)
+        onUpcoming?()
+    }
+
     func shuffleUpcoming() {
         state.shuffleUpcoming()
         onUpcoming?()

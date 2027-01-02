@@ -46,3 +46,20 @@ import-guides -TapedeckDemo -TapedeckOpen Playlists -TapedeckPlaylists import -T
 home-playing -TapedeckDemo -TapedeckPlaying
 library-playing -TapedeckDemo -TapedeckPlaying -TapedeckOpen Library
 album-playing -TapedeckDemo -TapedeckPlaying album -TapedeckOpen Search -TapedeckPush album
+flows -TapedeckDemo -TapedeckAurral flows
+flow -TapedeckDemo -TapedeckAurral flow
+flow-editor -TapedeckDemo -TapedeckAurral flow-editor
+flow-editor-more -TapedeckDemo -TapedeckAurral flow-editor-more
+flow-new -TapedeckDemo -TapedeckAurral flow-new
+bridge -TapedeckDemo -TapedeckAurral bridge
+bridge-pick -TapedeckDemo -TapedeckAurral bridge-pick
+bridge-mix -TapedeckDemo -TapedeckAurral bridge-mix
+listening -TapedeckDemo -TapedeckOpen Listening
+nowplaying-smart-repeat -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckSmartRepeat
+nowplaying-white -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckCover white
+nowplaying-yellow -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckCover yellow
+nowplaying-black -TapedeckDemo -TapedeckOpen NowPlaying -TapedeckCover black
+flow-yellow -TapedeckDemo -TapedeckAurral flow -TapedeckCover yellow
+flow-white -TapedeckDemo -TapedeckAurral flow -TapedeckCover white
+song-menu -TapedeckDemo -TapedeckAurral song
+undo-toast -TapedeckDemo -TapedeckAurral undo

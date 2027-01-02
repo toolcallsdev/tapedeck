@@ -195,6 +195,7 @@ struct LibraryRowMenu<Items: View>: View {
             Menu {
                 QueueMenuItems(track: track)
                 items
+                TasteMenuItems(track: track)
                 Button("Copy link") {
                     UIPasteboard.general.string = link
                     toast = "Link copied"

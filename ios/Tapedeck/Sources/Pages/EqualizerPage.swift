@@ -136,6 +136,7 @@ struct EqualizerPage: View {
 
     private func band(_ k: Int) -> some View {
         EQBand(hertz: EqualizerPreset.frequencyLabel(EqualizerPreset.frequenciesHz[k]), gain: sound.eqBands[k], touched: touched == k)
+            .containerRelativeFrame(.horizontal) { w, _ in EQBand.width(in: w) }
             .animation(gliding && !reduceMotion ? .easeOut(duration: 0.3) : nil, value: sound.eqBands[k])
             .overlay {
                 DragSurface(along: .upDown) { _, moved in
@@ -235,6 +236,13 @@ private struct EQBand: View {
     private static let knob: CGFloat = 24
     /// How far the knob moves from the lowest gain to the highest.
     static let travel = height - knob
+
+    /// At least a finger wide. When the bands don't all fit, the last one in view is cut in half, so it shows there are more.
+    static func width(in room: CGFloat) -> CGFloat {
+        let all = CGFloat(EqualizerPreset.bandCount)
+        if room >= all * DS.minTap { return room / all }
+        return room / max(1.5, (room / DS.minTap - 0.5).rounded(.down) + 0.5)
+    }
 
     /// The middle of the knob at a gain, from the top of the rail.
     static func y(_ gain: Float) -> CGFloat {

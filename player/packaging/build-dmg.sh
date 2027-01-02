@@ -90,7 +90,7 @@ done
 # The two wheels the script builds itself are pure Python; this Mac's own runtime builds them once for both.
 PY="$OUT/runtime-arm64/bin/python3"
 
-# 2. tapedeck + locked deps + yt-dlp's challenge solver (yt-dlp-ejs) + deno. Every file is sha256-checked:
+# 2. tapedeck + locked deps + yt-dlp's challenge solver (yt-dlp-ejs) + native JavaScriptCore helper. Every file is sha256-checked:
 #    UV_REQUIRE_HASHES=1 makes uv refuse any requirement without a hash, every install and build below also passes
 #    --require-hashes, and the guard at the top of step 2 stops the build if one of them does not.
 #    ytmusicapi is a git pin in uv.lock (uv cannot hash-check git): its GitHub archive for YTM_REV is sha256-checked,
@@ -135,6 +135,12 @@ if [ "$BREAK" != 1 ]; then
   TD_WHL="$(ls "$OUT/wheels"/tapedeck-*-py3-none-any.whl)"
   printf 'tapedeck @ %s --hash=sha256:%s\n' "$(uri "$TD_WHL")" "$(shasum -a 256 "$TD_WHL" | cut -d' ' -f1)" >> "$OUT/local-wheels.txt"
 fi
+# macOS solves YouTube JS challenges via the native JavaScriptCore helper ($RT/bin/tapedeck-jsc) instead of bundling
+# the ~100 MB Deno wheel; Linux and Windows still install runtime-extras.txt verbatim (including deno).
+awk '/^deno==/ {skip=1; next} skip && /^[ \t]/ {next} {skip=0; print}' "$PKG/runtime-extras.txt" > "$OUT/runtime-extras-mac.txt"
+grep -q '^yt-dlp-ejs==' "$OUT/runtime-extras-mac.txt" || { echo "runtime-extras-mac.txt missing yt-dlp-ejs" >&2; exit 1; }
+! grep -q '^deno==' "$OUT/runtime-extras-mac.txt" || { echo "deno must be excluded from Mac runtime" >&2; exit 1; }
+
 # x86_64: uv.lock's cryptography has no Intel macOS wheel, so its entry is swapped for the hash-pinned 48.0.1 in
 # runtime-x86_64-overrides.txt (owner decision 2026-12-03; the reasons and advisories are in that file).
 LOCK_CRYPTO="$(sed -n 's/^cryptography==\([^ ]*\).*/\1/p' "$OUT/requirements.txt")"
@@ -147,15 +153,35 @@ for a in $ARCHES; do
   # --no-deps: the three files list every package (uv pip check proves it); tapedeck's own metadata still names the
   # git URL. --python-platform picks the wheels for this runtime's CPU and macOS 13 (MACOSX_DEPLOYMENT_TARGET).
   uv pip install --python "$RT/bin/python3" --python-platform "$(triple "$a")" --break-system-packages --require-hashes \
-    --no-deps --no-build --compile-bytecode -r "$REQ" -r "$PKG/runtime-extras.txt" -r "$OUT/local-wheels.txt"
+    --no-deps --no-build --compile-bytecode -r "$REQ" -r "$OUT/runtime-extras-mac.txt" -r "$OUT/local-wheels.txt"
   uv pip check --python "$RT/bin/python3" --python-platform "$(triple "$a")"
+  [ ! -e "$RT/bin/deno" ] || { echo "runtime-$a must not bundle deno" >&2; exit 1; }
+
+  # Native macOS JavaScriptCore challenge runner for this CPU, targeting macOS 13.
+  "$TC/clang" -fobjc-arc -O2 -Wall -Wextra -arch "$a" -mmacosx-version-min=13.0 \
+    -isysroot "$SDKROOT" -framework Foundation -framework JavaScriptCore \
+    "$PKG/jsc/tapedeck_jsc.m" -o "$RT/bin/tapedeck-jsc"
+
+  # Prune unused Tcl/Tk, GUI/idle/turtle, stdlib tests, pydoc data, ensurepip and C headers before the smoke import
+  # and Mach-O signing.
+  rm -rf \
+    "$RT"/lib/libtcl* "$RT"/lib/libtk* \
+    "$RT"/lib/tcl* "$RT"/lib/tk* \
+    "$RT"/lib/itcl* "$RT"/lib/tdbc* "$RT"/lib/thread* \
+    "$RT"/lib/python3.13/lib-dynload/_tkinter* \
+    "$RT"/lib/python3.13/tkinter "$RT"/lib/python3.13/idlelib \
+    "$RT"/lib/python3.13/turtle* "$RT"/lib/python3.13/ensurepip \
+    "$RT"/lib/python3.13/pydoc_data "$RT"/lib/python3.13/test \
+    "$RT"/include/python3.13
+
   YTDLP_VER="$(run "$RT/bin/python3" -I -c 'import importlib.metadata as m; print(m.version("yt-dlp"))')"
   CRYPTO_VER="$(run "$RT/bin/python3" -I -c 'import importlib.metadata as m; print(m.version("cryptography"))')"
   echo "runtime-$a: cryptography $CRYPTO_VER (uv.lock: $LOCK_CRYPTO)"
   [ "$a" = x86_64 ] || [ "$CRYPTO_VER" = "$LOCK_CRYPTO" ] || { echo "runtime-$a must use the locked cryptography" >&2; exit 1; }
   if [ "$BREAK" != 1 ]; then
     run "$RT/bin/python3" -I -c '
-import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi
+import platform, tapedeck.jsc_mac, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi
+assert tapedeck.jsc_mac.find_jsc_binary(), "tapedeck-jsc not found in bundled runtime"
 inner = tapedeck.server.create_app({"owner": "smoke", "agent": "smoke-a"}, prewarm=False)
 while hasattr(inner, "app"):
     inner = inner.app
@@ -164,7 +190,9 @@ missing = sorted({"/api/my/playlists", "/api/my/playlists/import", "/api/my/impo
 assert not missing, f"bundled server missing routes: {missing}"
 print("imports ok", platform.machine())'
   fi
-  run "$RT/bin/deno" --version | head -1 | grep -q '^deno 2\.'
+  run "$RT/bin/tapedeck-jsc" --version | head -1 | grep -q '^tapedeck-jsc 1\.'
+  [ "$(printf 'console.log(JSON.stringify({ok: 2 + 2}))\n' | run "$RT/bin/tapedeck-jsc")" = '{"ok":4}' ] \
+    || { echo "runtime-$a: tapedeck-jsc JS smoke eval failed" >&2; exit 1; }
 
   # 3. Every Mach-O has a slice for this CPU that needs at most macOS 13, and carries a valid signature (Apple silicon
   # never runs unsigned code). A universal file adds one "<path> (for architecture …)" line per slice; only the

@@ -12,6 +12,7 @@ version = "0.6.3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 # Keep audio decoding fast in debug builds too, so dev playback never stutters.
 [profile.dev.package.symphonia-codec-aac]

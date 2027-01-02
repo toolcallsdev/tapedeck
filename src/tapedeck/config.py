@@ -328,6 +328,9 @@ def js_runtimes() -> dict:
 
 
 def ytdl_opts(**extra) -> dict:
+    if sys.platform == "darwin":
+        from . import jsc_mac
+        jsc_mac.register()
     quiet = {"logger": discreet.Quiet()} if discreet.on() else {}
     return {"quiet": True, "no_warnings": True, "cachedir": False, "proxy": proxy(),
             "js_runtimes": js_runtimes(), **quiet, **extra}

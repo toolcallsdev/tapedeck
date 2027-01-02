@@ -83,6 +83,26 @@ printf 'tapedeck @ %s --hash=sha256:%s\n' "$(uri "$TD_WHL")" "$(sha256sum "$TD_W
 uv pip install --python "$PY" --python-platform "$TRIPLE" --break-system-packages --require-hashes \
   --no-deps --no-build --compile-bytecode -r "$OUT/requirements.txt" -r "$PKG/runtime-extras.txt" -r "$OUT/local-wheels.txt"
 uv pip check --python "$PY" --python-platform "$TRIPLE"
+
+# Prune unused Tcl/Tk, GUI/idle/turtle, stdlib tests, pydoc data, ensurepip and C headers before the smoke import.
+if [ "$OS" = windows ]; then
+  rm -rf \
+    "$RT"/tcl "$RT"/DLLs/tcl*.dll "$RT"/DLLs/tk*.dll "$RT"/DLLs/_tkinter.pyd \
+    "$RT"/Lib/tkinter "$RT"/Lib/idlelib "$RT"/Lib/turtle* \
+    "$RT"/Lib/ensurepip "$RT"/Lib/pydoc_data "$RT"/Lib/test \
+    "$RT"/include
+else
+  rm -rf \
+    "$RT"/lib/libtcl* "$RT"/lib/libtk* \
+    "$RT"/lib/tcl* "$RT"/lib/tk* \
+    "$RT"/lib/itcl* "$RT"/lib/tdbc* "$RT"/lib/thread* \
+    "$RT"/lib/python3.13/lib-dynload/_tkinter* \
+    "$RT"/lib/python3.13/tkinter "$RT"/lib/python3.13/idlelib \
+    "$RT"/lib/python3.13/turtle* "$RT"/lib/python3.13/ensurepip \
+    "$RT"/lib/python3.13/pydoc_data "$RT"/lib/python3.13/test \
+    "$RT"/include/python3.13
+fi
+
 "$PY" -I -c '
 import platform, tapedeck.server, yt_dlp, yt_dlp_ejs, ytmusicapi, mutagen, certifi
 inner = tapedeck.server.create_app({"owner": "smoke", "agent": "smoke-a"}, prewarm=False)

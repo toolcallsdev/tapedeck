@@ -245,7 +245,7 @@ fn home(size: Size) -> Drive {
         subtitle: None,
         items: (0..n).map(|i| song(&format!("{id}{i}"), "c")).collect(),
     };
-    let f = Feed { generated: 0.0, cold_start: false, shelves: vec![shelf("genius-mix", "Quick picks", 9), shelf("mix-a", "A Mix", 8), shelf("listen-again", "Listen again", 20), shelf("more", "More", 20)] };
+    let f = Feed { generated: 0.0, cold_start: false, shelves: vec![shelf("genius-mix", "Quick picks", 9), shelf("mix-a", "A Mix", 8), shelf("listen-again", "Listen again", 20), shelf("more", "More", 20)], start_with_song: Vec::new() };
     let _ = d.app.update(Message::FeedLoaded(0, 1, Ok(f)));
     d.settle();
     d

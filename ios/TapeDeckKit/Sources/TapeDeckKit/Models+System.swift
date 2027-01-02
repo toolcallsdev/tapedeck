@@ -37,10 +37,12 @@ public struct Status: Decodable, Sendable {
     /// Outbound proxy status (owner-admin only).
     public var proxyConfigured: Bool?
     public var proxyUrl: String?
+    /// Optional server capability flags (`API_FEATURES`); empty on older servers.
+    public var features: [String]
 
     enum CodingKeys: String, CodingKey {
         case version, ytDlp, downloads, queue, navidrome, feedAge, youtube, permissions, privateRules, events, library
-        case proxyConfigured, proxyUrl
+        case proxyConfigured, proxyUrl, features
     }
 
     public init(from d: Decoder) throws {
@@ -58,6 +60,11 @@ public struct Status: Decodable, Sendable {
         library = try c.decodeIfPresent(String.self, forKey: .library)
         proxyConfigured = try c.decodeIfPresent(Bool.self, forKey: .proxyConfigured)
         proxyUrl = try c.decodeIfPresent(String.self, forKey: .proxyUrl)
+        features = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+    }
+
+    public func hasFeature(_ name: String) -> Bool {
+        features.contains(name)
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::books::{Book, BookAccount, Shelves, Show};
+use crate::smart_repeat::SmartRepeatPlan;
 use crate::types::*;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -539,6 +540,208 @@ impl Client {
         self.send_json(reqwest::Method::POST, "api/taste/seed", json!({ "artists": picks })).await
     }
 
+    // ---- Aurral upgrades: Taste Exclusions/Blocklist, Editable Flows, Song Bridge, Smart Repeat ----
+
+    async fn delete_with_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> Result<T, Error> {
+        let mut req = self.http.delete(self.url(path, query)).json(&body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        Self::explained(req.send().await?).await
+    }
+
+    /// `GET /api/taste/exclusions`: tracks and playlists excluded from taste profile calculations.
+    pub async fn taste_exclusions(&self) -> Result<Vec<TasteExclusion>, Error> {
+        let v: serde_json::Value = self.get("api/taste/exclusions", &[]).await?;
+        let arr = if v.is_array() {
+            v
+        } else if let Some(inner) = v.get("exclusions").or_else(|| v.get("items")) {
+            inner.clone()
+        } else {
+            serde_json::Value::Array(Vec::new())
+        };
+        serde_json::from_value(arr).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// `POST /api/taste/exclusions`: exclude a `"track"` or `"playlist"` from taste profile.
+    pub async fn add_taste_exclusion(&self, kind: &str, target_id: &str) -> Result<serde_json::Value, Error> {
+        self.ask(
+            reqwest::Method::POST,
+            "api/taste/exclusions",
+            &[],
+            Some(json!({ "kind": kind, "target_id": target_id })),
+        )
+        .await
+    }
+
+    /// `DELETE /api/taste/exclusions`: re-include a `"track"` or `"playlist"` in taste profile.
+    pub async fn remove_taste_exclusion(&self, kind: &str, target_id: &str) -> Result<serde_json::Value, Error> {
+        self.delete_with_json(
+            "api/taste/exclusions",
+            &[("kind", kind), ("target_id", target_id)],
+            json!({ "kind": kind, "target_id": target_id }),
+        )
+        .await
+    }
+
+    /// `GET /api/taste/blocklist`: artists and genres blocked from recommendations.
+    pub async fn taste_blocklist(&self) -> Result<Vec<TasteBlockItem>, Error> {
+        let v: serde_json::Value = self.get("api/taste/blocklist", &[]).await?;
+        let arr = if v.is_array() {
+            v
+        } else if let Some(inner) = v.get("blocklist").or_else(|| v.get("items")) {
+            inner.clone()
+        } else {
+            serde_json::Value::Array(Vec::new())
+        };
+        serde_json::from_value(arr).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// `POST /api/taste/blocklist`: block an `"artist"` or `"genre"`.
+    pub async fn add_taste_block(&self, kind: &str, key: &str, label: &str) -> Result<serde_json::Value, Error> {
+        self.ask(
+            reqwest::Method::POST,
+            "api/taste/blocklist",
+            &[],
+            Some(json!({ "kind": kind, "key": key, "label": label })),
+        )
+        .await
+    }
+
+    /// `DELETE /api/taste/blocklist`: unblock an `"artist"` or `"genre"`.
+    pub async fn remove_taste_block(&self, kind: &str, key: &str) -> Result<serde_json::Value, Error> {
+        self.delete_with_json(
+            "api/taste/blocklist",
+            &[("kind", kind), ("key", key)],
+            json!({ "kind": kind, "key": key }),
+        )
+        .await
+    }
+
+    /// `GET /api/flows`: list editable flows and optional starter templates.
+    pub async fn flows(&self) -> Result<FlowsResponse, Error> {
+        let v: serde_json::Value = self.get("api/flows", &[]).await?;
+        if v.is_array() {
+            let flows = serde_json::from_value(v).map_err(|e| Error::Decode(e.to_string()))?;
+            return Ok(FlowsResponse { flows, templates: Vec::new() });
+        }
+        let flows = v
+            .get("flows")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| Error::Decode(e.to_string()))?
+            .unwrap_or_default();
+        let templates = v
+            .get("templates")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| Error::Decode(e.to_string()))?
+            .unwrap_or_default();
+        Ok(FlowsResponse { flows, templates })
+    }
+
+    /// `POST /api/flows`: create a flow from a recipe.
+    pub async fn create_flow(&self, recipe: &FlowRecipe) -> Result<FlowDetail, Error> {
+        let body = serde_json::to_value(recipe).map_err(|e| Error::Decode(e.to_string()))?;
+        self.ask(reqwest::Method::POST, "api/flows", &[], Some(body)).await
+    }
+
+    /// `POST /api/flows`: create a flow from a server template id.
+    pub async fn create_flow_from_template(&self, template_id: &str) -> Result<FlowDetail, Error> {
+        self.ask(reqwest::Method::POST, "api/flows", &[], Some(json!({ "template": template_id }))).await
+    }
+
+    /// `GET /api/flows/{id}`: fetch one flow with its recipe and tracks.
+    pub async fn flow(&self, id: &str) -> Result<FlowDetail, Error> {
+        self.ask(reqwest::Method::GET, &format!("api/flows/{}", safe_segment(id)), &[], None).await
+    }
+
+    /// `PUT /api/flows/{id}`: update an existing flow's recipe.
+    pub async fn update_flow(&self, id: &str, recipe: &FlowRecipe) -> Result<FlowDetail, Error> {
+        let body = serde_json::to_value(recipe).map_err(|e| Error::Decode(e.to_string()))?;
+        self.ask(reqwest::Method::PUT, &format!("api/flows/{}", safe_segment(id)), &[], Some(body)).await
+    }
+
+    /// `DELETE /api/flows/{id}`: delete a flow.
+    pub async fn delete_flow(&self, id: &str) -> Result<serde_json::Value, Error> {
+        self.ask(reqwest::Method::DELETE, &format!("api/flows/{}", safe_segment(id)), &[], None).await
+    }
+
+    /// `POST /api/flows/{id}/refresh`: regenerate a flow's tracks.
+    pub async fn refresh_flow(&self, id: &str) -> Result<FlowDetail, Error> {
+        self.ask(reqwest::Method::POST, &format!("api/flows/{}/refresh", safe_segment(id)), &[], Some(json!({}))).await
+    }
+
+    /// `POST /api/flows/{id}/save`: snapshot a flow's current tracks into a permanent playlist.
+    pub async fn save_flow(&self, id: &str, name: Option<&str>) -> Result<NewPlaylist, Error> {
+        let body = match name {
+            Some(n) if !n.trim().is_empty() => json!({ "name": n.trim() }),
+            _ => json!({}),
+        };
+        self.ask(reqwest::Method::POST, &format!("api/flows/{}/save", safe_segment(id)), &[], Some(body)).await
+    }
+
+    /// `GET /api/bridge/seeds?q=...`: search seed songs for Bridge Two Songs.
+    pub async fn bridge_seeds(&self, q: &str) -> Result<Vec<Track>, Error> {
+        let v: serde_json::Value = self.get("api/bridge/seeds", &[("q", q)]).await?;
+        let arr = if v.is_array() {
+            v
+        } else if let Some(inner) = v.get("seeds").or_else(|| v.get("tracks")) {
+            inner.clone()
+        } else {
+            serde_json::Value::Array(Vec::new())
+        };
+        serde_json::from_value(arr).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// `POST /api/bridge`: build a smooth bridge playlist between `from_id` and `to_id`.
+    pub async fn bridge(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        length: u8,
+        avoid: &[String],
+    ) -> Result<BridgeResult, Error> {
+        let body = json!({
+            "from_id": from_id,
+            "to_id": to_id,
+            "length": length.clamp(5, 20),
+            "avoid": avoid,
+        });
+        self.ask(reqwest::Method::POST, "api/bridge", &[], Some(body)).await
+    }
+
+    /// `GET /api/track/{id}/smart-repeat`: beat grid & jump plan for Smart Repeat.
+    /// Older servers without this endpoint (404) or returning `{"plan": null}` return an unavailable plan cleanly.
+    pub async fn smart_repeat(&self, video_id: &str) -> Result<SmartRepeatPlan, Error> {
+        let id = safe_segment(video_id);
+        match self.get::<serde_json::Value>(&format!("api/track/{id}/smart-repeat"), &[]).await {
+            Ok(v) => {
+                if let Some(plan) = v.get("plan") {
+                    if plan.is_null() {
+                        return Ok(SmartRepeatPlan::default());
+                    }
+                    let mut parsed: SmartRepeatPlan =
+                        serde_json::from_value(plan.clone()).map_err(|e| Error::Decode(e.to_string()))?;
+                    if !parsed.jumps.is_empty() && plan.get("available").is_none() {
+                        parsed.available = true;
+                    }
+                    return Ok(parsed);
+                }
+                serde_json::from_value(v).map_err(|e| Error::Decode(e.to_string()))
+            }
+            Err(Error::NotFound) => Ok(SmartRepeatPlan::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn profile(&self) -> Result<Profile, Error> {
         self.get("api/profile", &[]).await
     }
@@ -933,6 +1136,11 @@ fn book_id(id: &str) -> String {
     id.trim_matches('.').to_owned()
 }
 
+/// Safe single URL path segment (video id, flow id, etc.).
+fn safe_segment(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
+}
+
 /// `POST /api/books/{id}/place`: its path and its body, also for the desktop app, which says it once more as it quits.
 pub fn place_path(id: &str) -> String {
     format!("api/books/{}/place", book_id(id))
@@ -1056,5 +1264,102 @@ mod tests {
             let u = Url::parse(&c.cover_url(bad, 96)).unwrap();
             assert_eq!((u.host_str(), u.path()), (Some("nas"), "/api/cover"), "{bad}");
         }
+    }
+
+    #[test]
+    fn status_health_and_feed_tolerate_missing_and_present_aurral_fields() {
+        let old_status: Status = serde_json::from_str(r#"{"version":"0.7.0"}"#).unwrap();
+        assert!(old_status.features.is_empty());
+        assert!(!old_status.has_feature("smartRepeat"));
+
+        let new_status: Status = serde_json::from_str(r#"{"version":"0.8.0","features":["smartRepeat","songBridge"]}"#).unwrap();
+        assert!(new_status.has_feature("smartRepeat"));
+        assert!(new_status.has_feature("songBridge"));
+        assert!(!new_status.has_feature("unknown"));
+
+        let old_health: Health = serde_json::from_str(r#"{"ok":true,"name":"Tapedeck"}"#).unwrap();
+        assert!(!old_health.has_feature("flows"));
+
+        let new_health: Health = serde_json::from_str(r#"{"ok":true,"name":"Tapedeck","features":["flows"]}"#).unwrap();
+        assert!(new_health.has_feature("flows"));
+
+        let old_feed: Feed = serde_json::from_str(r#"{"generated":1.0,"shelves":[]}"#).unwrap();
+        assert!(old_feed.start_with_song.is_empty());
+
+        let new_feed: Feed = serde_json::from_str(
+            r#"{"generated":1.0,"shelves":[],"start_with_song":[{"title":"Midnight City","artists":["M83"],"video_id":"dX3k_QDnzHE"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(new_feed.start_with_song.len(), 1);
+        assert_eq!(new_feed.start_with_song[0].title, "Midnight City");
+    }
+
+    #[test]
+    fn aurral_endpoints_decode_and_handle_older_servers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/taste/exclusions") {
+                    ("200 OK", r#"{"exclusions":[{"id":1,"kind":"track","target_id":"abc12345678"}]}"#)
+                } else if first_line.starts_with("GET /api/flows") {
+                    (
+                        "200 OK",
+                        r#"{"flows":[{"id":"f1","name":"Night Drive","count":25}],"templates":[{"id":"tpl-focus","name":"Focus","recipe":{"name":"Focus","size":20}}]}"#,
+                    )
+                } else if first_line.starts_with("POST /api/bridge") {
+                    (
+                        "200 OK",
+                        r#"{"tracks":[{"title":"A","video_id":"aaaaaaaaaaa"},{"title":"B","video_id":"bbbbbbbbbbb"}],"source":"taste"}"#,
+                    )
+                } else if first_line.starts_with("GET /api/track/missing1234/smart-repeat") {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"available":true,"bpm":120.0,"beats":[0.5,1.0],"last_branch":180.0,"jumps":[{"enter":12.0,"exit":180.0,"distance":0.1}]}"#,
+                    )
+                };
+                write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = Client::new(&format!("http://{addr}"), Some("tok".into())).unwrap();
+
+        let ex = rt.block_on(c.taste_exclusions()).unwrap();
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0].kind, "track");
+        assert_eq!(ex[0].target_id, "abc12345678");
+
+        let flows = rt.block_on(c.flows()).unwrap();
+        assert_eq!(flows.flows.len(), 1);
+        assert_eq!(flows.flows[0].id, "f1");
+        assert_eq!(flows.templates.len(), 1);
+        assert_eq!(flows.templates[0].id, "tpl-focus");
+
+        let br = rt.block_on(c.bridge("aaaaaaaaaaa", "bbbbbbbbbbb", 10, &[])).unwrap();
+        assert_eq!(br.tracks.len(), 2);
+        assert_eq!(br.source.as_deref(), Some("taste"));
+
+        let missing = rt.block_on(c.smart_repeat("missing1234")).unwrap();
+        assert!(!missing.available);
+
+        let plan = rt.block_on(c.smart_repeat("abc12345678")).unwrap();
+        assert!(plan.available);
+        assert_eq!(plan.jumps.len(), 1);
+        assert_eq!(plan.last_branch, Some(180.0));
+
+        server.join().unwrap();
     }
 }

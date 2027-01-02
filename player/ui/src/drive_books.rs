@@ -1259,7 +1259,7 @@ fn a_book_goes_on_through_its_files_and_after_a_broken_line() {
     r.d.kept = Some(Vec::new());
     r.say(book_msg(Bk::Checked(TIME_MACHINE.into(), Err("network: refused".into()))));
     assert!(r.d.app.offline.is_some() && !r.d.app.audio_playing());
-    r.say(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+    r.say(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
     assert_eq!((r.loaded().1, r.d.app.audio_playing(), r.d.app.position()), (50.0, true, 335.0));
 }
 

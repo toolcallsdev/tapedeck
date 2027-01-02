@@ -11,15 +11,17 @@ use iced::Task;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tapedeck_core::{Error, Friends, JamCall, JamState, Jams, Person, Share, SharedList, Track, WithMe};
+use tapedeck_core::{
+    Error, Friends, JAM_DRIFT_SEEK_THRESHOLD_MS, JamCall, JamState, JamSyncAction, Jams, Person, Share, SharedList,
+    Track, WithMe, compute_jam_sync_correction,
+};
 
 /// The friends list reloads this often while it can be seen.
 pub const POLL_MS: u64 = 10_000;
 /// Invitations are looked for on every poll, because whoever invites is waiting; the rest on every third.
 const REST_EVERY: u32 = 3;
-/// Further from the jam's clock than this, the song jumps to it. This player can't change speed, so it corrects by
-/// seeking, and not for less than an ear notices.
-const DRIFT_S: f64 = 1.0;
+/// Hard-seek threshold (seconds) matching `JAM_DRIFT_SEEK_THRESHOLD_MS` (`450 ms`).
+const SEEK_THRESHOLD_S: f64 = JAM_DRIFT_SEEK_THRESHOLD_MS / 1000.0;
 /// After a jump, give the stream this long to fill before judging the clock again.
 const SETTLE: Duration = Duration::from_secs(5);
 /// Longest wait between tries when the server stops answering in a jam.
@@ -47,6 +49,8 @@ pub struct Jam {
     lag: f64,
     sought: f64,
     strikes: u32,
+    /// Last playback rate applied for invisible drift nudging (`0.97..=1.03`, `1.0` when held/idle).
+    rate: f32,
     /// The question for news that is on its way. Asking again, or leaving, takes it back: there is never a second one.
     poll: Option<iced::task::Handle>,
 }
@@ -409,8 +413,32 @@ impl App {
 
     /// Paused on this device only (sleep timer, headphones gone, Pause): it stays paused whatever the jam does, until Play.
     pub(crate) fn jam_hold(&mut self) {
+        self.jam_reset_rate();
         if let Some(j) = &mut self.social.jam {
             (j.held, j.pausing) = (true, false);
+        }
+    }
+
+    fn jam_set_rate(&mut self, rate: f32) {
+        if let Some(j) = &mut self.social.jam {
+            if (j.rate - rate).abs() <= 1e-4 {
+                return;
+            }
+            j.rate = rate;
+        }
+        if !self.books.player.on() {
+            self.audio.set_speed(rate);
+        }
+    }
+
+    pub(crate) fn jam_reset_rate(&mut self) {
+        let changed = self.social.jam.as_mut().is_none_or(|j| {
+            let was = j.rate;
+            j.rate = 1.0;
+            (was - 1.0).abs() > 1e-4
+        });
+        if changed && !self.books.player.on() {
+            self.audio.set_speed(1.0);
         }
     }
 
@@ -447,6 +475,7 @@ impl App {
         let ended = s.state == "ended";
         if new && !ended {
             self.take_control(); // Listen Along would go on moving the player too
+            self.disable_smart_repeat();
             self.play_seq += 1; // and a radio still on its way would play for everyone here
         }
         match &mut self.social.jam {
@@ -476,6 +505,7 @@ impl App {
                     lag: 0.0,
                     sought: -1.0,
                     strikes: 0,
+                    rate: 1.0,
                     poll: None,
                 });
             }
@@ -484,6 +514,7 @@ impl App {
         let Some(jam) = &self.social.jam else { return Task::none() };
         if ended {
             let said = over(jam.state.reason.as_deref(), &jam.state.name);
+            self.jam_reset_rate();
             self.social.jam = None;
             self.queue_unmirror();
             return self.toast(said);
@@ -502,6 +533,9 @@ impl App {
         if let Some(j) = &mut self.social.jam {
             j.turn = item;
         }
+        if !same || paused {
+            self.jam_reset_rate();
+        }
         self.set_playing_from(Some(name));
         // Nobody's name on a song: it was on the host's list or Autoplay picked it. The jam doesn't say which.
         let load = self.queue_mirror(tracks, index, HashSet::new(), same, paused);
@@ -509,7 +543,7 @@ impl App {
             self.play_state(!paused);
             // A new turn starts where the others are. In the same turn only a real jump (someone moved the seek bar) is
             // followed at once; small drift is `jam_tick`'s.
-            if !same || (self.position() - target).abs() > DRIFT_S + LAG_MAX_S || paused {
+            if !same || (self.position() - target).abs() > SEEK_THRESHOLD_S + LAG_MAX_S || paused {
                 self.jam_seek(target);
             }
         }
@@ -517,6 +551,7 @@ impl App {
     }
 
     fn jam_seek(&mut self, to: f64) {
+        self.jam_reset_rate();
         self.seek_here(to);
         if let Some(j) = &mut self.social.jam {
             j.corrected = Instant::now();
@@ -524,27 +559,53 @@ impl App {
         }
     }
 
-    /// Each tick in a jam: jump back to the shared clock when this player has drifted from it.
+    /// Each tick in a jam: converge invisibly via `±3%` playback-rate nudging for `80..=450 ms` drift,
+    /// restoring `1.0x` inside `< 80 ms` and hard-seeking only beyond `450 ms` (with settle window).
     pub(crate) fn jam_tick(&mut self) {
         let (playing, at, end) = (self.audio_playing(), self.position(), self.duration());
-        let Some(j) = &mut self.social.jam else { return };
-        if j.held || j.state.paused || !playing || at <= 0.0 || j.corrected.elapsed() < j.settle() {
+        let expected_s = {
+            let Some(j) = &self.social.jam else { return };
+            if j.held || j.state.paused || !playing {
+                None
+            } else if at <= 0.0 || j.corrected.elapsed() < j.settle() {
+                return;
+            } else if (at - j.sought).abs() < 0.2 && j.corrected.elapsed() < 4 * j.settle() {
+                // Still filling its buffer after the last jump: another jump would only start that over.
+                return;
+            } else {
+                Some(j.target(now_ms()))
+            }
+        };
+        let Some(expected_s) = expected_s else {
+            self.jam_reset_rate();
             return;
-        }
-        // Still filling its buffer after the last jump: another jump would only start that over.
-        if (at - j.sought).abs() < 0.2 && j.corrected.elapsed() < 4 * j.settle() {
-            return;
-        }
-        let behind = j.target(now_ms()) - at;
-        if behind.abs() <= DRIFT_S {
-            j.strikes = 0;
-            return;
-        }
-        j.strikes += 1;
-        j.lag = (j.lag + behind).clamp(0.0, LAG_MAX_S);
-        let to = j.target(now_ms()) + j.lag;
-        if end <= 0.0 || to < end - 1.0 {
-            self.jam_seek(to);
+        };
+        match compute_jam_sync_correction(at * 1000.0, expected_s * 1000.0) {
+            JamSyncAction::Hold => {
+                if let Some(j) = &mut self.social.jam {
+                    j.strikes = 0;
+                }
+                self.jam_set_rate(1.0);
+            }
+            JamSyncAction::NudgeRate(rate) => {
+                if let Some(j) = &mut self.social.jam {
+                    j.strikes = 0;
+                }
+                self.jam_set_rate(rate);
+            }
+            JamSyncAction::Seek(target_s) => {
+                let to = {
+                    let Some(j) = &mut self.social.jam else { return };
+                    let behind = expected_s - at;
+                    j.strikes += 1;
+                    j.lag = (j.lag + behind).clamp(0.0, LAG_MAX_S);
+                    target_s + j.lag
+                };
+                self.jam_reset_rate();
+                if end <= 0.0 || to < end - 1.0 {
+                    self.jam_seek(to);
+                }
+            }
         }
     }
 
@@ -781,6 +842,7 @@ impl App {
             Msg::Polled(id, Err(e)) => {
                 // The last one: they may not use jams any more (a 403).
                 if e.contains("not found") || e.contains("not in") || e.contains("let you use jams") {
+                    self.jam_reset_rate();
                     self.social.jam = None;
                     self.queue_unmirror();
                     return self.toast("That jam is over.".into());
@@ -818,6 +880,7 @@ impl App {
                 Task::perform(async move { c.jam_invite(&id, json!({ "to": "backrooms" })).await.map_err(words) }, move |r| back(s_, Msg::Acted(r)))
             }
             Msg::Leave => {
+                self.jam_reset_rate();
                 let Some(jam) = self.social.jam.take() else { return Task::none() };
                 self.queue_unmirror();
                 let (id, host) = (jam.state.id.clone(), jam.host());
@@ -906,7 +969,7 @@ mod tests {
     #[test]
     fn the_jams_clock_runs_from_the_fastest_answer() {
         let s = JamState { position_ms: 10_000.0, server_now_ms: 1_000_000.0, ..Default::default() };
-        let mut j = Jam { state: s, offset_ms: 500.0, turn: None, corrected: Instant::now(), fails: 0, ended: None, held: false, pausing: false, lag: 0.0, sought: 0.0, strikes: 0, poll: None };
+        let mut j = Jam { state: s, offset_ms: 500.0, turn: None, corrected: Instant::now(), fails: 0, ended: None, held: false, pausing: false, lag: 0.0, sought: 0.0, strikes: 0, rate: 1.0, poll: None };
         // 3 s after the server said 10 s, on a clock 500 ms ahead of it.
         assert_eq!(j.target(1_003_500.0), 13.0);
         j.state.paused = true;

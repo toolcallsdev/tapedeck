@@ -199,6 +199,12 @@ impl SessionStore for Keychain {
     fn save_low_memory(&self, on: bool) {
         save_switch("low_memory", on);
     }
+    fn mini_player(&self) -> bool {
+        switched_on("mini_player")
+    }
+    fn save_mini_player(&self, on: bool) {
+        save_switch("mini_player", on);
+    }
     fn book_speed(&self) -> Option<f32> {
         std::fs::read_to_string(support_file("book_speed")?).ok()?.trim().parse().ok()
     }

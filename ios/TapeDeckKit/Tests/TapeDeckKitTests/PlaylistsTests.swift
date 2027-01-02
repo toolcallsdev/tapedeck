@@ -383,12 +383,19 @@ final class ExportTests: XCTestCase {
 
     func testAFolderSendsLibraryFilesWithSpotifysHistoryAndNeverOtherHistoryOrVideos() throws {
         let d = try scratch("folder")
+        let ytRow = #"[{"header":"YouTube Music","title":"Watched Song","titleUrl":"https://music.youtube.com/watch?v=abc12345678","time":"2026-05-01T12:00:00Z"}]"#
         try write(#"{"playlists":[]}"#, d.appendingPathComponent("Spotify Account Data/Playlist1.json"))
         try write("[]", d.appendingPathComponent("Spotify Account Data/StreamingHistory_music_0.json"))
-        try write("[]", d.appendingPathComponent("Spotify Account Data/watch-history.json"))
+        try write("[]", d.appendingPathComponent("Spotify Account Data/search-history.json"))
+        try write(ytRow, d.appendingPathComponent("Takeout/YouTube/history/watch-history.json"))
+        try write(ytRow, d.appendingPathComponent("Takeout/YouTube/history/historial de reproducciones.json"))
         try write("x", d.appendingPathComponent("Spotify Account Data/clip.mp4"))
-        XCTAssertEqual(try Export.read([d]), .files(files: ["Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#,
-                                                            "Spotify Account Data/StreamingHistory_music_0.json": "[]"], zips: [:], skipped: []))
+        XCTAssertEqual(try Export.read([d]), .files(files: [
+            "Spotify Account Data/Playlist1.json": #"{"playlists":[]}"#,
+            "Spotify Account Data/StreamingHistory_music_0.json": "[]",
+            "Takeout/YouTube/history/watch-history.json": ytRow,
+            "Takeout/YouTube/history/historial de reproducciones.json": ytRow,
+        ], zips: [:], skipped: []))
         // The lifetime history comes in a download of its own.
         let only = try scratch("history")
         try write("[]", only.appendingPathComponent("Streaming_History_Audio_2020_0.json"))

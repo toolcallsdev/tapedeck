@@ -48,9 +48,10 @@ public enum Export {
     /// Files and folders looked at, and how deep, before a folder is called "not an export".
     static let entriesMax = 20_000
     static let depthMax = 12
-    /// Other services' play history, searches and comments are never sent (the same list as the Mac app). Spotify's
-    /// listening history is: it counts in Recap.
-    static let skip = ["watch-history", "search-history", "play activity", "container activity", "comments"]
+    /// Searches, Apple play-activity CSVs and comments are never sent (the same list as the Mac app). Spotify's
+    /// listening history and YouTube Takeout `watch-history.json` (plus localized JSON equivalents) travel so Recap
+    /// and taste import can read them.
+    static let skip = ["search-history", "play activity", "container activity", "comments"]
 
     static let tooMany = "That folder has too many files to be a music export. Choose the folder your music service sent you."
 
@@ -97,7 +98,24 @@ public enum Export {
 
     static func isSkipped(_ inside: String) -> Bool {
         let low = inside.lowercased()
+        if low.contains("watch-history") && !isYouTubeTakeoutPath(inside) { return true }
         return skip.contains { low.contains($0) }
+    }
+
+    /// True when `path` ends with Google Takeout's English `watch-history.json` filename.
+    public static func isYouTubeTakeoutPath(_ path: String) -> Bool {
+        let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
+        return name.lowercased() == "watch-history.json"
+    }
+
+    /// Google Takeout localizes the history filename to the account's language (e.g. Spanish
+    /// `historial de reproducciones.json`). Detect YouTube Takeout history JSON by its row shape.
+    public static func isYouTubeTakeoutHistoryJSON(_ raw: String) -> Bool {
+        guard let data = raw.data(using: .utf8),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
+        return rows.contains { row in
+            row["header"] is String && row["titleUrl"] is String && row["time"] is String
+        }
     }
 
     /// UTF-8, or UTF-16 with a byte-order mark (the Music app's plain-text playlist export).

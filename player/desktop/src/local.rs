@@ -2394,6 +2394,12 @@ impl SessionStore for DesktopStore {
     fn save_low_memory(&self, on: bool) {
         self.inner.save_low_memory(on)
     }
+    fn mini_player(&self) -> bool {
+        self.inner.mini_player()
+    }
+    fn save_mini_player(&self, on: bool) {
+        self.inner.save_mini_player(on)
+    }
 }
 
 #[cfg(test)]

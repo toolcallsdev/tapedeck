@@ -117,6 +117,9 @@ pub struct Feed {
     #[serde(default)]
     pub cold_start: bool,
     pub shelves: Vec<Shelf>,
+    /// Optional "Start with a song" picks for instant radio-style launches (default empty on older servers).
+    #[serde(default)]
+    pub start_with_song: Vec<Track>,
 }
 
 impl Feed {
@@ -511,6 +514,15 @@ pub struct Status {
     pub proxy_configured: Option<bool>,
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// Optional server capability flags (`API_FEATURES`); empty on older servers.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl Status {
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f == name)
+    }
 }
 
 /// `GET/PUT /api/privacy/settings` and `POST /api/privacy/visitor/reset`.
@@ -566,6 +578,15 @@ pub struct Health {
     pub name: String,
     #[serde(default)]
     pub version: Option<String>,
+    /// Optional server capability flags (`API_FEATURES`); empty on older servers.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl Health {
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().any(|f| f == name)
+    }
 }
 
 /// Agent permission names `PUT /api/permissions` accepts, one at a time from the Privacy page.
@@ -1220,4 +1241,177 @@ pub struct JamCall {
 pub struct Jams {
     pub jam: Option<JamState>,
     pub invites: Vec<JamCall>,
+}
+
+// ---- Aurral client upgrades: Taste Exclusions/Blocklist, Editable Flows, Song Bridge --------
+
+/// `GET/POST/DELETE /api/taste/exclusions`: exclude a track or playlist from taste profile calculations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TasteExclusion {
+    pub id: Option<i64>,
+    /// `"track"` | `"playlist"`
+    pub kind: String,
+    pub target_id: String,
+    pub created: Option<f64>,
+}
+
+/// `GET/POST/DELETE /api/taste/blocklist`: block an artist or genre from recommendations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TasteBlockItem {
+    pub id: Option<i64>,
+    /// `"artist"` | `"genre"`
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    pub created: Option<f64>,
+}
+
+/// Relative mix weights for an editable Flow (`lib/flows.ts` `FlowMix`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowMixWeights {
+    pub discover: f32,
+    pub mix: f32,
+    pub trending: f32,
+    pub focus: f32,
+    #[serde(alias = "newReleases")]
+    pub new_releases: f32,
+    pub favorites: f32,
+}
+
+impl Default for FlowMixWeights {
+    fn default() -> Self {
+        Self {
+            discover: 34.0,
+            mix: 33.0,
+            trending: 33.0,
+            focus: 0.0,
+            new_releases: 0.0,
+            favorites: 0.0,
+        }
+    }
+}
+
+/// Editable Flow recipe (`POST /api/flows`, `PUT /api/flows/{id}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowRecipe {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    pub size: u32,
+    pub mix: FlowMixWeights,
+    pub genres: Vec<String>,
+    pub artists: Vec<String>,
+    #[serde(alias = "excludeArtists")]
+    pub exclude_artists: Vec<String>,
+    #[serde(alias = "yearFrom")]
+    pub year_from: Option<i32>,
+    #[serde(alias = "yearTo")]
+    pub year_to: Option<i32>,
+    #[serde(alias = "scheduleDays")]
+    pub schedule_days: Vec<u8>,
+    #[serde(alias = "scheduleTime")]
+    pub schedule_time: Option<String>,
+}
+
+impl Default for FlowRecipe {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            description: None,
+            template: None,
+            size: 30,
+            mix: FlowMixWeights::default(),
+            genres: Vec::new(),
+            artists: Vec::new(),
+            exclude_artists: Vec::new(),
+            year_from: None,
+            year_to: None,
+            schedule_days: Vec::new(),
+            schedule_time: None,
+        }
+    }
+}
+
+/// Summary row in `GET /api/flows`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FlowSummary {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub template: Option<String>,
+    pub count: u32,
+    pub covers: Vec<String>,
+    #[serde(alias = "refreshedAt")]
+    pub refreshed_at: Option<f64>,
+    pub recipe: Option<FlowRecipe>,
+}
+
+/// One track inside a Flow, with an optional human-readable explanation (`reason`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FlowTrack {
+    #[serde(flatten)]
+    pub track: Track,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Full Flow payload (`GET/POST/PUT /api/flows/{id}`, `POST /api/flows/{id}/refresh`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FlowDetail {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub recipe: FlowRecipe,
+    pub tracks: Vec<FlowTrack>,
+    #[serde(alias = "refreshedAt")]
+    pub refreshed_at: Option<f64>,
+}
+
+/// A starter template returned alongside flows for one-click Flow creation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FlowTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub recipe: FlowRecipe,
+}
+
+/// Response for `GET /api/flows` (supports both `{ flows, templates }` and bare `[FlowSummary]`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlowsResponse {
+    pub flows: Vec<FlowSummary>,
+    pub templates: Vec<FlowTemplate>,
+}
+
+/// Request payload for `POST /api/bridge`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BridgeRequest {
+    pub from_id: String,
+    pub to_id: String,
+    pub length: u8,
+    #[serde(default)]
+    pub avoid: Vec<String>,
+}
+
+/// Result of `POST /api/bridge`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BridgeResult {
+    pub tracks: Vec<Track>,
+    pub from: Option<Track>,
+    pub to: Option<Track>,
+    pub source: Option<String>,
 }

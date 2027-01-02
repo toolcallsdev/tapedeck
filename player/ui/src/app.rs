@@ -10,15 +10,16 @@ use iced::keyboard::{self, Key as K, Modifiers, key::Named};
 use iced::widget::{Id, operation, scrollable};
 use iced::{Color, Event, Point, Size, Subscription, Task, window};
 use lru::LruCache;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant, SystemTime};
 use tapedeck_core::queue::Effect;
 use tapedeck_core::{
-    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind,
-    Lyrics, MyPlaylist, MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivacySettings,
-    PrivateRule, ProxyInfo, ProxyTestResult, Queue, Repeat, ResetTasteResult, SearchAll, SpotifyImport, Status, Track,
-    WhoAmI, YoutubeReach,
+    Album, Artist, AudioBackend, BridgeResult, Client, DownloadItem, Feed, FlowDetail, FlowRecipe, FlowSummary,
+    FlowTemplate, FlowsResponse, Health, HistoryEntry, ImportJob, ImportStarted, Job, Kind, Lyrics, MyPlaylist,
+    MyPlaylistRow, NewPlaylist, PairLoginCode, Permission, Permissions, Playlist, PrivacySettings, PrivateRule,
+    ProxyInfo, ProxyTestResult, Queue, Repeat, ResetTasteResult, SearchAll, SmartRepeatPlan, SmartRepeatScheduler,
+    SpotifyImport, Status, TasteBlockItem, TasteExclusion, Track, WhoAmI, YoutubeReach,
 };
 
 /// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
@@ -103,6 +104,11 @@ pub trait SessionStore {
         false
     }
     fn save_low_memory(&self, _: bool) {}
+    /// Whether the floating mini-player mode is active (`false` by default).
+    fn mini_player(&self) -> bool {
+        false
+    }
+    fn save_mini_player(&self, _: bool) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -160,6 +166,14 @@ pub enum Route {
     Shelf(String),
     /// Your Profile page (the account menu's first row).
     Profile,
+}
+
+/// Flows sub-route state exposed for Stage 2 UI (kept separate from `Route` because `view/mod.rs`
+/// exhaustively matches `Route` and belongs exclusively to Stage 2 UI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowRoute {
+    List,
+    Detail(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -695,6 +709,66 @@ pub enum Message {
     ImportPoll(Instant),
     /// Open a web page in the browser (the desktop shell handles it).
     OpenLink(&'static str),
+    // ---- Aurral client core upgrades (wired for Stage 2 UI) --------------------------------
+    /// Toggle Smart Repeat ("Infinite Jukebox") beat-jumping for the current song.
+    ToggleSmartRepeat,
+    /// Server answer for `GET /api/track/{id}/smart-repeat`.
+    SmartRepeatLoaded(u64, String, Result<SmartRepeatPlan, String>),
+    /// Track multi-select on any list screen (`toggle`: Cmd/Ctrl-click, `range`: Shift-click).
+    SelectTrack { index: usize, toggle: bool, range: bool },
+    ClearSelection,
+    SelectionPlayNext,
+    SelectionAddToQueue,
+    SelectionAddToPlaylist(String),
+    SelectionRemoveFromPlaylist,
+    SelectionBatchDone(u64, Option<String>, Result<String, String>),
+    /// Floating mini-player toggle.
+    ToggleMiniPlayer,
+    SetMiniPlayer(bool),
+    /// Taste Exclusions & Blocklist.
+    LoadTasteControls,
+    TasteExclusionsLoaded(u64, Result<Vec<TasteExclusion>, String>),
+    TasteBlocklistLoaded(u64, Result<Vec<TasteBlockItem>, String>),
+    ToggleTrackTasteExclusion(String),
+    TogglePlaylistTasteExclusion(String),
+    TasteExclusionChanged(u64, String, String, bool, Result<(), String>),
+    BlockArtist { key: String, label: String },
+    UnblockArtist(String),
+    BlockGenre { key: String, label: String },
+    UnblockGenre(String),
+    TasteBlocklistChanged(u64, String, String, String, bool, Result<(), String>),
+    /// Editable Flows.
+    OpenFlows,
+    OpenFlow(String),
+    CloseFlows,
+    LoadFlows,
+    FlowsLoaded(u64, Result<FlowsResponse, String>),
+    FlowLoaded(u64, String, Result<FlowDetail, String>),
+    CreateFlowFromTemplate(String),
+    SaveFlow(FlowRecipe),
+    FlowSaved(u64, Result<FlowDetail, String>),
+    RefreshFlow(String),
+    SnapshotFlowToPlaylist(String),
+    FlowSnapshotted(u64, Result<NewPlaylist, String>),
+    DeleteFlow(String),
+    FlowDeleted(u64, String, Result<(), String>),
+    /// Bridge Two Songs.
+    OpenBridge,
+    CloseBridge,
+    BridgeSearchSeeds(String),
+    BridgeSeedsLoaded(u64, Result<Vec<Track>, String>),
+    BridgeSetFrom(Track),
+    BridgeSetTo(Track),
+    BridgeSetLength(u8),
+    BridgeGenerate,
+    BridgeTryAnother,
+    BridgeLoaded(u64, Result<BridgeResult, String>),
+    BridgePlay,
+    BridgeSavePlaylist(String),
+    BridgePlaylistSaved(u64, Result<NewPlaylist, String>),
+    /// Discover "Start with a song": play immediately and queue radio/similar tracks.
+    StartWithSong(Track),
+    StartWithSongRadioLoaded(u64, String, Result<Vec<Track>, String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -890,6 +964,29 @@ fn needs_server(m: &Message) -> bool {
             | Message::NewPlaylist(_)
             | Message::AddToPlaylist(..)
             | Message::Shuffle
+            | Message::ToggleSmartRepeat
+            | Message::StartWithSong(_)
+            | Message::SelectionAddToPlaylist(_)
+            | Message::SelectionRemoveFromPlaylist
+            | Message::LoadTasteControls
+            | Message::ToggleTrackTasteExclusion(_)
+            | Message::TogglePlaylistTasteExclusion(_)
+            | Message::BlockArtist { .. }
+            | Message::UnblockArtist(_)
+            | Message::BlockGenre { .. }
+            | Message::UnblockGenre(_)
+            | Message::OpenFlows
+            | Message::OpenFlow(_)
+            | Message::LoadFlows
+            | Message::CreateFlowFromTemplate(_)
+            | Message::SaveFlow(_)
+            | Message::RefreshFlow(_)
+            | Message::SnapshotFlowToPlaylist(_)
+            | Message::DeleteFlow(_)
+            | Message::BridgeSearchSeeds(_)
+            | Message::BridgeGenerate
+            | Message::BridgeTryAnother
+            | Message::BridgeSavePlaylist(_)
     ) || matches!(m, Message::Books(b) if matches!(**b, crate::books::Msg::Play(..)))
 }
 
@@ -1375,6 +1472,34 @@ pub struct App {
     pub(crate) beat_glow: f32,
     /// Last state pushed to `audio.set_tap_enabled` so we only notify the backend on changes.
     tap_enabled: bool,
+    // ---- Aurral client core state (non-UI, consumed by Stage 2 UI) -------------------------
+    /// Smart Repeat ("Infinite Jukebox") active flag and server-supplied beat/jump plan.
+    pub smart_repeat: bool,
+    pub smart_repeat_plan: Option<SmartRepeatPlan>,
+    pub(crate) smart_repeat_loading: bool,
+    smart_repeat_track: Option<String>,
+    smart_repeat_scheduler: Option<SmartRepeatScheduler>,
+    /// Multi-select indices into `list_rows()` on the active list route.
+    pub(crate) selected_tracks: BTreeSet<usize>,
+    selection_anchor: Option<usize>,
+    /// Floating mini-player toggle (persisted via `SessionStore`).
+    pub(crate) mini_player: bool,
+    /// Taste exclusions (tracks/playlists) and blocklist (artists/genres).
+    pub(crate) taste_exclusions: Load<Vec<TasteExclusion>>,
+    pub(crate) taste_blocklist: Load<Vec<TasteBlockItem>>,
+    /// Editable Flows state and active flow route.
+    pub(crate) flow_route: Option<FlowRoute>,
+    pub(crate) flows: Load<Vec<FlowSummary>>,
+    pub(crate) flow_templates: Vec<FlowTemplate>,
+    pub(crate) active_flow: Load<FlowDetail>,
+    /// Bridge Two Songs state.
+    pub(crate) bridge_open: bool,
+    pub(crate) bridge_from: Option<Track>,
+    pub(crate) bridge_to: Option<Track>,
+    pub(crate) bridge_length: u8,
+    pub(crate) bridge_avoid: Vec<String>,
+    pub(crate) bridge_seeds: Load<Vec<Track>>,
+    pub(crate) bridge_result: Load<BridgeResult>,
 }
 
 fn feed_cache_path(base: &str) -> Option<std::path::PathBuf> {
@@ -1591,6 +1716,7 @@ impl App {
         let include_videos = store.include_videos();
         let spatial = store.spatial();
         let low_memory = store.low_memory();
+        let mini_player = store.mini_player();
         audio.set_spatial(spatial);
         let mut covers = Covers::default();
         if low_memory {
@@ -1780,6 +1906,27 @@ impl App {
             pace: FramePace::default(),
             beat_glow: 0.0,
             tap_enabled: false,
+            smart_repeat: false,
+            smart_repeat_plan: None,
+            smart_repeat_loading: false,
+            smart_repeat_track: None,
+            smart_repeat_scheduler: None,
+            selected_tracks: BTreeSet::new(),
+            selection_anchor: None,
+            mini_player,
+            taste_exclusions: Load::Idle,
+            taste_blocklist: Load::Idle,
+            flow_route: None,
+            flows: Load::Idle,
+            flow_templates: Vec::new(),
+            active_flow: Load::Idle,
+            bridge_open: false,
+            bridge_from: None,
+            bridge_to: None,
+            bridge_length: 10,
+            bridge_avoid: Vec::new(),
+            bridge_seeds: Load::Idle,
+            bridge_result: Load::Idle,
         };
         app.restore_book_speed();
         let task = if signed_in {
@@ -2212,10 +2359,113 @@ impl App {
             (true, false) => self.audio.play(),
             (false, true) => {
                 self.audio.pause();
+                if !self.books.player.on() {
+                    self.audio.set_speed(1.0);
+                }
+                self.disable_smart_repeat();
                 self.queue.on_pause();
             }
             _ => {}
         }
+    }
+
+    /// True if the connected server advertises capability `name` in `/api/status` (or `/api/health`).
+    #[allow(dead_code)]
+    pub(crate) fn has_feature(&self, name: &str) -> bool {
+        self.status.ready().is_some_and(|s| s.has_feature(name))
+            || self.login_health.ready().is_some_and(|h| h.has_feature(name))
+    }
+
+    /// Disable Smart Repeat (called on pause, track switch, stop, or Jam entry).
+    pub(crate) fn disable_smart_repeat(&mut self) {
+        self.smart_repeat = false;
+        self.smart_repeat_loading = false;
+        self.smart_repeat_scheduler = None;
+    }
+
+    /// Clear Smart Repeat and any cached plan for the previous track.
+    fn clear_smart_repeat_track(&mut self) {
+        self.disable_smart_repeat();
+        self.smart_repeat_plan = None;
+        self.smart_repeat_track = None;
+    }
+
+    pub(crate) fn is_track_taste_excluded(&self, id: &str) -> bool {
+        self.taste_exclusions
+            .ready()
+            .is_some_and(|l| l.iter().any(|e| e.kind == "track" && e.target_id == id))
+    }
+
+    pub(crate) fn is_playlist_taste_excluded(&self, id: &str) -> bool {
+        self.taste_exclusions
+            .ready()
+            .is_some_and(|l| l.iter().any(|e| e.kind == "playlist" && e.target_id == id))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_artist_blocked(&self, key: &str) -> bool {
+        self.taste_blocklist
+            .ready()
+            .is_some_and(|l| l.iter().any(|b| b.kind == "artist" && b.key == key))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_genre_blocked(&self, key: &str) -> bool {
+        self.taste_blocklist
+            .ready()
+            .is_some_and(|l| l.iter().any(|b| b.kind == "genre" && b.key == key))
+    }
+
+    pub(crate) fn load_taste_controls(&mut self) -> Task<Message> {
+        let session = self.session_gen;
+        let (c1, c2) = (self.client.clone(), self.client.clone());
+        if !matches!(self.taste_exclusions, Load::Ready(_)) {
+            self.taste_exclusions = Load::Loading;
+        }
+        if !matches!(self.taste_blocklist, Load::Ready(_)) {
+            self.taste_blocklist = Load::Loading;
+        }
+        Task::batch([
+            Task::perform(async move { c1.taste_exclusions().await.map_err(err) }, move |r| {
+                Message::TasteExclusionsLoaded(session, r)
+            }),
+            Task::perform(async move { c2.taste_blocklist().await.map_err(err) }, move |r| {
+                Message::TasteBlocklistLoaded(session, r)
+            }),
+        ])
+    }
+
+    pub(crate) fn enter_flows(&mut self) -> Task<Message> {
+        self.flow_route = Some(FlowRoute::List);
+        self.selected_tracks.clear();
+        self.selection_anchor = None;
+        self.load_flows()
+    }
+
+    pub(crate) fn enter_flow_detail(&mut self, id: String) -> Task<Message> {
+        self.flow_route = Some(FlowRoute::Detail(id.clone()));
+        self.selected_tracks.clear();
+        self.selection_anchor = None;
+        let session = self.session_gen;
+        if self.active_flow.ready().is_none_or(|f| f.id != id) {
+            self.active_flow = Load::Loading;
+        }
+        let c = self.client.clone();
+        let of = id.clone();
+        Task::perform(async move { c.flow(&id).await.map_err(err) }, move |r| {
+            Message::FlowLoaded(session, of.clone(), r)
+        })
+    }
+
+    fn load_flows(&mut self) -> Task<Message> {
+        let session = self.session_gen;
+        if !matches!(self.flows, Load::Ready(_)) {
+            self.flows = Load::Loading;
+        }
+        let c = self.client.clone();
+        Task::perform(async move { c.flows().await.map_err(err) }, move |r| {
+            Message::FlowsLoaded(session, r)
+        })
     }
 
     pub(crate) fn queue_tracks(&self) -> &[Track] {
@@ -2821,6 +3071,7 @@ impl App {
                     // A new try: an old failure of this song must not keep its next failure quiet.
                     self.row_errors.remove(&video_id);
                     self.preloaded_next = None;
+                    self.audio.set_speed(1.0);
                     let url = self.client.stream_url(&video_id);
                     let seamless = gapless_url.is_some_and(|g| g == url);
                     let t0 = Instant::now();
@@ -2863,6 +3114,8 @@ impl App {
                 Effect::Pause => self.audio.pause(),
                 Effect::Stop => {
                     tasks.push(self.book_leave());
+                    self.clear_smart_repeat_track();
+                    self.audio.set_speed(1.0);
                     // Nothing left to play: a sleep timer would otherwise fire on whatever plays next.
                     self.sleep = None;
                     self.sleep_gain = 1.0;
@@ -2884,6 +3137,7 @@ impl App {
             self.toast = None;
             self.toast_retry = None;
         }
+        self.clear_smart_repeat_track();
         self.held_at_end = false;
         self.position = 0.0;
         self.reported_playing = false;
@@ -2989,6 +3243,9 @@ impl App {
         self.speakers = None;
         // A new playlist's name takes focus only on its own page (OpenNewPlaylist sets this after entering).
         self.pl_focus = false;
+        self.selected_tracks.clear();
+        self.selection_anchor = None;
+        self.flow_route = None;
         self.list_view.0 = 0.0;
         self.book_page_opens();
         let c = self.client.clone();
@@ -3385,6 +3642,10 @@ impl App {
     fn pause_here(&mut self) {
         self.take_control();
         self.play_seq += 1;
+        self.disable_smart_repeat();
+        if !self.books.player.on() {
+            self.audio.set_speed(1.0);
+        }
         self.audio.pause();
         self.queue.on_pause();
         self.jam_hold();
@@ -3598,6 +3859,22 @@ impl App {
                 self.admin = Default::default();
                 self.social = Default::default();
                 self.queue.unmirror();
+                self.clear_smart_repeat_track();
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                self.taste_exclusions = Load::Idle;
+                self.taste_blocklist = Load::Idle;
+                self.flow_route = None;
+                self.flows = Load::Idle;
+                self.flow_templates.clear();
+                self.active_flow = Load::Idle;
+                self.bridge_open = false;
+                self.bridge_from = None;
+                self.bridge_to = None;
+                self.bridge_length = 10;
+                self.bridge_avoid.clear();
+                self.bridge_seeds = Load::Idle;
+                self.bridge_result = Load::Idle;
                 self.menu = None;
                 self.row_errors.clear();
                 self.side_albums.clear();
@@ -4234,6 +4511,10 @@ impl App {
             }
             Message::TogglePlay => {
                 if self.audio.is_playing() {
+                    self.disable_smart_repeat();
+                    if !self.books.player.on() {
+                        self.audio.set_speed(1.0);
+                    }
                     self.audio.pause();
                     self.queue.on_pause();
                 } else if self.queue.current().is_some() {
@@ -4247,6 +4528,9 @@ impl App {
                 self.audio.seek(s);
                 self.position = s;
                 self.seek_drag = None;
+                if let Some(sched) = &mut self.smart_repeat_scheduler {
+                    sched.notify_seek(s);
+                }
                 Task::none()
             }
             Message::SeekDrag(s) => {
@@ -5810,7 +6094,721 @@ impl App {
                 self.start_list(&rows, 0)
             }
             Message::Ignore => Task::none(),
+            // ---- Aurral client core message handlers ---------------------------------------
+            Message::ToggleSmartRepeat => {
+                if self.smart_repeat {
+                    self.disable_smart_repeat();
+                    return Task::none();
+                }
+                if self.social.jam.is_some() {
+                    return self.toast("Smart Repeat isn't available during a jam.".into());
+                }
+                if self.books.player.on() {
+                    return self.toast("Smart Repeat is for songs.".into());
+                }
+                let Some(vid) = self.queue.current().and_then(|t| t.video_id.clone()) else {
+                    return self.toast("Play a song first to enable Smart Repeat.".into());
+                };
+                self.smart_repeat = true;
+                if self.smart_repeat_track.as_deref() == Some(vid.as_str())
+                    && let Some(plan) = self.smart_repeat_plan.clone()
+                {
+                    if plan.available && !plan.jumps.is_empty() {
+                        let mut sched = SmartRepeatScheduler::new(plan);
+                        sched.notify_seek(self.position);
+                        self.smart_repeat_scheduler = Some(sched);
+                        return Task::none();
+                    }
+                    self.smart_repeat = false;
+                    return self.toast("Smart Repeat isn't available for this song.".into());
+                }
+                self.smart_repeat_loading = true;
+                let session = self.session_gen;
+                let c = self.client.clone();
+                let id = vid.clone();
+                Task::perform(async move { c.smart_repeat(&vid).await.map_err(err) }, move |r| {
+                    Message::SmartRepeatLoaded(session, id.clone(), r)
+                })
+            }
+            Message::SmartRepeatLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::SmartRepeatLoaded(_, vid, res) => {
+                if self.queue.current().and_then(|t| t.video_id.as_deref()) != Some(vid.as_str()) {
+                    return Task::none();
+                }
+                self.smart_repeat_loading = false;
+                self.smart_repeat_track = Some(vid);
+                match res {
+                    Ok(plan) if plan.available && !plan.jumps.is_empty() => {
+                        self.smart_repeat_plan = Some(plan.clone());
+                        if self.smart_repeat {
+                            let mut sched = SmartRepeatScheduler::new(plan);
+                            sched.notify_seek(self.position);
+                            self.smart_repeat_scheduler = Some(sched);
+                        }
+                        Task::none()
+                    }
+                    Ok(_) => {
+                        self.smart_repeat_plan = None;
+                        self.smart_repeat_scheduler = None;
+                        if self.smart_repeat {
+                            self.smart_repeat = false;
+                            return self.toast("Smart Repeat isn't available for this song.".into());
+                        }
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.smart_repeat_plan = None;
+                        self.smart_repeat_scheduler = None;
+                        if self.smart_repeat {
+                            self.smart_repeat = false;
+                            return self.toast(
+                                needs_update(&e, "use Smart Repeat")
+                                    .unwrap_or_else(|| format!("Smart Repeat unavailable: {e}")),
+                            );
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::SelectTrack { index, toggle, range } => {
+                let len = self.list_rows().len();
+                if index >= len {
+                    return Task::none();
+                }
+                if range && let Some(anchor) = self.selection_anchor {
+                    let lo = anchor.min(index).min(len.saturating_sub(1));
+                    let hi = anchor.max(index).min(len.saturating_sub(1));
+                    if !toggle {
+                        self.selected_tracks.clear();
+                    }
+                    for i in lo..=hi {
+                        self.selected_tracks.insert(i);
+                    }
+                } else if toggle {
+                    if !self.selected_tracks.remove(&index) {
+                        self.selected_tracks.insert(index);
+                    }
+                    self.selection_anchor = Some(index);
+                } else {
+                    self.selected_tracks.clear();
+                    self.selected_tracks.insert(index);
+                    self.selection_anchor = Some(index);
+                }
+                Task::none()
+            }
+            Message::ClearSelection => {
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                Task::none()
+            }
+            Message::SelectionPlayNext => {
+                let rows = self.list_rows();
+                let tracks: Vec<Track> = self
+                    .selected_tracks
+                    .iter()
+                    .filter_map(|&i| rows.get(i).cloned())
+                    .filter(|t| t.video_id.is_some())
+                    .collect();
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                self.update(Message::PlayNextAll(tracks))
+            }
+            Message::SelectionAddToQueue => {
+                let rows = self.list_rows();
+                let tracks: Vec<Track> = self
+                    .selected_tracks
+                    .iter()
+                    .filter_map(|&i| rows.get(i).cloned())
+                    .filter(|t| t.video_id.is_some())
+                    .collect();
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                if let Some(sent) = self.jam_add(&tracks, false) {
+                    return sent;
+                }
+                if self.queue.current().is_none() {
+                    return self.update(Message::PlayList(tracks, 0));
+                }
+                let mut fx = Vec::new();
+                for t in &tracks {
+                    fx.extend(self.queue.enqueue(t, false, self.position));
+                }
+                fx.retain(|e| !matches!(e, Effect::Toast(_)));
+                let n = tracks.len();
+                let covers = self.want_covers(tracks.iter(), PX_SMALL, false);
+                let toast = self.toast(format!("Added {n} song{} to queue", if n == 1 { "" } else { "s" }));
+                Task::batch([self.run(fx), covers, toast])
+            }
+            Message::SelectionAddToPlaylist(pid) => {
+                let rows = self.list_rows();
+                let tracks: Vec<Track> = self
+                    .selected_tracks
+                    .iter()
+                    .filter_map(|&i| rows.get(i).cloned())
+                    .filter(|t| t.video_id.is_some())
+                    .collect();
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let session = self.session_gen;
+                let c = self.client.clone();
+                let reload_pid = pid.clone();
+                Task::perform(
+                    async move {
+                        let mut added = 0usize;
+                        for t in &tracks {
+                            c.add_to_playlist(&pid, t).await.map_err(err)?;
+                            added += 1;
+                        }
+                        Ok(format!("Added {added} song{} to playlist", if added == 1 { "" } else { "s" }))
+                    },
+                    move |r| Message::SelectionBatchDone(session, Some(reload_pid.clone()), r),
+                )
+            }
+            Message::SelectionRemoveFromPlaylist => {
+                let Route::MyPlaylist(pid) = self.route.clone() else {
+                    return Task::none();
+                };
+                let Some(pl) = self.my_playlist.ready() else {
+                    return Task::none();
+                };
+                let item_ids: Vec<i64> = self
+                    .selected_tracks
+                    .iter()
+                    .filter_map(|&i| pl.items.get(i).map(|item| item.id))
+                    .collect();
+                self.selected_tracks.clear();
+                self.selection_anchor = None;
+                if item_ids.is_empty() {
+                    return Task::none();
+                }
+                let session = self.session_gen;
+                let c = self.client.clone();
+                let reload_pid = pid.clone();
+                Task::perform(
+                    async move {
+                        let mut removed = 0usize;
+                        for id in item_ids {
+                            c.remove_from_playlist(&pid, id).await.map_err(err)?;
+                            removed += 1;
+                        }
+                        Ok(format!("Removed {removed} song{} from playlist", if removed == 1 { "" } else { "s" }))
+                    },
+                    move |r| Message::SelectionBatchDone(session, Some(reload_pid.clone()), r),
+                )
+            }
+            Message::SelectionBatchDone(session, _, _) if session != self.session_gen => Task::none(),
+            Message::SelectionBatchDone(_, reload_pid, Ok(msg)) => {
+                let reload = match reload_pid {
+                    Some(pid) if self.route == Route::MyPlaylist(pid.clone()) => {
+                        Task::batch([self.load_my_playlist(pid), self.load_my_playlists()])
+                    }
+                    Some(_) => self.load_my_playlists(),
+                    None => Task::none(),
+                };
+                Task::batch([reload, self.toast(msg)])
+            }
+            Message::SelectionBatchDone(_, _, Err(e)) => self.failed_or_signed_out(e, |a, e| a.toast(e)),
+            Message::ToggleMiniPlayer => {
+                self.mini_player = !self.mini_player;
+                self.store.save_mini_player(self.mini_player);
+                Task::none()
+            }
+            Message::SetMiniPlayer(on) => {
+                self.mini_player = on;
+                self.store.save_mini_player(on);
+                Task::none()
+            }
+            Message::LoadTasteControls => self.load_taste_controls(),
+            Message::TasteExclusionsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::TasteExclusionsLoaded(_, r) => {
+                match r {
+                    Ok(list) => self.taste_exclusions = Load::Ready(list),
+                    Err(e) if matches!(self.taste_exclusions, Load::Ready(_)) => {
+                        let _ = e;
+                    }
+                    Err(e) => self.taste_exclusions = Load::Failed(e),
+                }
+                Task::none()
+            }
+            Message::TasteBlocklistLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::TasteBlocklistLoaded(_, r) => {
+                match r {
+                    Ok(list) => self.taste_blocklist = Load::Ready(list),
+                    Err(e) if matches!(self.taste_blocklist, Load::Ready(_)) => {
+                        let _ = e;
+                    }
+                    Err(e) => self.taste_blocklist = Load::Failed(e),
+                }
+                Task::none()
+            }
+            Message::ToggleTrackTasteExclusion(target_id) => {
+                self.toggle_taste_exclusion("track", target_id)
+            }
+            Message::TogglePlaylistTasteExclusion(target_id) => {
+                self.toggle_taste_exclusion("playlist", target_id)
+            }
+            Message::TasteExclusionChanged(session, ..) if session != self.session_gen => Task::none(),
+            Message::TasteExclusionChanged(_, kind, target_id, now_excluded, Err(e)) => {
+                // Roll back optimistic state on failure.
+                if let Load::Ready(list) = &mut self.taste_exclusions {
+                    if now_excluded {
+                        list.retain(|item| !(item.kind == kind && item.target_id == target_id));
+                    } else if !list.iter().any(|item| item.kind == kind && item.target_id == target_id) {
+                        list.push(TasteExclusion { id: None, kind, target_id, created: None });
+                    }
+                }
+                self.failed_or_signed_out(e, |a, e| {
+                    a.toast(needs_update(&e, "exclude items from taste").unwrap_or_else(|| format!("Not saved: {e}")))
+                })
+            }
+            Message::TasteExclusionChanged(_, _, _, _, Ok(())) => Task::none(),
+            Message::BlockArtist { key, label } => self.set_taste_block("artist", key, label, true),
+            Message::UnblockArtist(key) => {
+                let label = self
+                    .taste_blocklist
+                    .ready()
+                    .and_then(|l| l.iter().find(|b| b.kind == "artist" && b.key == key).map(|b| b.label.clone()))
+                    .unwrap_or_else(|| key.clone());
+                self.set_taste_block("artist", key, label, false)
+            }
+            Message::BlockGenre { key, label } => self.set_taste_block("genre", key, label, true),
+            Message::UnblockGenre(key) => {
+                let label = self
+                    .taste_blocklist
+                    .ready()
+                    .and_then(|l| l.iter().find(|b| b.kind == "genre" && b.key == key).map(|b| b.label.clone()))
+                    .unwrap_or_else(|| key.clone());
+                self.set_taste_block("genre", key, label, false)
+            }
+            Message::TasteBlocklistChanged(session, ..) if session != self.session_gen => Task::none(),
+            Message::TasteBlocklistChanged(_, kind, key, label, now_blocked, Err(e)) => {
+                if let Load::Ready(list) = &mut self.taste_blocklist {
+                    if now_blocked {
+                        list.retain(|item| !(item.kind == kind && item.key == key));
+                    } else if !list.iter().any(|item| item.kind == kind && item.key == key) {
+                        list.push(TasteBlockItem { id: None, kind, key, label, created: None });
+                    }
+                }
+                self.failed_or_signed_out(e, |a, e| {
+                    a.toast(needs_update(&e, "manage your taste blocklist").unwrap_or_else(|| format!("Not saved: {e}")))
+                })
+            }
+            Message::TasteBlocklistChanged(_, _, _, _, _, Ok(())) => Task::none(),
+            Message::OpenFlows => self.enter_flows(),
+            Message::OpenFlow(id) => self.enter_flow_detail(id),
+            Message::CloseFlows => {
+                self.flow_route = None;
+                Task::none()
+            }
+            Message::LoadFlows => self.load_flows(),
+            Message::FlowsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::FlowsLoaded(_, Ok(resp)) => {
+                self.flow_templates = resp.templates;
+                let covers: Vec<Track> = resp
+                    .flows
+                    .iter()
+                    .flat_map(|f| f.covers.iter().take(4))
+                    .map(|c| Track { cover: Some(c.clone()), ..Default::default() })
+                    .collect();
+                self.flows = Load::Ready(resp.flows);
+                self.want_covers(covers.iter(), PX_SHELF, false)
+            }
+            Message::FlowsLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                if !matches!(a.flows, Load::Ready(_)) {
+                    a.flows = Load::Failed(e);
+                }
+            }),
+            Message::FlowLoaded(session, _, _) if session != self.session_gen => Task::none(),
+            Message::FlowLoaded(_, id, Ok(detail)) => {
+                if matches!(&self.flow_route, Some(FlowRoute::Detail(cur)) if cur != &id) {
+                    return Task::none();
+                }
+                let tracks: Vec<Track> = detail.tracks.iter().map(|t| t.track.clone()).collect();
+                self.active_flow = Load::Ready(detail);
+                self.want_covers(tracks.iter().take(40), PX_SMALL, true)
+            }
+            Message::FlowLoaded(_, _, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.active_flow = Load::Failed(e);
+            }),
+            Message::CreateFlowFromTemplate(template_id) => {
+                let session = self.session_gen;
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.create_flow_from_template(&template_id).await.map_err(err) },
+                    move |r| Message::FlowSaved(session, r),
+                )
+            }
+            Message::SaveFlow(recipe) => {
+                let session = self.session_gen;
+                let c = self.client.clone();
+                Task::perform(
+                    async move {
+                        match recipe.id.as_deref().filter(|id| !id.is_empty()) {
+                            Some(id) => c.update_flow(id, &recipe).await.map_err(err),
+                            None => c.create_flow(&recipe).await.map_err(err),
+                        }
+                    },
+                    move |r| Message::FlowSaved(session, r),
+                )
+            }
+            Message::FlowSaved(session, _) if session != self.session_gen => Task::none(),
+            Message::FlowSaved(_, Ok(detail)) => {
+                let id = detail.id.clone();
+                let name = detail.name.clone();
+                let tracks: Vec<Track> = detail.tracks.iter().map(|t| t.track.clone()).collect();
+                self.flow_route = Some(FlowRoute::Detail(id));
+                self.active_flow = Load::Ready(detail);
+                let covers = self.want_covers(tracks.iter().take(40), PX_SMALL, true);
+                Task::batch([self.load_flows(), covers, self.toast(format!("Saved flow {name}"))])
+            }
+            Message::FlowSaved(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.toast(needs_update(&e, "use Flows").unwrap_or_else(|| format!("Flow not saved: {e}")))
+            }),
+            Message::RefreshFlow(id) => {
+                let session = self.session_gen;
+                let c = self.client.clone();
+                let of = id.clone();
+                Task::perform(async move { c.refresh_flow(&id).await.map_err(err) }, move |r| {
+                    Message::FlowLoaded(session, of.clone(), r)
+                })
+            }
+            Message::SnapshotFlowToPlaylist(id) => {
+                let session = self.session_gen;
+                let c = self.client.clone();
+                Task::perform(async move { c.save_flow(&id, None).await.map_err(err) }, move |r| {
+                    Message::FlowSnapshotted(session, r)
+                })
+            }
+            Message::FlowSnapshotted(session, _) if session != self.session_gen => Task::none(),
+            Message::FlowSnapshotted(_, Ok(pl)) => {
+                let reload = self.load_my_playlists();
+                Task::batch([reload, self.toast(format!("Saved playlist {}", pl.name))])
+            }
+            Message::FlowSnapshotted(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.toast(needs_update(&e, "save a flow as a playlist").unwrap_or_else(|| format!("Not saved: {e}")))
+            }),
+            Message::DeleteFlow(id) => {
+                let session = self.session_gen;
+                let c = self.client.clone();
+                let of = id.clone();
+                Task::perform(async move { c.delete_flow(&id).await.map(|_| ()).map_err(err) }, move |r| {
+                    Message::FlowDeleted(session, of.clone(), r)
+                })
+            }
+            Message::FlowDeleted(session, _, _) if session != self.session_gen => Task::none(),
+            Message::FlowDeleted(_, id, Ok(())) => {
+                if let Load::Ready(list) = &mut self.flows {
+                    list.retain(|f| f.id != id);
+                }
+                if self.active_flow.ready().is_some_and(|f| f.id == id) {
+                    self.active_flow = Load::Idle;
+                }
+                if matches!(&self.flow_route, Some(FlowRoute::Detail(cur)) if cur == &id) {
+                    self.flow_route = Some(FlowRoute::List);
+                }
+                self.toast("Flow deleted".into())
+            }
+            Message::FlowDeleted(_, _, Err(e)) => self.failed_or_signed_out(e, |a, e| a.toast(format!("Not deleted: {e}"))),
+            Message::OpenBridge => {
+                self.bridge_open = true;
+                if matches!(self.bridge_result, Load::Failed(_)) {
+                    self.bridge_result = Load::Idle;
+                }
+                Task::none()
+            }
+            Message::CloseBridge => {
+                self.bridge_open = false;
+                Task::none()
+            }
+            Message::BridgeSearchSeeds(q) => {
+                let q = q.trim().to_owned();
+                if q.is_empty() {
+                    self.bridge_seeds = Load::Idle;
+                    return Task::none();
+                }
+                self.bridge_seeds = Load::Loading;
+                let session = self.session_gen;
+                let c = self.client.clone();
+                Task::perform(async move { c.bridge_seeds(&q).await.map_err(err) }, move |r| {
+                    Message::BridgeSeedsLoaded(session, r)
+                })
+            }
+            Message::BridgeSeedsLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::BridgeSeedsLoaded(_, Ok(seeds)) => {
+                let covers = self.want_covers(seeds.iter().take(20), PX_SMALL, true);
+                self.bridge_seeds = Load::Ready(seeds);
+                covers
+            }
+            Message::BridgeSeedsLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.bridge_seeds = Load::Failed(e);
+            }),
+            Message::BridgeSetFrom(track) => {
+                self.bridge_from = Some(track);
+                self.bridge_avoid.clear();
+                self.bridge_result = Load::Idle;
+                Task::none()
+            }
+            Message::BridgeSetTo(track) => {
+                self.bridge_to = Some(track);
+                self.bridge_avoid.clear();
+                self.bridge_result = Load::Idle;
+                Task::none()
+            }
+            Message::BridgeSetLength(len) => {
+                self.bridge_length = len.clamp(5, 20);
+                Task::none()
+            }
+            Message::BridgeGenerate => {
+                self.bridge_avoid.clear();
+                self.request_bridge()
+            }
+            Message::BridgeTryAnother => {
+                let from_id = self.bridge_from.as_ref().and_then(|t| t.video_id.as_deref());
+                let to_id = self.bridge_to.as_ref().and_then(|t| t.video_id.as_deref());
+                if let Some(res) = self.bridge_result.ready() {
+                    for t in &res.tracks {
+                        if let Some(id) = t.video_id.as_deref()
+                            && Some(id) != from_id
+                            && Some(id) != to_id
+                            && !self.bridge_avoid.iter().any(|a| a == id)
+                        {
+                            self.bridge_avoid.push(id.to_owned());
+                        }
+                    }
+                }
+                self.request_bridge()
+            }
+            Message::BridgeLoaded(session, _) if session != self.session_gen => Task::none(),
+            Message::BridgeLoaded(_, Ok(res)) => {
+                let covers = self.want_covers(res.tracks.iter(), PX_SMALL, true);
+                self.bridge_result = Load::Ready(res);
+                covers
+            }
+            Message::BridgeLoaded(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.bridge_result = Load::Failed(needs_update(&e, "use Bridge Two Songs").unwrap_or(e));
+            }),
+            Message::BridgePlay => {
+                let Some(tracks) = self.bridge_result.ready().map(|r| r.tracks.clone()).filter(|t| !t.is_empty()) else {
+                    return Task::none();
+                };
+                self.playing_from = Some("Song Bridge".to_owned());
+                self.start_list(&tracks, 0)
+            }
+            Message::BridgeSavePlaylist(name) => {
+                let Some(tracks) = self.bridge_result.ready().map(|r| r.tracks.clone()).filter(|t| !t.is_empty()) else {
+                    return Task::none();
+                };
+                let name = if name.trim().is_empty() { "Song Bridge".to_owned() } else { name.trim().to_owned() };
+                let session = self.session_gen;
+                let c = self.client.clone();
+                Task::perform(
+                    async move {
+                        let pl = c.create_playlist(&name).await.map_err(err)?;
+                        for t in &tracks {
+                            if t.video_id.is_some() {
+                                c.add_to_playlist(&pl.id, t).await.map_err(err)?;
+                            }
+                        }
+                        Ok(pl)
+                    },
+                    move |r| Message::BridgePlaylistSaved(session, r),
+                )
+            }
+            Message::BridgePlaylistSaved(session, _) if session != self.session_gen => Task::none(),
+            Message::BridgePlaylistSaved(_, Ok(pl)) => {
+                let reload = self.load_my_playlists();
+                Task::batch([reload, self.toast(format!("Saved playlist {}", pl.name))])
+            }
+            Message::BridgePlaylistSaved(_, Err(e)) => self.failed_or_signed_out(e, |a, e| {
+                a.toast(format!("Playlist not saved: {e}"))
+            }),
+            Message::StartWithSong(track) => {
+                let Some(vid) = track.video_id.clone() else {
+                    return self.toast("This song can't be played right now.".into());
+                };
+                self.playing_from = Some(format!("Radio \u{b7} {}", track.title));
+                let play = self.start_list(std::slice::from_ref(&track), 0);
+                let seq = self.play_seq;
+                let c = self.client.clone();
+                let seed_id = vid.clone();
+                let radio = Task::perform(async move { c.radio(&vid).await.map_err(err) }, move |r| {
+                    Message::StartWithSongRadioLoaded(seq, seed_id.clone(), r)
+                });
+                Task::batch([play, radio])
+            }
+            Message::StartWithSongRadioLoaded(seq, _, _) if seq != self.play_seq => Task::none(),
+            Message::StartWithSongRadioLoaded(_, seed_id, Ok(list)) => {
+                let rest: Vec<Track> = list
+                    .into_iter()
+                    .filter(|t| t.video_id.as_deref().is_some_and(|v| v != seed_id))
+                    .collect();
+                if rest.is_empty() {
+                    return Task::none();
+                }
+                if let Some(sent) = self.jam_add(&rest, false) {
+                    return sent;
+                }
+                let mut fx = Vec::new();
+                for t in &rest {
+                    fx.extend(self.queue.enqueue(t, false, self.position));
+                }
+                fx.retain(|e| !matches!(e, Effect::Toast(_)));
+                let covers = self.want_covers(rest.iter().take(20), PX_SMALL, false);
+                Task::batch([self.run(fx), covers])
+            }
+            Message::StartWithSongRadioLoaded(_, _, Err(_)) => Task::none(),
         }
+    }
+
+    fn toggle_taste_exclusion(&mut self, kind: &'static str, target_id: String) -> Task<Message> {
+        let already = match kind {
+            "track" => self.is_track_taste_excluded(&target_id),
+            _ => self.is_playlist_taste_excluded(&target_id),
+        };
+        let now_excluded = !already;
+        match &mut self.taste_exclusions {
+            Load::Ready(list) => {
+                if now_excluded {
+                    list.push(TasteExclusion {
+                        id: None,
+                        kind: kind.to_owned(),
+                        target_id: target_id.clone(),
+                        created: None,
+                    });
+                } else {
+                    list.retain(|item| !(item.kind == kind && item.target_id == target_id));
+                }
+            }
+            slot => {
+                *slot = Load::Ready(if now_excluded {
+                    vec![TasteExclusion {
+                        id: None,
+                        kind: kind.to_owned(),
+                        target_id: target_id.clone(),
+                        created: None,
+                    }]
+                } else {
+                    Vec::new()
+                });
+            }
+        }
+        let undo_msg = if kind == "track" {
+            Message::ToggleTrackTasteExclusion(target_id.clone())
+        } else {
+            Message::TogglePlaylistTasteExclusion(target_id.clone())
+        };
+        let label = if now_excluded {
+            if kind == "track" { "Song excluded from taste profile" } else { "Playlist excluded from taste profile" }
+        } else if kind == "track" {
+            "Song included in taste profile"
+        } else {
+            "Playlist included in taste profile"
+        };
+        let toast = self.toast_for(label.to_owned(), motion::UNDO_STAY);
+        self.toast_action = Some(("Undo", undo_msg));
+        let session = self.session_gen;
+        let c = self.client.clone();
+        let tid = target_id.clone();
+        let req = Task::perform(
+            async move {
+                if now_excluded {
+                    c.add_taste_exclusion(kind, &tid).await.map(|_| ()).map_err(err)
+                } else {
+                    c.remove_taste_exclusion(kind, &tid).await.map(|_| ()).map_err(err)
+                }
+            },
+            move |r| Message::TasteExclusionChanged(session, kind.to_owned(), target_id.clone(), now_excluded, r),
+        );
+        Task::batch([toast, req])
+    }
+
+    fn set_taste_block(&mut self, kind: &'static str, key: String, label: String, block: bool) -> Task<Message> {
+        match &mut self.taste_blocklist {
+            Load::Ready(list) => {
+                if block {
+                    if !list.iter().any(|item| item.kind == kind && item.key == key) {
+                        list.push(TasteBlockItem {
+                            id: None,
+                            kind: kind.to_owned(),
+                            key: key.clone(),
+                            label: label.clone(),
+                            created: None,
+                        });
+                    }
+                } else {
+                    list.retain(|item| !(item.kind == kind && item.key == key));
+                }
+            }
+            slot => {
+                *slot = Load::Ready(if block {
+                    vec![TasteBlockItem {
+                        id: None,
+                        kind: kind.to_owned(),
+                        key: key.clone(),
+                        label: label.clone(),
+                        created: None,
+                    }]
+                } else {
+                    Vec::new()
+                });
+            }
+        }
+        let undo_msg = match (kind, block) {
+            ("artist", true) => Message::UnblockArtist(key.clone()),
+            ("artist", false) => Message::BlockArtist { key: key.clone(), label: label.clone() },
+            (_, true) => Message::UnblockGenre(key.clone()),
+            (_, false) => Message::BlockGenre { key: key.clone(), label: label.clone() },
+        };
+        let text = match (kind, block) {
+            ("artist", true) => format!("Blocked artist {label}"),
+            ("artist", false) => format!("Unblocked artist {label}"),
+            (_, true) => format!("Blocked genre {label}"),
+            (_, false) => format!("Unblocked genre {label}"),
+        };
+        let toast = self.toast_for(text, motion::UNDO_STAY);
+        self.toast_action = Some(("Undo", undo_msg));
+        let session = self.session_gen;
+        let c = self.client.clone();
+        let k2 = key.clone();
+        let l2 = label.clone();
+        let req = Task::perform(
+            async move {
+                if block {
+                    c.add_taste_block(kind, &k2, &l2).await.map(|_| ()).map_err(err)
+                } else {
+                    c.remove_taste_block(kind, &k2).await.map(|_| ()).map_err(err)
+                }
+            },
+            move |r| Message::TasteBlocklistChanged(session, kind.to_owned(), key.clone(), label.clone(), block, r),
+        );
+        Task::batch([toast, req])
+    }
+
+    fn request_bridge(&mut self) -> Task<Message> {
+        let Some(from_id) = self.bridge_from.as_ref().and_then(|t| t.video_id.clone()) else {
+            return self.toast("Pick a starting song first.".into());
+        };
+        let Some(to_id) = self.bridge_to.as_ref().and_then(|t| t.video_id.clone()) else {
+            return self.toast("Pick a destination song first.".into());
+        };
+        self.bridge_result = Load::Loading;
+        let session = self.session_gen;
+        let length = self.bridge_length.clamp(5, 20);
+        let avoid = self.bridge_avoid.clone();
+        let c = self.client.clone();
+        Task::perform(
+            async move { c.bridge(&from_id, &to_id, length, &avoid).await.map_err(err) },
+            move |r| Message::BridgeLoaded(session, r),
+        )
     }
 
     /// A page that no longer exists leaves Back and Forward.
@@ -6306,6 +7304,17 @@ impl App {
         }
         if !broke_off {
             self.jam_tick();
+        }
+        // Smart Repeat beat-jump execution while playing solo music.
+        if self.smart_repeat
+            && self.audio.is_playing()
+            && self.social.jam.is_none()
+            && !self.books.player.on()
+            && let Some(sched) = &mut self.smart_repeat_scheduler
+            && let Some(enter) = sched.poll(self.position)
+        {
+            self.audio.seek(enter);
+            self.position = enter;
         }
         // The backend says "finished" until the next load or seek. Paused, nothing moves on: that waits for Play.
         let moved_on = finished && self.audio.is_playing() && !self.held_at_end && self.following.is_none() && self.social.jam.is_none();
@@ -8384,7 +9393,7 @@ mod tests {
         let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Err("network: connection refused".into())));
         assert!(app.offline.is_some());
         let _ = app.update(Message::Go(Route::Discover));
-        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
         assert_eq!(app.feed_seq, asked + 3, "the server is back and Home is still the old copy");
         assert!(app.feed.ready().is_some());
     }
@@ -8436,7 +9445,7 @@ mod tests {
     #[test]
     fn a_new_home_does_not_move_the_outline_to_another_mix() {
         let shelf = |id: &&str| tapedeck_core::Shelf { id: (*id).into(), title: (*id).into(), subtitle: None, items: vec![song(id, "c")] };
-        let home = |ids: &[&str]| Feed { generated: 0.0, cold_start: false, shelves: ids.iter().map(shelf).collect() };
+        let home = |ids: &[&str]| Feed { generated: 0.0, cold_start: false, shelves: ids.iter().map(shelf).collect(), start_with_song: Vec::new() };
         let outlined = |page: Route, cleared: bool, newer: &[&str]| {
             let (mut app, _) = test_app();
             let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(home(&["genius-mix", "listen-again", "mix-a", "mix-b"]))));
@@ -8465,7 +9474,7 @@ mod tests {
         let (mut app, _) = test_app();
         let items = (0..12).map(|i| song(&format!("p{i}"), &format!("cover{i}"))).collect();
         let picks = tapedeck_core::Shelf { id: "genius-mix".into(), title: "Quick picks".into(), subtitle: None, items };
-        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(Feed { generated: 0.0, cold_start: false, shelves: vec![picks] })));
+        let _ = app.update(Message::FeedLoaded(0, app.feed_seq, Ok(Feed { generated: 0.0, cold_start: false, shelves: vec![picks], start_with_song: Vec::new() })));
         let asked = |app: &App, n: usize| app.covers.is_wanted(&(format!("cover{n}"), PX_SMALL));
         assert!(asked(&app, 8) && !asked(&app, 9), "nine are on screen");
         let _ = app.update(Message::NotForMe(Box::new(song("p0", "cover0"))));
@@ -8476,7 +9485,7 @@ mod tests {
     fn home_gathers_the_mixes_into_one_row() {
         let (mut app, _) = test_app();
         let shelf = |id: &str| tapedeck_core::Shelf { id: id.into(), title: id.into(), subtitle: None, items: (0..5).map(|i| song(&format!("{id}{i}"), "c")).collect() };
-        let f = Feed { generated: 0.0, cold_start: false, shelves: ["genius-mix", "listen-again", "mix-a", "mix-b", "moment", "new-releases"].map(shelf).to_vec() };
+        let f = Feed { generated: 0.0, cold_start: false, shelves: ["genius-mix", "listen-again", "mix-a", "mix-b", "moment", "new-releases"].map(shelf).to_vec(), start_with_song: Vec::new() };
         let _ = app.update(Message::FeedLoaded(0, 1, Ok(f)));
         assert_eq!(app.home_rows, [2, 0, 1, 5], "mixes first, once; every other shelf in its order");
         assert_eq!(app.shelf_y.0.len(), 4);
@@ -9764,6 +10773,7 @@ mod tests {
                 subtitle: None,
                 items: vec![song("h1", cover), song("h2", cover)],
             }],
+            start_with_song: Vec::new(),
         };
         for (change, page) in [
             (vec![Message::HistoryRemove(1)], Route::Discover),
@@ -10001,6 +11011,7 @@ mod tests {
             library: Some("/music/tapedeck".into()),
             proxy_configured: Some(false),
             proxy_url: None,
+            features: Vec::new(),
         }
     }
 
@@ -10078,7 +11089,7 @@ mod tests {
         let _ = app.update(Message::CheckHealth(2));
         assert!(matches!(app.login_health, Load::Loading));
         // An old answer is dropped; the latest one shows.
-        let ok = || Health { ok: true, name: "tapedeck".into(), version: Some("0.2.0".into()) };
+        let ok = || Health { ok: true, name: "tapedeck".into(), version: Some("0.2.0".into()), features: Vec::new() };
         let _ = app.update(Message::LoginHealth(1, Ok(ok())));
         assert!(matches!(app.login_health, Load::Loading));
         let _ = app.update(Message::LoginHealth(2, Ok(ok())));
@@ -10135,7 +11146,7 @@ mod tests {
         assert!(app.offline.is_some_and(|o| o.checking));
         let _ = app.update(Message::HealthChecked(Err("network: refused".into())));
         assert!(app.offline.is_some_and(|o| !o.checking));
-        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
         assert!(app.offline.is_none());
         let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
         assert_eq!(calls.borrow().loads, 1);
@@ -10435,7 +11446,7 @@ mod tests {
             subtitle: Some("Picked for you".into()),
             items: (0..n).map(|i| song(&format!("{id}{i}"), "c")).collect(),
         };
-        Feed { generated: 0.0, cold_start: false, shelves: vec![shelf("genius-mix", "Quick picks", 9), shelf("moment", "Late night", 8)] }
+        Feed { generated: 0.0, cold_start: false, shelves: vec![shelf("genius-mix", "Quick picks", 9), shelf("moment", "Late night", 8)], start_with_song: Vec::new() }
     }
 
     #[test]
@@ -10503,7 +11514,7 @@ mod tests {
         }
         assert_eq!(wanted(&app), 0, "not again at once");
         let _ = app.update(Message::FeedLoaded(0, 2, Err("network: connection refused".into())));
-        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
         assert_eq!(wanted(&app), 3, "they stay blank until the app is started again");
     }
 
@@ -11309,7 +12320,7 @@ mod tests {
         assert!(!app.playlists_forbidden(), "Add to playlist stays");
         let _ = app.view();
         let list = app.pl_sync.list.0;
-        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
         assert_eq!(app.pl_sync.list.0, list + 1, "the list reloads with the server");
         let _ = app.update(lists(&app, Ok(vec![my_row("td-1", "Road trip", "ready", 4)])));
         assert_eq!(app.my_playlists.ready().map(Vec::len), Some(1));
@@ -11323,7 +12334,7 @@ mod tests {
         let _ = app.update(lists(&app, Err("network: connection refused".into())));
         assert_eq!(app.update(Message::ImportPrompt).units(), 0);
         assert!(!app.palette.open);
-        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None, features: Vec::new() })));
         assert!(app.update(Message::ImportPrompt).units() > 0);
         let _ = app.update(Message::CommandPalette(false));
 
@@ -11890,7 +12901,7 @@ mod tests {
         app.tint.start = old;
         app.track_start = old;
         app.lyric_line.1 = old;
-        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new() });
+        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new(), start_with_song: Vec::new() });
         app.now = old + Duration::from_secs(5);
         assert!(!app.animating(), "settled app must be idle before opening palette");
 
@@ -12137,7 +13148,7 @@ mod tests {
         app.tint.start = old;
         app.track_start = old;
         app.lyric_line.1 = old;
-        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new() });
+        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new(), start_with_song: Vec::new() });
         app.now = old + Duration::from_secs(5);
 
         let _ = app.update(Message::PlayList(vec![song("a", "ca"), song("b", "cb")], 0));
@@ -12488,6 +13499,184 @@ mod tests {
         let _ = d.app.update(Message::Go(Route::Settings));
         assert_eq!(d.find("Low memory").len(), 1);
         assert_eq!(d.find("Fewer cached covers and calmer visuals").len(), 1);
+    }
+
+    #[test]
+    fn smart_repeat_jumps_on_tick_and_disables_on_pause_or_track_change() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        let _ = app.update(Message::ToggleSmartRepeat);
+        assert!(app.smart_repeat);
+        assert!(app.smart_repeat_loading);
+
+        let plan = SmartRepeatPlan {
+            available: true,
+            bpm: Some(120.0),
+            beats: vec![10.0, 60.0],
+            last_branch: Some(60.0),
+            jumps: vec![tapedeck_core::SmartRepeatJump { exit: 60.0, enter: 10.0, distance: 0.1 }],
+        };
+        let _ = app.update(Message::SmartRepeatLoaded(app.session_gen, "v1".into(), Ok(plan)));
+        assert!(app.smart_repeat);
+        assert!(!app.smart_repeat_loading);
+        assert!(app.smart_repeat_plan.is_some());
+
+        calls.borrow_mut().pos = 55.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert!(calls.borrow().seeks.is_empty());
+
+        calls.borrow_mut().pos = 60.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().seeks, vec![10.0]);
+        assert_eq!(app.position, 10.0);
+
+        // Pausing disables Smart Repeat.
+        let _ = app.update(Message::Pause);
+        assert!(!app.smart_repeat);
+
+        // Re-enabling reuses the cached plan for the same track without reloading.
+        let _ = app.update(Message::TogglePlay);
+        let _ = app.update(Message::ToggleSmartRepeat);
+        assert!(app.smart_repeat && !app.smart_repeat_loading);
+
+        // Switching tracks disables Smart Repeat and clears the previous track's plan.
+        let _ = app.update(Message::Next);
+        assert!(!app.smart_repeat);
+        assert!(app.smart_repeat_plan.is_none());
+    }
+
+    #[test]
+    fn track_multi_select_supports_toggle_range_actions_and_clears_on_route_change() {
+        let (mut app, _) = test_app();
+        let rows: Vec<Track> = (0..5).map(|i| song(&format!("s{i}"), "c")).collect();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(app.session_gen, Ok(rows)));
+
+        let _ = app.update(Message::SelectTrack { index: 1, toggle: false, range: false });
+        assert_eq!(app.selected_tracks.iter().copied().collect::<Vec<_>>(), vec![1]);
+
+        let _ = app.update(Message::SelectTrack { index: 3, toggle: false, range: true });
+        assert_eq!(app.selected_tracks.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        let _ = app.update(Message::SelectTrack { index: 2, toggle: true, range: false });
+        assert_eq!(app.selected_tracks.iter().copied().collect::<Vec<_>>(), vec![1, 3]);
+
+        // SelectionAddToQueue plays when nothing is playing and clears selection.
+        let _ = app.update(Message::SelectionAddToQueue);
+        assert!(app.selected_tracks.is_empty());
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("s1"));
+        assert_eq!(app.upcoming().map(|t| t.video_id.as_deref().unwrap()).collect::<Vec<_>>(), vec!["s3"]);
+
+        // SelectionPlayNext queues selected items right after current track.
+        let _ = app.update(Message::SelectTrack { index: 4, toggle: false, range: false });
+        let _ = app.update(Message::SelectionPlayNext);
+        assert!(app.selected_tracks.is_empty());
+        assert_eq!(app.upcoming().map(|t| t.video_id.as_deref().unwrap()).collect::<Vec<_>>(), vec!["s4", "s3"]);
+
+        // Route change clears selection automatically.
+        let _ = app.update(Message::SelectTrack { index: 0, toggle: false, range: false });
+        assert!(!app.selected_tracks.is_empty());
+        let _ = app.update(Message::Go(Route::Discover));
+        assert!(app.selected_tracks.is_empty());
+    }
+
+    #[test]
+    fn mini_player_taste_controls_flows_bridge_and_start_with_song_state() {
+        let (mut app, _) = test_app();
+
+        // Mini-player toggles cleanly.
+        assert!(!app.mini_player);
+        let _ = app.update(Message::ToggleMiniPlayer);
+        assert!(app.mini_player);
+        let _ = app.update(Message::SetMiniPlayer(false));
+        assert!(!app.mini_player);
+
+        // Capability flags check Status.
+        let mut st = status(true);
+        st.features = vec!["smartRepeat".into(), "songBridge".into()];
+        let _ = app.update(Message::StatusLoaded(app.session_gen, Ok(st)));
+        assert!(app.has_feature("smartRepeat"));
+        assert!(!app.has_feature("nonexistent"));
+
+        // Taste Exclusions & Blocklist optimistic updates + undo toasts + rollback on error.
+        let _ = app.update(Message::ToggleTrackTasteExclusion("v1".into()));
+        assert!(app.is_track_taste_excluded("v1"));
+        assert!(app.toast_action.as_ref().is_some_and(|(l, _)| *l == "Undo"));
+        let _ = app.update(Message::TasteExclusionChanged(app.session_gen, "track".into(), "v1".into(), true, Err("server said 500".into())));
+        assert!(!app.is_track_taste_excluded("v1"));
+
+        let _ = app.update(Message::BlockArtist { key: "ar1".into(), label: "Daft Punk".into() });
+        assert!(app.is_artist_blocked("ar1"));
+        assert!(app.toast_action.as_ref().is_some_and(|(l, m)| *l == "Undo" && matches!(m, Message::UnblockArtist(k) if k == "ar1")));
+        let _ = app.update(Message::UnblockArtist("ar1".into()));
+        assert!(!app.is_artist_blocked("ar1"));
+
+        let _ = app.update(Message::BlockGenre { key: "ambient".into(), label: "Ambient".into() });
+        assert!(app.is_genre_blocked("ambient"));
+        let _ = app.update(Message::UnblockGenre("ambient".into()));
+        assert!(!app.is_genre_blocked("ambient"));
+
+        // Flows state transitions.
+        let _ = app.update(Message::OpenFlows);
+        assert_eq!(app.flow_route, Some(FlowRoute::List));
+        let flow_detail = FlowDetail {
+            id: "f1".into(),
+            name: "Late Night".into(),
+            description: None,
+            recipe: FlowRecipe { id: Some("f1".into()), name: "Late Night".into(), ..Default::default() },
+            tracks: vec![tapedeck_core::FlowTrack { track: song("v1", "c1"), reason: Some("Matches mood".into()), source: None }],
+            refreshed_at: None,
+        };
+        let _ = app.update(Message::FlowSaved(app.session_gen, Ok(flow_detail)));
+        assert_eq!(app.flow_route, Some(FlowRoute::Detail("f1".into())));
+        assert!(app.active_flow.ready().is_some_and(|f| f.tracks.len() == 1));
+        let _ = app.update(Message::FlowDeleted(app.session_gen, "f1".into(), Ok(())));
+        assert_eq!(app.flow_route, Some(FlowRoute::List));
+
+        // Bridge Two Songs state & length clamping.
+        let _ = app.update(Message::OpenBridge);
+        assert!(app.bridge_open);
+        assert_eq!(app.bridge_length, 10);
+        let _ = app.update(Message::BridgeSetLength(99));
+        assert_eq!(app.bridge_length, 20);
+        let _ = app.update(Message::BridgeSetLength(1));
+        assert_eq!(app.bridge_length, 5);
+        let _ = app.update(Message::BridgeSetFrom(song("a1", "c")));
+        let _ = app.update(Message::BridgeSetTo(song("b2", "c")));
+        let _ = app.update(Message::BridgeLoaded(
+            app.session_gen,
+            Ok(BridgeResult {
+                tracks: vec![song("a1", "c"), song("m1", "c"), song("b2", "c")],
+                from: Some(song("a1", "c")),
+                to: Some(song("b2", "c")),
+                source: Some("taste".into()),
+            }),
+        ));
+        let _ = app.update(Message::BridgeTryAnother);
+        assert_eq!(app.bridge_avoid, vec!["m1".to_owned()]);
+        let _ = app.update(Message::BridgeLoaded(
+            app.session_gen,
+            Ok(BridgeResult {
+                tracks: vec![song("a1", "c"), song("m2", "c"), song("b2", "c")],
+                from: None,
+                to: None,
+                source: None,
+            }),
+        ));
+        let _ = app.update(Message::BridgePlay);
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("a1"));
+        let _ = app.update(Message::CloseBridge);
+        assert!(!app.bridge_open);
+
+        // Start with a song plays immediately and queues radio tracks without duplicating seed.
+        let _ = app.update(Message::StartWithSong(song("seed1", "c")));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("seed1"));
+        let _ = app.update(Message::StartWithSongRadioLoaded(
+            app.play_seq,
+            "seed1".into(),
+            Ok(vec![song("seed1", "c"), song("r1", "c"), song("r2", "c")]),
+        ));
+        assert_eq!(app.upcoming().map(|t| t.video_id.as_deref().unwrap()).collect::<Vec<_>>(), vec!["r1", "r2"]);
     }
 
     include!("drive.rs");

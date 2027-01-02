@@ -30,8 +30,15 @@ final class Player {
 
     /// The chapter of the book that plays, by its number in `Book.chapters`.
     private(set) var chapterIndex: Int?
-    /// How fast books play. Songs always play at 1.
+    /// How fast books play. Songs play at 1 (or briefly `0.97...1.03` during Jam drift sync).
     private(set) var speed = 1.0
+    /// Smart Repeat ("Infinite Jukebox") state for the current song.
+    private(set) var smartRepeatEnabled = false
+    private(set) var smartRepeatPlan: SmartRepeatPlan?
+    private(set) var smartRepeatLoading = false
+    /// Invisible Jam drift sync state (uses `±3%` `AVPlayer.rate` nudging while playing in a Jam).
+    private(set) var jamSyncActive = false
+    private(set) var jamPlaybackRate: Float = 1.0
 
     /// Seconds in the current song: the server's length (the stream's header can say twice that), else the item's. Of a book: the whole
     /// book, however many files it has, and `time` counts in it too.
@@ -74,6 +81,11 @@ final class Player {
     @ObservationIgnored private var askingLength: Set<String> = []
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var startCheck: Task<Void, Never>?
+    @ObservationIgnored private var smartRepeatScheduler: SmartRepeatScheduler?
+    @ObservationIgnored private var smartRepeatTrackID: String?
+    @ObservationIgnored private var smartRepeatTask: Task<Void, Never>?
+    @ObservationIgnored private var jamSeekSettledAt: ContinuousClock.Instant?
+    private static let jamSeekSettle: Duration = .seconds(3)
     /// The app was silent in the background since its last `wake`.
     @ObservationIgnored private var mayHaveSlept = false
     /// A call or Siri stopped the song, and it goes on by itself after that.
@@ -254,6 +266,8 @@ final class Player {
 
     /// Everything about a new current song that is not the audio: the clock, the buttons, the artwork.
     private func songChanged(to track: Track) {
+        disableSmartRepeat(keepPlan: false)
+        resetJamPlaybackRate()
         current = track
         time = 0
         lastTick = nil
@@ -421,6 +435,16 @@ final class Player {
         if isPlaying, seconds > 0 { queue.playing() }
         queue.progress(position: seconds, duration: duration)
         // Safety net: the item's end time should have ended the song; if the stream runs on past it, end it here.
+        if isPlaying, smartRepeatEnabled, !jamSyncActive, current?.book == nil,
+           let enter = smartRepeatScheduler?.poll(position: seconds) {
+            let clamped = min(max(0, enter), max(duration, 0))
+            seekTarget = (clamped, .now)
+            music.seek(to: clamped)
+            time = clamped
+            lastTick = clamped
+            updateNowPlaying()
+            return
+        }
         if isPlaying, StreamEndRules.ranPastEnd(serverDuration: track.duration, at: seconds) {
             songEnded()
             return
@@ -463,6 +487,8 @@ final class Player {
 
     /// Nothing to play just now. Unlike after `pause`, a song that is still being looked for starts when it comes.
     func halt() {
+        disableSmartRepeat(keepPlan: true)
+        resetJamPlaybackRate()
         music.pause()
         isPlaying = false
         if UIApplication.shared.applicationState == .background { mayHaveSlept = true }
@@ -506,6 +532,8 @@ final class Player {
             return
         }
         let target = min(max(0, position), max(duration, 0))
+        resetJamPlaybackRate()
+        smartRepeatScheduler?.notifySeek(position: target)
         seekTarget = (target, .now)
         music.seek(to: target)
         time = target
@@ -516,6 +544,8 @@ final class Player {
     /// Stops and forgets the queue (signing out). The kept songs go too, so the next account can't play this one's.
     func stop() {
         startCheck?.cancel()
+        disableSmartRepeat(keepPlan: false)
+        setJamSyncActive(false)
         music.stop()
         music.rate = 1
         _ = places.signOut(now: .now)   // `lastPlaces` has sent what could still be sent
@@ -775,7 +805,128 @@ final class Player {
     private var lockScreenIsOff: Bool { abs(Date().timeIntervalSince(lockScreenStart) - time / playRate) > 1 }
 
     /// How fast what plays now plays.
-    var playRate: Double { current?.book == nil ? 1 : speed }
+    var playRate: Double { current?.book == nil ? Double(jamPlaybackRate) : speed }
+
+    // MARK: Smart Repeat ("Infinite Jukebox")
+
+    /// Toggle beat-aligned Smart Repeat looping for the current song.
+    func toggleSmartRepeat() {
+        if smartRepeatEnabled {
+            disableSmartRepeat(keepPlan: true)
+            return
+        }
+        guard !jamSyncActive else {
+            showNotice("Smart Repeat isn't available during a jam.")
+            return
+        }
+        guard current?.book == nil, let videoId = current?.videoId, !videoId.isEmpty, let client else {
+            showNotice("Play a song first to enable Smart Repeat.")
+            return
+        }
+        smartRepeatEnabled = true
+        if smartRepeatTrackID == videoId, let cached = smartRepeatPlan {
+            guard cached.available, !cached.jumps.isEmpty else {
+                smartRepeatEnabled = false
+                showNotice("Smart Repeat isn't available for this song.")
+                return
+            }
+            var sched = SmartRepeatScheduler(plan: cached)
+            sched.notifySeek(position: time)
+            smartRepeatScheduler = sched
+            return
+        }
+        smartRepeatLoading = true
+        smartRepeatTask?.cancel()
+        smartRepeatTask = Task { [weak self] in
+            let plan = try? await client.smartRepeat(videoId: videoId)
+            guard !Task.isCancelled, let self, self.current?.videoId == videoId else { return }
+            self.smartRepeatLoading = false
+            self.smartRepeatTrackID = videoId
+            if let plan, plan.available, !plan.jumps.isEmpty {
+                self.smartRepeatPlan = plan
+                if self.smartRepeatEnabled {
+                    var sched = SmartRepeatScheduler(plan: plan)
+                    sched.notifySeek(position: self.time)
+                    self.smartRepeatScheduler = sched
+                }
+            } else {
+                self.smartRepeatPlan = nil
+                self.smartRepeatScheduler = nil
+                if self.smartRepeatEnabled {
+                    self.smartRepeatEnabled = false
+                    self.showNotice("Smart Repeat isn't available for this song.")
+                }
+            }
+        }
+    }
+
+    /// Turn off Smart Repeat (called automatically on track switch, pause, stop, or entering a Jam).
+    func disableSmartRepeat(keepPlan: Bool = false) {
+        smartRepeatTask?.cancel()
+        smartRepeatTask = nil
+        smartRepeatEnabled = false
+        smartRepeatLoading = false
+        smartRepeatScheduler = nil
+        if !keepPlan {
+            smartRepeatPlan = nil
+            smartRepeatTrackID = nil
+        }
+    }
+
+    // MARK: Invisible Jam Drift Sync (±3% playbackRate nudging)
+
+    /// Enable or disable Jam drift sync mode. Entering a Jam disables Smart Repeat; leaving resets `AVPlayer.rate` to `1.0`.
+    func setJamSyncActive(_ active: Bool) {
+        jamSyncActive = active
+        jamSeekSettledAt = nil
+        if active {
+            disableSmartRepeat(keepPlan: false)
+        } else {
+            resetJamPlaybackRate()
+        }
+    }
+
+    /// Apply invisible `±3%` rate nudging (or hard seek > 450 ms) to converge onto a Jam host's expected position.
+    func applyJamSync(expectedMs: Double, isHostPlaying: Bool) {
+        guard jamSyncActive, current?.book == nil else {
+            resetJamPlaybackRate()
+            return
+        }
+        guard isHostPlaying, isPlaying else {
+            resetJamPlaybackRate()
+            return
+        }
+        if let settledAt = jamSeekSettledAt, settledAt.duration(to: .now) < Self.jamSeekSettle {
+            return
+        }
+        switch JamSyncCorrection.compute(actualMs: time * 1000.0, expectedMs: expectedMs) {
+        case .hold:
+            resetJamPlaybackRate()
+        case .nudgeRate(let rate):
+            setJamPlaybackRate(rate)
+        case .seek(let targetSeconds):
+            resetJamPlaybackRate()
+            seek(to: targetSeconds)
+            jamSeekSettledAt = .now
+        }
+    }
+
+    private func setJamPlaybackRate(_ rate: Float) {
+        guard current?.book == nil else { return }
+        if abs(jamPlaybackRate - rate) > 1e-4 {
+            jamPlaybackRate = rate
+            music.rate = rate
+        }
+    }
+
+    private func resetJamPlaybackRate() {
+        if abs(jamPlaybackRate - 1.0) > 1e-4 {
+            jamPlaybackRate = 1.0
+            if current?.book == nil {
+                music.rate = 1.0
+            }
+        }
+    }
 
     // MARK: Failures
 

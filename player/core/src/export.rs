@@ -1,9 +1,9 @@
 //! What a chosen account export becomes before it goes to the server (`POST /api/my/import`).
 //!
 //! A zip goes as it is, streamed from disk: the server opens it (zips inside included). A folder, a few dropped files
-//! or a single `Library.xml` send only the library files among them (Spotify's listening history is one of them), never
-//! another service's play history or videos, so an unpacked Takeout folder with gigabytes of videos still uploads in a
-//! moment. Sizes and counts are checked from the file system before anything is read.
+//! or a single `Library.xml` send only the library files among them (Spotify's listening history and YouTube Takeout
+//! watch history are included), never search history, comments or videos, so an unpacked Takeout folder with gigabytes
+//! of videos still uploads in a moment. Sizes and counts are checked from the file system before anything is read.
 use std::path::{Path, PathBuf};
 
 /// Larger than this is a Takeout export with videos left in; the person is told to export again without them.
@@ -15,8 +15,9 @@ const SEND_MAX: u64 = 140 * 1024 * 1024;
 /// Files and folders looked at, and how deep, before a folder is called "not an export".
 const ENTRIES_MAX: usize = 20_000;
 const DEPTH_MAX: usize = 12;
-/// Other services' play history, searches and comments are never sent. Spotify's listening history is: it counts in Recap.
-const SKIP: [&str; 5] = ["watch-history", "search-history", "play activity", "container activity", "comments"];
+/// Searches, Apple play-activity CSVs and comments are never sent. Spotify's listening history and YouTube Takeout
+/// `watch-history.json` (plus localized JSON equivalents) travel so Recap and taste import can read them.
+const SKIP: [&str; 4] = ["search-history", "play activity", "container activity", "comments"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Upload {
@@ -163,7 +164,33 @@ fn library_ext(low: &str) -> bool {
 
 fn skipped(rel: &str) -> bool {
     let low = rel.to_lowercase();
+    // Skip non-JSON watch-history artifacts (e.g. watch-history.txt), while keeping watch-history.json.
+    if low.contains("watch-history") && !is_youtube_takeout_path(rel) {
+        return true;
+    }
     SKIP.iter().any(|s| low.contains(s))
+}
+
+/// True when `path` ends with Google Takeout's English `watch-history.json` filename.
+pub fn is_youtube_takeout_path(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.eq_ignore_ascii_case("watch-history.json")
+}
+
+/// Google Takeout localizes the history filename to the account's language (e.g. Spanish
+/// `historial de reproducciones.json`). Detect YouTube Takeout history JSON by its row shape
+/// (matching Aurral's `lib/youtubeTakeout.ts` `isYouTubeHistory`).
+pub fn is_youtube_takeout_history_json(raw: &str) -> bool {
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.as_object().is_some_and(|obj| {
+            obj.get("header").and_then(|v| v.as_str()).is_some()
+                && obj.get("titleUrl").and_then(|v| v.as_str()).is_some()
+                && obj.get("time").and_then(|v| v.as_str()).is_some()
+        })
+    })
 }
 
 /// Standard base64 with padding, for zips sent inside the JSON upload.
@@ -206,22 +233,34 @@ mod tests {
     }
 
     #[test]
-    fn folder_sends_library_files_with_spotifys_history_and_never_other_history_or_videos() {
+    fn folder_sends_library_files_with_spotify_and_youtube_takeout_history_and_skips_noise() {
         let d = tmp("folder");
         std::fs::create_dir_all(d.join("Spotify Account Data")).unwrap();
         std::fs::write(d.join("Spotify Account Data/Playlist1.json"), r#"{"playlists":[]}"#).unwrap();
         std::fs::write(d.join("Spotify Account Data/StreamingHistory_music_0.json"), "[]").unwrap();
-        std::fs::write(d.join("Spotify Account Data/watch-history.json"), "[]").unwrap();
+        std::fs::write(d.join("Spotify Account Data/search-history.json"), "[]").unwrap();
         std::fs::write(d.join("Spotify Account Data/clip.mp4"), "x").unwrap();
+        std::fs::create_dir_all(d.join("Takeout/YouTube and YouTube Music/history")).unwrap();
+        let yt_row = r#"[{"header":"YouTube Music","title":"Watched Song","titleUrl":"https://music.youtube.com/watch?v=abc12345678","time":"2026-05-01T12:00:00Z"}]"#;
+        std::fs::write(d.join("Takeout/YouTube and YouTube Music/history/watch-history.json"), yt_row).unwrap();
+        std::fs::write(d.join("Takeout/YouTube and YouTube Music/history/watch-history.html"), "<html></html>").unwrap();
+        std::fs::write(d.join("Takeout/YouTube and YouTube Music/history/historial de reproducciones.json"), yt_row).unwrap();
         let Upload::Files { files, zips, skipped } = read(&d).unwrap() else { panic!("a folder is sent as files") };
         assert_eq!(
             files,
             vec![
                 ("Spotify Account Data/Playlist1.json".to_owned(), r#"{"playlists":[]}"#.to_owned()),
-                ("Spotify Account Data/StreamingHistory_music_0.json".to_owned(), "[]".to_owned())
+                ("Spotify Account Data/StreamingHistory_music_0.json".to_owned(), "[]".to_owned()),
+                ("Takeout/YouTube and YouTube Music/history/historial de reproducciones.json".to_owned(), yt_row.to_owned()),
+                ("Takeout/YouTube and YouTube Music/history/watch-history.json".to_owned(), yt_row.to_owned()),
             ]
         );
         assert!(zips.is_empty() && skipped.is_empty());
+        assert!(is_youtube_takeout_path("Takeout/YouTube/history/watch-history.json"));
+        assert!(is_youtube_takeout_path(r"history\WATCH-HISTORY.JSON"));
+        assert!(!is_youtube_takeout_path("history/watch-history.html"));
+        assert!(is_youtube_takeout_history_json(yt_row));
+        assert!(!is_youtube_takeout_history_json(r#"[{"title":"No header or url"}]"#));
         // The lifetime history comes in a download of its own.
         let only = tmp("history");
         std::fs::write(only.join("Streaming_History_Audio_2020_0.json"), "[]").unwrap();

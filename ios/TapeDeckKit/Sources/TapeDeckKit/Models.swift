@@ -115,14 +115,24 @@ public struct Feed: Codable, Sendable {
     public var generated: Double
     public var coldStart: Bool
     public var shelves: [Shelf]
+    /// Optional "Start with a song" picks for instant radio launches (empty on older servers).
+    public var startWithSong: [Track]
 
-    enum CodingKeys: String, CodingKey { case generated, coldStart, shelves }
+    enum CodingKeys: String, CodingKey { case generated, coldStart, shelves, startWithSong }
+
+    public init(generated: Double, coldStart: Bool = false, shelves: [Shelf], startWithSong: [Track] = []) {
+        self.generated = generated
+        self.coldStart = coldStart
+        self.shelves = shelves
+        self.startWithSong = startWithSong
+    }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         generated = try c.decode(Double.self, forKey: .generated)
         coldStart = try c.decodeIfPresent(Bool.self, forKey: .coldStart) ?? false
         shelves = try c.decode([Shelf].self, forKey: .shelves)
+        startWithSong = try c.decodeIfPresent([Track].self, forKey: .startWithSong) ?? []
     }
 
     /// Home without these songs, at once: the server leaves them out of the next feed ("Don't recommend this").
@@ -133,6 +143,7 @@ public struct Feed: Codable, Sendable {
             feed.shelves[i].items.removeAll { $0.kind == .song && $0.videoId.map(songs.contains) == true }
         }
         feed.shelves.removeAll { $0.items.isEmpty }
+        feed.startWithSong.removeAll { $0.kind == .song && $0.videoId.map(songs.contains) == true }
         return feed
     }
 }
@@ -202,4 +213,29 @@ public struct Health: Codable, Sendable {
     public var version: String?
     /// It serves songs in pieces (`Client.piecesURL`). Servers before 0.6.3 don't say.
     public var pieces: Bool?
+    /// Optional server capability flags (`API_FEATURES`); empty on older servers.
+    public var features: [String]
+
+    public init(ok: Bool, name: String, version: String? = nil, pieces: Bool? = nil, features: [String] = []) {
+        self.ok = ok
+        self.name = name
+        self.version = version
+        self.pieces = pieces
+        self.features = features
+    }
+
+    enum CodingKeys: String, CodingKey { case ok, name, version, pieces, features }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        name = try c.decode(String.self, forKey: .name)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        pieces = try c.decodeIfPresent(Bool.self, forKey: .pieces)
+        features = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+    }
+
+    public func hasFeature(_ name: String) -> Bool {
+        features.contains(name)
+    }
 }

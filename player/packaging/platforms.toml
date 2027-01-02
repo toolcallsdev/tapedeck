@@ -20,6 +20,10 @@ code = "desktop/src/local.rs::host"
 name = "Updates: which package this app takes"
 code = "desktop/src/update.rs::CURRENT_PLATFORM"
 
+[[everywhere]]
+name = "Window visibility and OS Reduce Motion"
+code = "desktop/src/glass.rs::sys"
+
 # What only some systems have.
 
 [[feature]]
@@ -141,6 +145,12 @@ name = "Quiet developer runs and the hidden titlebar"
 not_on = ["windows", "linux"]
 why = "Developer captures are made on a Mac, and only a Mac window can draw under its titlebar; the others keep theirs."
 code = ["desktop/src/main.rs::quiet"]
+
+[[feature]]
+name = "Metal drawable cap (2 drawables on CAMetalLayer)"
+not_on = ["windows", "linux"]
+why = "Only macOS renders through CoreAnimation's CAMetalLayer, where triple buffering allocates an extra Retina drawable; Windows and Linux use DX12/Vulkan/OpenGL swapchains."
+code = ["desktop/src/glass.rs::metal"]
 
 [[feature]]
 name = "The window stays inside the free part of the screen"

@@ -2388,6 +2388,12 @@ impl SessionStore for DesktopStore {
     fn save_spatial(&self, on: bool) {
         self.inner.save_spatial(on)
     }
+    fn low_memory(&self) -> bool {
+        self.inner.low_memory()
+    }
+    fn save_low_memory(&self, on: bool) {
+        self.inner.save_low_memory(on)
+    }
 }
 
 #[cfg(test)]

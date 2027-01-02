@@ -190,6 +190,11 @@ impl App {
                 w::toggle(self.include_videos, Some(Message::SetIncludeVideos(!self.include_videos))),
             ));
         }
+        playback.push(opt(
+            "Low memory",
+            Some("Fewer cached covers and calmer visuals".to_owned()),
+            w::toggle(self.low_memory, Some(Message::SetLowMemory(!self.low_memory))),
+        ));
         c = c.push(group("Playback", playback));
 
         let mut taste = Vec::new();

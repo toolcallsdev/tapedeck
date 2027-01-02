@@ -803,6 +803,15 @@ pub const SHADOW_HERO: Shadow = shadow(6.0, 22.0, 0.40);
 /// Narrow layout: capsule and the 342 cover.
 pub const SHADOW_CAPSULE_390: Shadow = shadow(14.0, 34.0, 0.55);
 pub const SHADOW_NP_COVER_390: Shadow = shadow(28.0, 60.0, 0.50);
+/// Subtle beat-reactive ambient halo behind the Now Playing artwork.
+pub const GLOW_LIFT: f32 = 2.4;
+pub const GLOW_ALPHA_MIN: f32 = 0.14;
+pub const GLOW_ALPHA_SPAN: f32 = 0.26;
+pub const GLOW_BLUR_MIN: f32 = 32.0;
+pub const GLOW_BLUR_SPAN: f32 = 44.0;
+/// Subtle codec/bitrate badge on Now Playing (`AAC 128 kbps`).
+pub const CODEC_BADGE_H: f32 = 20.0;
+pub const CODEC_BADGE_T: Type = ty(11.0, 14.0, SANS_MEDIUM);
 
 // ---------------------------------------------------------------- motion
 

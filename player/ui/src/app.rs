@@ -98,6 +98,11 @@ pub trait SessionStore {
         false
     }
     fn save_spatial(&self, _: bool) {}
+    /// Whether low-memory mode is enabled (smaller cover LRU cache, calmer visuals, audio tap off).
+    fn low_memory(&self) -> bool {
+        false
+    }
+    fn save_low_memory(&self, _: bool) {}
 }
 
 /// The login form checks the address this long after typing stops.
@@ -366,6 +371,12 @@ pub enum Message {
     SearchSource(palette::SearchSource),
     SetIncludeVideos(bool),
     SetSpatial(bool),
+    /// Window visibility changed (`true` = visible, `false` = hidden, minimized, or occluded).
+    VisibilityChanged(bool),
+    /// OS Reduce Motion accessibility preference changed.
+    ReduceMotionChanged(bool),
+    /// Toggle low-memory mode (fewer cached covers, calmer visuals, audio tap disabled).
+    SetLowMemory(bool),
     SearchFire(u64, String, Option<&'static str>, &'static str, bool),
     SearchDone(u64, Result<SearchAll, String>),
     AlbumLoaded(u64, Result<Album, String>),
@@ -691,6 +702,87 @@ pub enum LoginField {
     Base,
     Username,
     Password,
+}
+
+/// Adaptive frame-time thresholds (after BloodyTube's `Record.keep_pace`).
+pub(crate) const PACE_LATE_S: f32 = 0.022;
+pub(crate) const PACE_TIMELY_S: f32 = 0.014;
+pub(crate) const PACE_DEGRADE_FRAMES: u32 = 90;
+pub(crate) const PACE_RECOVER_FRAMES: u32 = 600;
+/// Gaps longer than this between frame events reflect an idle period without `window::frames()`,
+/// not a single stalled frame.
+const PACE_MAX_GAP_S: f32 = 0.25;
+
+/// Rolling EMA frame-time monitor that degrades ambient visuals when frames stay slow (>22 ms
+/// for 90+ frames) and restores them once frames run timely (<14 ms for 600+ frames).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FramePace {
+    ema_s: f32,
+    slow_frames: u32,
+    timely_frames: u32,
+    degraded: bool,
+    last: Option<Instant>,
+}
+
+impl Default for FramePace {
+    fn default() -> Self {
+        Self { ema_s: 1.0 / 60.0, slow_frames: 0, timely_frames: 0, degraded: false, last: None }
+    }
+}
+
+impl FramePace {
+    pub fn degraded(&self) -> bool {
+        self.degraded
+    }
+
+    pub fn reset_clock(&mut self) {
+        self.last = None;
+    }
+
+    /// Record a display frame timestamp and return the elapsed `dt` in seconds (`1/60` on first
+    /// frame or after an idle gap).
+    pub fn record(&mut self, now: Instant) -> f32 {
+        let dt = match self.last.replace(now) {
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev).as_secs_f32();
+                if elapsed > PACE_MAX_GAP_S {
+                    return 1.0 / 60.0;
+                }
+                elapsed
+            }
+            None => return 1.0 / 60.0,
+        };
+        self.sample(dt);
+        dt
+    }
+
+    /// Feed a measured frame interval `dt_s` into the EMA and hysteresis counters.
+    pub fn sample(&mut self, dt_s: f32) -> bool {
+        let clamped = dt_s.clamp(0.0, 0.1);
+        self.ema_s += (clamped - self.ema_s) * 0.05;
+        if !self.degraded {
+            if self.ema_s > PACE_LATE_S {
+                self.slow_frames += 1;
+                if self.slow_frames >= PACE_DEGRADE_FRAMES {
+                    self.degraded = true;
+                    self.slow_frames = 0;
+                    self.timely_frames = 0;
+                }
+            } else {
+                self.slow_frames = 0;
+            }
+        } else if self.ema_s < PACE_TIMELY_S {
+            self.timely_frames += 1;
+            if self.timely_frames >= PACE_RECOVER_FRAMES {
+                self.degraded = false;
+                self.timely_frames = 0;
+                self.slow_frames = 0;
+            }
+        } else {
+            self.timely_frames = 0;
+        }
+        self.degraded
+    }
 }
 
 /// Window tint: the stops shown now cross-fade from `from` to `to`.
@@ -1271,6 +1363,18 @@ pub struct App {
     tip_said: bool,
     /// Video id of the next queued song whose HTTP stream was already pre-warmed on `audio`.
     preloaded_next: Option<String>,
+    /// True while the desktop window is hidden, minimized, or completely occluded.
+    pub(crate) occluded: bool,
+    /// True while the OS Reduce Motion accessibility preference is enabled.
+    pub(crate) reduce_motion: bool,
+    /// True while the user has enabled Low memory mode in Settings.
+    pub(crate) low_memory: bool,
+    /// Rolling frame-time monitor used to throttle ambient visuals on slow GPUs.
+    pub(crate) pace: FramePace,
+    /// Smoothed playback beat energy (0.0..=1.0) for the subtle Now Playing artwork glow.
+    pub(crate) beat_glow: f32,
+    /// Last state pushed to `audio.set_tap_enabled` so we only notify the backend on changes.
+    tap_enabled: bool,
 }
 
 fn feed_cache_path(base: &str) -> Option<std::path::PathBuf> {
@@ -1486,7 +1590,12 @@ impl App {
         let fallback = (th::FALLBACK_A, th::FALLBACK_B);
         let include_videos = store.include_videos();
         let spatial = store.spatial();
+        let low_memory = store.low_memory();
         audio.set_spatial(spatial);
+        let mut covers = Covers::default();
+        if low_memory {
+            covers.set_low_memory(true);
+        }
         let mut app = Self {
             backrooms: None,
             following: None,
@@ -1571,7 +1680,7 @@ impl App {
             lyrics: None,
             lyrics_retried: HashSet::new(),
             lyric_line: (None, now),
-            covers: Covers::default(),
+            covers,
             tint: Tint { from: fallback, to: fallback, start: now, cover: None },
             palette: Palette {
                 open: false,
@@ -1665,6 +1774,12 @@ impl App {
             first_sound: None,
             tip_said: false,
             preloaded_next: None,
+            occluded: false,
+            reduce_motion: false,
+            low_memory,
+            pace: FramePace::default(),
+            beat_glow: 0.0,
+            tap_enabled: false,
         };
         app.restore_book_speed();
         let task = if signed_in {
@@ -2690,7 +2805,15 @@ impl App {
 
     /// Run what the queue asked for.
     pub(crate) fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
+        self.run_effects(effects, None).0
+    }
+
+    /// Run queue effects; if `gapless_url` matches an `Effect::Load`'s stream URL, advance UI
+    /// metadata/artwork/lyrics without re-calling `audio.load()` because the backend already
+    /// swapped seamlessly into that preloaded decoder at EOF.
+    fn run_effects(&mut self, effects: Vec<Effect>, gapless_url: Option<&str>) -> (Task<Message>, bool) {
         let mut tasks = Vec::new();
+        let mut gapless_matched = false;
         for fx in effects {
             match fx {
                 Effect::Load { video_id, play, .. } => {
@@ -2698,14 +2821,23 @@ impl App {
                     // A new try: an old failure of this song must not keep its next failure quiet.
                     self.row_errors.remove(&video_id);
                     self.preloaded_next = None;
+                    let url = self.client.stream_url(&video_id);
+                    let seamless = gapless_url.is_some_and(|g| g == url);
                     let t0 = Instant::now();
-                    self.audio.load(&self.client.stream_url(&video_id));
+                    if seamless {
+                        gapless_matched = true;
+                    } else {
+                        self.audio.load(&url);
+                    }
                     if !play {
                         self.audio.pause();
                     }
                     tasks.push(self.track_began());
+                    if seamless {
+                        self.position = self.audio.position();
+                    }
                     if self.perf {
-                        self.first_sound = Some(t0);
+                        self.first_sound = (!seamless).then_some(t0);
                         eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
                     }
                 }
@@ -2742,7 +2874,7 @@ impl App {
                 Effect::Toast(t) => tasks.push(self.toast(t)),
             }
         }
-        Task::batch(tasks)
+        (Task::batch(tasks), gapless_matched)
     }
 
     /// Another song or book is loaded: it starts from nothing, in its own colours.
@@ -3260,6 +3392,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let done = self.handle(message);
+        self.sync_tap();
         match (self.book_follow(), self.chapters_follow()) {
             (None, None) => done,
             (told, shown) => Task::batch([Some(done), told, shown].into_iter().flatten()),
@@ -3584,6 +3717,33 @@ impl App {
                 self.spatial = on;
                 self.audio.set_spatial(on);
                 self.store.save_spatial(on);
+                Task::none()
+            }
+            Message::VisibilityChanged(visible) => {
+                self.occluded = !visible;
+                self.pace.reset_clock();
+                if self.occluded {
+                    self.beat_glow = 0.0;
+                } else {
+                    self.now = Instant::now();
+                }
+                Task::none()
+            }
+            Message::ReduceMotionChanged(on) => {
+                self.reduce_motion = on;
+                if on {
+                    self.beat_glow = 0.0;
+                }
+                Task::none()
+            }
+            Message::SetLowMemory(on) => {
+                self.low_memory = on;
+                self.store.save_low_memory(on);
+                self.covers.set_low_memory(on);
+                if on {
+                    self.blurs.borrow_mut().clear();
+                    self.beat_glow = 0.0;
+                }
                 Task::none()
             }
             Message::SetIncludeVideos(on) => {
@@ -4033,6 +4193,10 @@ impl App {
             }
             Message::QueueClear => {
                 self.queue.clear_upcoming();
+                if self.preloaded_next.is_some() && self.next_preload_id() != self.preloaded_next {
+                    self.audio.clear_preload();
+                    self.preloaded_next = None;
+                }
                 self.queue_focus = None;
                 self.list_top()
             }
@@ -4133,6 +4297,10 @@ impl App {
                     return self.toast("Play something first, then set the sleep timer".into());
                 }
                 self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
+                if self.sleep == Some(Timer::EndOfSong) && self.preloaded_next.is_some() {
+                    self.audio.clear_preload();
+                    self.preloaded_next = None;
+                }
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
                 let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now(), self.played_unit()));
@@ -5937,7 +6105,86 @@ impl App {
         Task::batch([ask, set(self, e).into()])
     }
 
-    /// Poll the audio backend: position, first audio, 90 % finish, end of track.
+    /// Next queued song eligible for background stream pre-warming (skips books, jam/follow, and
+    /// `Sleep::EndOfSong`).
+    fn next_preload_id(&self) -> Option<String> {
+        if !self.audio.is_playing()
+            || self.sleep == Some(Timer::EndOfSong)
+            || self.following.is_some()
+            || self.social.jam.is_some()
+        {
+            return None;
+        }
+        match self.queue.repeat() {
+            Repeat::One => self.queue.current().and_then(|t| t.video_id.clone()),
+            Repeat::All => self
+                .upcoming()
+                .next()
+                .or_else(|| self.queue.tracks().first())
+                .and_then(|t| t.video_id.clone()),
+            Repeat::Off => self.upcoming().next().and_then(|t| t.video_id.clone()),
+        }
+    }
+
+    fn maybe_preload_next(&mut self, immediate: bool) {
+        let next_id = self.next_preload_id();
+        if next_id.is_none() {
+            if self.preloaded_next.is_some() {
+                self.audio.clear_preload();
+                self.preloaded_next = None;
+            }
+            return;
+        }
+        let dur = self.duration();
+        if !immediate && !(self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
+            if self.preloaded_next.is_some() && self.preloaded_next != next_id {
+                self.audio.clear_preload();
+                self.preloaded_next = None;
+            }
+            return;
+        }
+        if let Some(next_id) = next_id
+            && self.preloaded_next.as_deref() != Some(next_id.as_str())
+        {
+            self.audio.preload(&self.client.stream_url(&next_id));
+            self.preloaded_next = Some(next_id);
+        }
+    }
+
+    /// True when ambient beat-reactive visuals (and the backend PCM audio tap) may run.
+    pub(crate) fn ambient_visuals_allowed(&self) -> bool {
+        !self.occluded && !self.reduce_motion && !self.low_memory && !self.pace.degraded()
+    }
+
+    /// True when the Now Playing ambient beat glow is actively running right now.
+    pub(crate) fn beat_glow_active(&self) -> bool {
+        self.route == Route::NowPlaying
+            && self.queue.current().is_some()
+            && self.audio.is_playing()
+            && !self.books.player.on()
+            && self.ambient_visuals_allowed()
+    }
+
+    /// Keep `audio.set_tap_enabled` in sync with whether live beat energy is currently shown.
+    pub(crate) fn sync_tap(&mut self) {
+        let want = self.beat_glow_active();
+        if want != self.tap_enabled {
+            self.tap_enabled = want;
+            self.audio.set_tap_enabled(want);
+        }
+        if !want {
+            self.beat_glow = 0.0;
+        }
+    }
+
+    /// Decoded codec and bitrate label for the playing track (e.g. `AAC 128 kbps`), if known.
+    pub(crate) fn stream_info_label(&self) -> Option<String> {
+        self.queue.current()?;
+        let label = self.audio.stream_info()?.label();
+        (!label.trim().is_empty()).then_some(label)
+    }
+
+    /// Poll the audio backend: position, first audio, 90 % finish, gapless advance, end of track.
     fn tick(&mut self) -> Task<Message> {
         self.position = if self.books.player.on() { self.books.player.at() } else { self.audio.position() };
         // The headphones in use went away and the backend paused: the same as the person pressing pause. Paused again
@@ -5948,6 +6195,67 @@ impl App {
         }
         if self.books.player.on() {
             return self.book_tick();
+        }
+        // Check seamless gapless decoder handoff BEFORE `is_finished()` and `on_progress()`: the
+        // backend is already playing the next track, so advance queue metadata/artwork/lyrics/play
+        // reporting and preload the following track without re-calling `audio.load()`.
+        if let Some(gapless_url) = self.audio.take_gapless_advance() {
+            if self.sleep == Some(Timer::EndOfSong) {
+                self.sleep_over();
+                self.audio.stop();
+                self.preloaded_next = None;
+                // Reload the finished song paused so dragging the seek bar back and pressing Play
+                // still has a live decoder (matching main's pause-only EndOfSong path).
+                if let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                    self.audio.load(&self.client.stream_url(&id));
+                    self.audio.pause();
+                }
+                self.held_at_end = true;
+                return Task::none();
+            }
+            if self.social.jam.is_some() {
+                self.audio.stop();
+                self.preloaded_next = None;
+                return self.jam_ended();
+            }
+            if self.following.is_some() {
+                self.audio.stop();
+                self.preloaded_next = None;
+                return Task::none();
+            }
+            let ended = self.queue_goes_on(Queue::on_ended);
+            let handled_audio = ended.iter().any(|e| {
+                matches!(e, Effect::Load { .. } | Effect::LoadBook { .. } | Effect::Stop)
+            });
+            let (task, matched) = self.run_effects(ended, Some(&gapless_url));
+            let mut tasks = vec![task];
+            if matched && self.audio.is_playing() {
+                self.reported_playing = true;
+                let play_fx = self.queue.on_playing();
+                tasks.push(self.run(play_fx));
+                if let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                    self.row_errors.remove(&v);
+                }
+                self.maybe_preload_next(true);
+            } else if !matched && !handled_audio {
+                // E.g. upcoming tracks were cleared (with Autoplay ON or OFF), the only upcoming
+                // track was removed, or Repeat All was turned off after preload committed: tear
+                // down the stale preloaded track and reload the current song paused so Play/Seek
+                // never plays a removed song or hits a dropped decoder.
+                self.audio.stop();
+                self.preloaded_next = None;
+                if let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                    self.audio.load(&self.client.stream_url(&id));
+                    self.audio.pause();
+                }
+            }
+            if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
+                let at = l.line_at(self.position + 0.15);
+                if at != self.lyric_line.0 {
+                    self.lyric_line = (at, Instant::now());
+                }
+            }
+            return Task::batch(tasks);
         }
         if self.position > 0.0
             && let Some(t0) = self.first_sound.take()
@@ -5972,15 +6280,7 @@ impl App {
         fx.extend(self.queue.on_progress(self.position, dur));
         // Pre-warm the next queued song's HTTP stream once this song is underway so Next or track
         // end starts from RAM with zero network wait.
-        if self.audio.is_playing() && (self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
-            let next_id = self.upcoming().next().and_then(|t| t.video_id.clone());
-            if let Some(next_id) = next_id
-                && self.preloaded_next.as_deref() != Some(next_id.as_str())
-            {
-                self.audio.preload(&self.client.stream_url(&next_id));
-                self.preloaded_next = Some(next_id);
-            }
-        }
+        self.maybe_preload_next(false);
         // A song that failed to load also reports finished (the native backend ends its stream on an error). It never
         // started, so it is not a play: it stays current with its red row and Retry, instead of logging "finish" and
         // starting the next song, which fails the same way while the server is refused (2026-12-12: ~110 songs at
@@ -6079,6 +6379,15 @@ impl App {
     /// One display frame while something animates (or the scroll benchmark runs).
     fn frame(&mut self, now: Instant) -> Task<Message> {
         self.now = now;
+        let dt = self.pace.record(now);
+        if self.beat_glow_active() {
+            let target = self.audio.beat_level().clamp(0.0, 1.0);
+            let rate = if target > self.beat_glow { 18.0 } else { 7.0 };
+            let k = 1.0 - (-rate * dt.clamp(0.0, 0.1)).exp();
+            self.beat_glow += (target - self.beat_glow) * k;
+        } else {
+            self.beat_glow = 0.0;
+        }
         self.expire_palette_close();
         if let Some((_, since)) = self.story
             && now.saturating_duration_since(since).as_secs_f32() >= th::STORY_SECS
@@ -6131,8 +6440,12 @@ impl App {
         (list_id(), (total - self.list_view.1).max(1.0))
     }
 
-    /// Something is moving: tint, pane, toast, track change, lyric line.
+    /// Something is moving: tint, pane, toast, track change, lyric line, or Now Playing beat glow.
+    /// Completely disabled while the window is occluded so no display-link frames run off-screen.
     fn animating(&self) -> bool {
+        if self.occluded {
+            return false;
+        }
         let now = self.now;
         let within = |start: Instant, d: Duration| now.saturating_duration_since(start) < d;
         within(self.tint.start, motion::TINT)
@@ -6141,6 +6454,7 @@ impl App {
             || self.toast.as_ref().is_some_and(|(_, _, s)| within(*s, motion::TOAST_IN))
             || within(self.track_start, motion::TRACK_OUT + motion::TRACK_IN)
             || within(self.lyric_line.1, motion::LYRIC)
+            || self.beat_glow_active()
             || self.bench.as_ref().is_some_and(|b| !b.done)
             || self.page_loading()
             || self.unliked.values().any(|s| within(*s, motion::ROW_OUT))
@@ -6566,13 +6880,16 @@ impl App {
         Task::batch([t, scroll, self.want_discover_covers()])
     }
 
-    /// Poll interval for `Message::Tick` while a song is queued: 1 Hz while paused, 10 Hz on Now Playing
-    /// (synced lyrics), 4 Hz elsewhere, and 40 Hz (25 ms) only during the last ~3 s or while the audio
-    /// buffer drains at EOF so the preloaded next song starts promptly without raising idle tick rates.
+    /// Poll interval for `Message::Tick` while a song is queued:
+    /// - Occluded & paused: `None` (zero timer wakeups while hidden and silent).
+    /// - Occluded & playing: 500 ms calm background tick, tightening to 25 ms in the last ~3 s or
+    ///   while draining so EOF / gapless advance never stalls when hidden.
+    /// - Visible: 1 Hz while paused, 10 Hz on Now Playing (synced lyrics), 4 Hz elsewhere, and
+    ///   40 Hz (25 ms) during the last ~3 s or while draining at EOF.
     pub(crate) fn tick_interval_ms(&self) -> Option<u64> {
         self.queue.current()?;
         if !self.audio.is_playing() {
-            return Some(1000);
+            return if self.occluded && self.sleep.is_none() { None } else { Some(1000) };
         }
         let failed_to_start = self.failed_to_start();
         let waiting_autoplay = self.audio.is_finished() && self.queue.is_fetching();
@@ -6586,6 +6903,8 @@ impl App {
             && (self.audio.is_draining() || self.audio.is_finished() || (dur > 0.0 && dur - self.position <= 3.0));
         Some(if near_end {
             25
+        } else if self.occluded {
+            500
         } else if self.route == Route::NowPlaying {
             100
         } else {
@@ -6611,7 +6930,7 @@ impl App {
         if let Some(ms) = self.tick_interval_ms() {
             subs.push(iced::time::every(Duration::from_millis(ms)).map(Message::Tick));
         }
-        if self.animating() {
+        if !self.occluded && self.animating() {
             subs.push(window::frames().map(Message::Frame));
         }
         if self.has_social() && self.offline.is_none() {
@@ -6798,8 +7117,12 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub last_load: Option<String>,
+        pub has_decoder: bool,
         pub preloads: Vec<String>,
+        pub clear_preloads: usize,
         pub pauses: usize,
+        pub stops: usize,
         pub speaker: Option<String>,
         pub spatial: bool,
         pub draining: bool,
@@ -6814,14 +7137,21 @@ mod tests {
         /// The files of books that were loaded and from which second, and the speed asked for last.
         pub books: Vec<(String, f64)>,
         pub speed: Option<f32>,
+        pub stream_info: Option<tapedeck_core::audio::StreamInfo>,
+        pub beat_level: f32,
+        pub tap_enabled: bool,
+        pub tap_changes: Vec<bool>,
+        pub gapless_next: Option<String>,
     }
 
     struct FakeAudio(Rc<RefCell<Calls>>);
 
     impl AudioBackend for FakeAudio {
-        fn load(&mut self, _: &str) {
+        fn load(&mut self, url: &str) {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
+            c.last_load = Some(url.to_owned());
+            c.has_decoder = true;
             c.paused = false;
         }
         fn load_at(&mut self, url: &str, s: f64) {
@@ -6835,12 +7165,21 @@ mod tests {
         fn preload(&mut self, url: &str) {
             self.0.borrow_mut().preloads.push(url.to_owned());
         }
+        fn clear_preload(&mut self) {
+            self.0.borrow_mut().clear_preloads += 1;
+        }
         fn play(&mut self) {
             self.0.borrow_mut().paused = false;
         }
         fn pause(&mut self) {
             let mut c = self.0.borrow_mut();
             c.pauses += 1;
+            c.paused = true;
+        }
+        fn stop(&mut self) {
+            let mut c = self.0.borrow_mut();
+            c.stops += 1;
+            c.has_decoder = false;
             c.paused = true;
         }
         fn seek(&mut self, s: f64) {
@@ -6889,6 +7228,20 @@ mod tests {
         fn take_lost_output(&mut self) -> Option<String> {
             self.0.borrow_mut().lost.take()
         }
+        fn stream_info(&self) -> Option<tapedeck_core::audio::StreamInfo> {
+            self.0.borrow().stream_info.clone()
+        }
+        fn beat_level(&self) -> f32 {
+            self.0.borrow().beat_level
+        }
+        fn set_tap_enabled(&mut self, on: bool) {
+            let mut c = self.0.borrow_mut();
+            c.tap_enabled = on;
+            c.tap_changes.push(on);
+        }
+        fn take_gapless_advance(&mut self) -> Option<String> {
+            self.0.borrow_mut().gapless_next.take()
+        }
     }
 
     #[derive(Default)]
@@ -6904,6 +7257,8 @@ mod tests {
         /// Autoplay was switched off before this run, and every switch saved during it.
         autoplay_off: bool,
         autoplay_saved: Rc<RefCell<Vec<bool>>>,
+        low_memory: bool,
+        low_memory_saved: Rc<RefCell<Vec<bool>>>,
     }
 
     impl SessionStore for Store {
@@ -6948,6 +7303,12 @@ mod tests {
         }
         fn save_shortcuts_shown(&self) {
             *self.tip_shown.borrow_mut() = true;
+        }
+        fn low_memory(&self) -> bool {
+            self.low_memory
+        }
+        fn save_low_memory(&self, on: bool) {
+            self.low_memory_saved.borrow_mut().push(on);
         }
     }
 
@@ -11767,6 +12128,366 @@ mod tests {
         assert_eq!(app.whoami.as_ref().map(|w| w.account.as_str()), Some("new-owner"));
         assert!(matches!(app.jobs, Load::Ready(_)));
         assert!(matches!(app.status, Load::Ready(_)));
+    }
+
+    #[test]
+    fn occluded_pauses_frames_and_tap_while_preserving_eof_liveness() {
+        let (mut app, calls) = test_app();
+        let old = Instant::now() - Duration::from_secs(10);
+        app.tint.start = old;
+        app.track_start = old;
+        app.lyric_line.1 = old;
+        app.feed = Load::Ready(Feed { generated: 0.0, cold_start: false, shelves: Vec::new() });
+        app.now = old + Duration::from_secs(5);
+
+        let _ = app.update(Message::PlayList(vec![song("a", "ca"), song("b", "cb")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        app.tint.start = old;
+        app.track_start = old;
+        app.lyric_line.1 = old;
+        calls.borrow_mut().pos = 30.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+
+        assert!(app.beat_glow_active());
+        assert!(app.animating(), "Now Playing ambient beat glow subscribes to frames while visible");
+        assert!(calls.borrow().tap_enabled, "PCM tap must be enabled on visible playing Now Playing");
+        assert_eq!(app.tick_interval_ms(), Some(100));
+
+        // Hide / occlude window: frames stop completely, PCM tap disables, calm 500 ms playing tick.
+        let _ = app.update(Message::VisibilityChanged(false));
+        assert!(app.occluded);
+        assert!(!app.animating(), "window::frames() must stop completely while occluded");
+        assert!(!app.beat_glow_active());
+        assert!(!calls.borrow().tap_enabled, "PCM tap must disable when occluded");
+        assert_eq!(app.tick_interval_ms(), Some(500), "playing occluded track uses calm 500 ms tick");
+
+        // Near EOF or draining: still tightens to 25 ms so track handoff never stalls when hidden.
+        calls.borrow_mut().pos = 197.5;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.tick_interval_ms(), Some(25));
+        calls.borrow_mut().pos = 40.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.tick_interval_ms(), Some(500));
+        calls.borrow_mut().draining = true;
+        assert_eq!(app.tick_interval_ms(), Some(25));
+        calls.borrow_mut().draining = false;
+
+        // Paused while occluded: zero timer ticks.
+        calls.borrow_mut().paused = true;
+        assert_eq!(app.tick_interval_ms(), None, "paused occluded window must not tick at all");
+        calls.borrow_mut().paused = false;
+
+        // EOF while occluded still advances the queue cleanly.
+        app.reported_playing = true;
+        calls.borrow_mut().finished = true;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("b"));
+        calls.borrow_mut().finished = false;
+
+        // Returning to visible re-enables frames and PCM tap.
+        let _ = app.update(Message::VisibilityChanged(true));
+        assert!(!app.occluded);
+        assert!(app.beat_glow_active());
+        assert!(app.animating());
+        assert!(calls.borrow().tap_enabled);
+        assert_eq!(app.tick_interval_ms(), Some(100));
+    }
+
+    #[test]
+    fn low_memory_evicts_covers_persists_and_disables_ambient_visuals_and_tap() {
+        let store = Store::default();
+        let saved = Rc::clone(&store.low_memory_saved);
+        let (mut app, calls) = test_app_with(store);
+
+        let pixel = || iced::widget::image::Handle::from_rgba(1, 1, vec![0u8; 4]);
+        for i in 0..120 {
+            app.covers.arrived((format!("c-{i}"), crate::covers::PX_SHELF), Ok(pixel()));
+        }
+        for i in 0..16 {
+            app.covers.arrived((format!("l-{i}"), PX_LARGE), Ok(pixel()));
+        }
+        app.blurs.borrow_mut().insert("ca".into(), pixel());
+
+        let _ = app.update(Message::PlayList(vec![song("a", "ca")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert!(app.beat_glow_active());
+        assert!(calls.borrow().tap_enabled);
+
+        let _ = app.update(Message::SetLowMemory(true));
+        assert!(app.low_memory);
+        assert_eq!(*saved.borrow(), vec![true]);
+        assert_eq!(app.covers.cap(), crate::covers::CAP_LOW_MEMORY);
+        assert_eq!(app.covers.len(), crate::covers::CAP_LOW_MEMORY);
+        assert_eq!(app.covers.large_cap(), crate::covers::LARGE_CAP_LOW_MEMORY);
+        assert_eq!(app.covers.large_len(), crate::covers::LARGE_CAP_LOW_MEMORY);
+        assert!(app.blurs.borrow().is_empty(), "low memory clears cached blurred backdrops");
+        assert!(!app.beat_glow_active());
+        assert!(!calls.borrow().tap_enabled);
+
+        let _ = app.update(Message::SetLowMemory(false));
+        assert!(!app.low_memory);
+        assert_eq!(*saved.borrow(), vec![true, false]);
+        assert_eq!(app.covers.cap(), crate::covers::CAP_NORMAL);
+        assert!(app.beat_glow_active());
+        assert!(calls.borrow().tap_enabled);
+
+        // Persisted low-memory preference applies immediately on cold start.
+        let (booted, _) = test_app_with(Store { low_memory: true, ..Store::default() });
+        assert!(booted.low_memory);
+        assert_eq!(booted.covers.cap(), crate::covers::CAP_LOW_MEMORY);
+        assert_eq!(booted.covers.large_cap(), crate::covers::LARGE_CAP_LOW_MEMORY);
+    }
+
+    #[test]
+    fn reduce_motion_disables_ambient_visuals_and_tap() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "ca")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert!(app.beat_glow_active());
+        assert!(calls.borrow().tap_enabled);
+
+        let _ = app.update(Message::ReduceMotionChanged(true));
+        assert!(app.reduce_motion);
+        assert!(!app.beat_glow_active());
+        assert!(!calls.borrow().tap_enabled);
+        assert_eq!(app.beat_glow, 0.0);
+
+        let _ = app.update(Message::ReduceMotionChanged(false));
+        assert!(!app.reduce_motion);
+        assert!(app.beat_glow_active());
+        assert!(calls.borrow().tap_enabled);
+    }
+
+    #[test]
+    fn adaptive_frame_pace_degrades_after_slow_frames_and_recovers_after_timely_frames() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("a", "ca")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        calls.borrow_mut().beat_level = 0.75;
+        assert!(!app.pace.degraded());
+        assert!(calls.borrow().tap_enabled);
+
+        let mut t = Instant::now();
+        let _ = app.update(Message::Frame(t));
+        // Brief hitch (<90 slow frames) must not degrade.
+        for _ in 0..40 {
+            t += Duration::from_millis(30);
+            let _ = app.update(Message::Frame(t));
+        }
+        assert!(!app.pace.degraded(), "40 slow frames must not degrade yet");
+        assert!(app.beat_glow > 0.0, "beat glow tracks audio.beat_level while healthy");
+
+        // Sustained slow frames (>22 ms for 90+ frames) degrade ambient visuals and disable PCM tap.
+        for _ in 0..90 {
+            t += Duration::from_millis(30);
+            let _ = app.update(Message::Frame(t));
+        }
+        assert!(app.pace.degraded(), "90+ slow frames must degrade ambient visuals");
+        assert!(!app.beat_glow_active());
+        assert!(!calls.borrow().tap_enabled);
+        assert_eq!(app.beat_glow, 0.0);
+
+        // An idle gap (>250 ms) is ignored as a burst boundary rather than poisoning EMA.
+        t += Duration::from_secs(5);
+        let _ = app.update(Message::Frame(t));
+
+        // 300 timely frames (<14 ms) are not enough to recover (hysteresis needs 600+).
+        for _ in 0..300 {
+            t += Duration::from_millis(10);
+            let _ = app.update(Message::Frame(t));
+        }
+        assert!(app.pace.degraded(), "must not flap back before 600 timely frames");
+
+        // Sustained timely frames (600+ total with EMA <14 ms) restore ambient visuals and tap.
+        for _ in 0..360 {
+            t += Duration::from_millis(10);
+            let _ = app.update(Message::Frame(t));
+        }
+        assert!(!app.pace.degraded(), "600+ timely frames must restore ambient visuals");
+        assert!(app.beat_glow_active());
+        assert!(calls.borrow().tap_enabled);
+    }
+
+    #[test]
+    fn gapless_advance_updates_metadata_and_preloads_next_without_reloading() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2"), song("v3", "c3")], 0));
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        assert_eq!(calls.borrow().loads, 1);
+
+        // Underway on v1: preloads v2.
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+        assert!(calls.borrow().preloads[0].contains("/api/stream/v2"));
+
+        // Backend seamlessly transitions at EOF into preloaded v2 (even while window is occluded).
+        let _ = app.update(Message::VisibilityChanged(false));
+        let v2_url = app.client.stream_url("v2");
+        {
+            let mut c = calls.borrow_mut();
+            c.gapless_next = Some(v2_url);
+            c.pos = 0.05;
+            c.finished = false;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v2"), "queue advanced to v2");
+        assert_eq!(calls.borrow().loads, 1, "gapless advance must NOT re-call audio.load()");
+        assert!(app.reported_playing, "v2 play event reported immediately on seamless transition");
+        assert!(
+            matches!(&app.lyrics, Some((id, Load::Loading)) if id == "v2"),
+            "Now Playing lyrics reload for v2"
+        );
+        assert!(app.covers.is_wanted(&("c2".into(), PX_LARGE)), "v2 artwork queued");
+        assert_eq!(calls.borrow().preloads.len(), 2, "following track v3 preloaded immediately");
+        assert!(calls.borrow().preloads[1].contains("/api/stream/v3"));
+
+        // If the queue changed after preload so gapless_next disagrees with the new next track,
+        // fall back to audio.load() so audio and UI never desync.
+        let _ = app.update(Message::Enqueue(song("v4", "c4"), true));
+        {
+            let mut c = calls.borrow_mut();
+            c.gapless_next = Some(app.client.stream_url("v3"));
+            c.pos = 0.05;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v4"));
+        assert_eq!(calls.borrow().loads, 2, "mismatched gapless URL must load the expected queue track");
+    }
+
+    #[test]
+    fn gapless_advance_stops_stale_preloaded_track_when_queue_or_mode_changed() {
+        // 1. User clears upcoming with Autoplay ON after Track B was preloaded:
+        // QueueClear immediately clears preload; even if a gapless handoff had already raced,
+        // stale preloaded Track B is stopped and current Track A is reloaded paused so Play/Seek
+        // never hits a dropped decoder if Autoplay finds nothing.
+        let (mut app, calls) = test_app();
+        assert!(app.queue.autoplay());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+
+        let _ = app.update(Message::QueueClear);
+        assert_eq!(calls.borrow().clear_preloads, 1, "QueueClear must cancel stale preload");
+        assert!(app.upcoming().next().is_none());
+        let v2_url = app.client.stream_url("v2");
+        {
+            let mut c = calls.borrow_mut();
+            c.gapless_next = Some(v2_url.clone());
+            c.pos = 0.02;
+        }
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().stops, 1, "stale preloaded v2 must be stopped while Autoplay fetches");
+        assert!(!app.audio.is_playing(), "removed track must not keep playing audibly");
+        assert_eq!(calls.borrow().loads, 2, "current track reloaded paused so a later Play/Seek has a live decoder");
+        assert!(calls.borrow().has_decoder, "decoder must survive if Autoplay returns empty");
+        assert!(app.preloaded_next.is_none());
+
+        // 2. Sleep::EndOfSong set after preload: cancels preload immediately; even if gapless raced,
+        // stops stale v2, reloads v1 paused with held_at_end=true, and seeking back + Play has a live decoder.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        assert_eq!(calls.borrow().clear_preloads, 1, "EndOfSong must cancel preload immediately");
+        assert!(app.preloaded_next.is_none());
+        calls.borrow_mut().gapless_next = Some(app.client.stream_url("v2"));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().stops, 1, "EndOfSong race must stop stale preloaded track");
+        assert!(app.held_at_end);
+        assert!(!app.audio.is_playing());
+        assert!(calls.borrow().has_decoder, "EndOfSong must leave a live paused decoder for seek-back");
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v1"));
+
+        // Dragging back into the song and pressing Play must resume with a live decoder.
+        let _ = app.update(Message::Seek(12.0));
+        let _ = app.update(Message::TogglePlay);
+        assert!(!app.held_at_end);
+        assert!(app.audio.is_playing());
+        assert!(calls.borrow().has_decoder, "Play after EndOfSong + seek must not be silent");
+        assert_eq!(calls.borrow().seeks, vec![12.0]);
+
+        // 3. Timed sleep while paused and occluded keeps a 1 Hz tick so expiration fires on time.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1")], 0));
+        let _ = app.update(Message::VisibilityChanged(false));
+        calls.borrow_mut().paused = true;
+        assert_eq!(app.tick_interval_ms(), None, "paused + occluded with no sleep timer stops ticks");
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert_eq!(app.tick_interval_ms(), Some(1000), "paused + occluded with sleep timer keeps 1 Hz tick");
+
+        // 4. Following someone started after preload: stops stale preloaded track.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        app.following = Some("friend".into());
+        calls.borrow_mut().gapless_next = Some(app.client.stream_url("v2"));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().stops, 1, "following mode must stop stale preloaded track");
+        assert!(!app.audio.is_playing());
+
+        // 5. Autoplay OFF + queue cleared after preload committed: Queue::on_ended emits Effect::Pause,
+        // which must still stop stale v2 and reload v1 paused so pressing Play replays v1, not removed v2.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        assert!(!app.queue.autoplay());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+        let _ = app.update(Message::QueueClear);
+        assert!(app.upcoming().next().is_none());
+        calls.borrow_mut().gapless_next = Some(app.client.stream_url("v2"));
+        calls.borrow_mut().pos = 0.02;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().stops, 1, "Autoplay OFF + QueueClear must stop stale preloaded v2");
+        assert_eq!(calls.borrow().loads, 2, "must reload current v1 paused instead of keeping v2 decoder");
+        assert!(
+            calls.borrow().last_load.as_deref().is_some_and(|u| u.contains("/api/stream/v1")),
+            "reloaded decoder must belong to v1, got {:?}",
+            calls.borrow().last_load
+        );
+        assert!(!app.audio.is_playing());
+        assert!(calls.borrow().has_decoder);
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing());
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v1"));
+    }
+
+    #[test]
+    fn now_playing_renders_codec_badge_and_settings_renders_low_memory_toggle() {
+        for size in [Size::new(1440.0, 900.0), Size::new(1280.0, 720.0), Size::new(390.0, 844.0)] {
+            let mut d = Drive::new(size);
+            let _ = d.app.update(Message::PlayList(vec![song("v1", "c1")], 0));
+            let _ = d.app.update(Message::Go(Route::NowPlaying));
+            d.calls.borrow_mut().stream_info = Some(tapedeck_core::audio::StreamInfo {
+                codec: "AAC".into(),
+                kbps: Some(128),
+            });
+            d.calls.borrow_mut().pos = 42.0;
+            let _ = d.app.update(Message::Tick(Instant::now()));
+
+            let found = d.find("AAC 128 kbps");
+            assert_eq!(found.len(), 1, "codec badge must render on Now Playing at {size:?}");
+            assert!(
+                found[0].x >= 0.0 && found[0].x + found[0].width <= size.width && found[0].y + found[0].height <= size.height,
+                "codec badge must fit inside {size:?}, got {:?}",
+                found[0]
+            );
+
+            d.calls.borrow_mut().stream_info = None;
+            assert!(d.find("AAC 128 kbps").is_empty(), "badge hides when stream_info is None");
+        }
+
+        // Settings renders the Low memory toggle with its description.
+        let mut d = Drive::new(Size::new(1440.0, 900.0));
+        let _ = d.app.update(Message::Go(Route::Settings));
+        assert_eq!(d.find("Low memory").len(), 1);
+        assert_eq!(d.find("Fewer cached covers and calmer visuals").len(), 1);
     }
 
     include!("drive.rs");

@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 from . import config, covers, spotify
-from .health import SourceHealth
+from .health import SchemaChanged, SourceHealth
 from .http_pool import TTLCache, thread_session
 from .match import best
 from .models import Track
@@ -96,7 +96,7 @@ class SpotifyRadio(_Http):
             m = re.search(r'"accessToken":"([^"]+)"', html)
             e = re.search(r'"accessTokenExpirationTimestampMs":(\d+)', html)
             if not m:
-                raise ValueError("the Spotify embed page carries no anonymous token any more")
+                raise SchemaChanged("spotify-token", "Spotify embed page carries no anonymous token")
             self._token = (m.group(1), float(e.group(1)) if e else time.time() * 1000 + 600_000)
             return m.group(1)
 
@@ -140,7 +140,7 @@ class SpotifyRadio(_Http):
                         self._hashes.update(found)
                     if op_name in found:
                         return found[op_name]
-            raise ValueError(f"couldn't find Spotify's {op_name} query in the web player code")
+            raise SchemaChanged("spotify-webplayer", f"missing {op_name} query hash in web player bundle")
 
     def search_hash(self, fresh: bool = False, *, prev: str | None = None) -> str:
         return self._op_hash("searchTracks", fresh=fresh, prev=prev)
@@ -165,7 +165,10 @@ class SpotifyRadio(_Http):
             h = self._op_hash(op_name, fresh=True, prev=h)
             r = self.post(self.QUERY, json=body(h), headers={"Authorization": f"Bearer {tok}", "app-platform": "WebPlayer"})
         r.raise_for_status()
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as e:
+            raise SchemaChanged("spotify-pathfinder", f"malformed JSON for {op_name}") from e
 
     def _search_pairs(self, query: str, limit: int = 5) -> list[tuple[Track, str | None]]:
         data = self._query("searchTracks", {
@@ -200,7 +203,11 @@ class SpotifyRadio(_Http):
             tok = self.token()
             r = self.get(self.RADIO.format(seed_uri), headers={"Authorization": f"Bearer {tok}"})
         r.raise_for_status()
-        uri = next((i.get("uri") for i in (r.json().get("mediaItems") or []) if isinstance(i, dict) and i.get("uri")), None)
+        try:
+            payload = r.json()
+        except ValueError as e:
+            raise SchemaChanged("spotify-radio", "malformed JSON") from e
+        uri = parse_radio_playlist(payload)
         if not uri:
             return []
         pid = uri.rsplit(":", 1)[-1]
@@ -268,26 +275,100 @@ def _pick_cover(sources) -> str | None:
     return chosen["url"]
 
 
+_CATALOG_SECTIONS = ("tracksV2", "albumsV2", "artists", "playlists")
+
+
+def parse_radio_playlist(data: object) -> str | None:
+    """Extract the playlist URI from Spotify's `inspiredby-mix` `seed_to_playlist` JSON."""
+    if not isinstance(data, dict):
+        raise SchemaChanged("spotify-radio", f"expected object, got {type(data).__name__}")
+    if "mediaItems" not in data:
+        raise SchemaChanged("spotify-radio", "missing mediaItems container")
+    items = data["mediaItems"]
+    if items is None or items == []:
+        return None
+    if not isinstance(items, list):
+        raise SchemaChanged("spotify-radio", f"expected mediaItems list, got {type(items).__name__}")
+    for item in items:
+        if isinstance(item, dict):
+            uri = item.get("uri")
+            if isinstance(uri, str) and uri.strip():
+                return uri
+    raise SchemaChanged("spotify-radio", "mediaItems have no recognized uri field")
+
+
+def _extract_track_row(item: object) -> tuple[tuple[Track, str | None] | None, bool]:
+    """Return ((track, lead_artist_uri) or None, recognized_shape)."""
+    if not isinstance(item, dict):
+        return None, False
+    inner = item.get("item")
+    d = inner.get("data") if isinstance(inner, dict) else None
+    if not isinstance(d, dict):
+        return None, False
+    uri = d.get("uri")
+    recognized = isinstance(uri, str) and uri.startswith("spotify:")
+    name = d.get("name")
+    if not isinstance(name, str) or not name or not isinstance(uri, str) or not uri.startswith("spotify:track:"):
+        return None, recognized
+    dur = d.get("duration")
+    ms = dur.get("totalMilliseconds") if isinstance(dur, dict) else None
+    duration = round(ms / 1000) if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0 else None
+    arts_obj = d.get("artists")
+    raw_arts = arts_obj.get("items") if isinstance(arts_obj, dict) else None
+    artist_items = [a for a in (raw_arts if isinstance(raw_arts, list) else []) if isinstance(a, dict)]
+    artists = [
+        p["name"] for a in artist_items
+        if isinstance((p := a.get("profile")), dict) and isinstance(p.get("name"), str) and p["name"]
+    ]
+    lead_uri = next((a.get("uri") for a in artist_items
+                     if isinstance(a.get("uri"), str) and a["uri"].startswith("spotify:artist:")), None)
+    alb = d.get("albumOfTrack") if isinstance(d.get("albumOfTrack"), dict) else {}
+    cover_art = alb.get("coverArt") if isinstance(alb.get("coverArt"), dict) else {}
+    cover = _pick_cover(cover_art.get("sources"))
+    alb_name = alb.get("name") if isinstance(alb.get("name"), str) else None
+    return (
+        Track(
+            title=name,
+            spotify_id=uri.rsplit(":", 1)[-1],
+            artists=artists,
+            album=alb_name,
+            cover=cover,
+            duration=duration,
+        ),
+        lead_uri,
+    ), True
+
+
+def _tracks_v2_items(data: object, *, part: str) -> list:
+    if not isinstance(data, dict):
+        raise SchemaChanged(part, f"expected object, got {type(data).__name__}")
+    root = data.get("data")
+    if not isinstance(root, dict):
+        raise SchemaChanged(part, "missing data container")
+    sv2 = root.get("searchV2")
+    if not isinstance(sv2, dict):
+        raise SchemaChanged(part, "missing searchV2 container")
+    tv2 = sv2.get("tracksV2")
+    if not isinstance(tv2, dict):
+        raise SchemaChanged(part, "missing tracksV2 container")
+    items = tv2.get("items")
+    if not isinstance(items, list):
+        raise SchemaChanged(part, f"expected tracksV2.items list, got {type(items).__name__}")
+    return items
+
+
 def parse_search_with_artists(data: dict) -> list[tuple[Track, str | None]]:
+    items = _tracks_v2_items(data, part="spotify-searchTracks")
     out: list[tuple[Track, str | None]] = []
-    for i in (((data.get("data") or {}).get("searchV2") or {}).get("tracksV2") or {}).get("items") or []:
-        d = ((i or {}).get("item") or {}).get("data") or {}
-        if not isinstance(d, dict):
-            continue
-        uri, name = d.get("uri") or "", d.get("name")
-        if not name or not isinstance(uri, str) or not uri.startswith("spotify:track:"):
-            continue
-        ms = (d.get("duration") or {}).get("totalMilliseconds")
-        artist_items = [a for a in ((d.get("artists") or {}).get("items") or []) if isinstance(a, dict)]
-        artists = [(a.get("profile") or {}).get("name") for a in artist_items if (a.get("profile") or {}).get("name")]
-        lead_uri = next((a.get("uri") for a in artist_items
-                         if isinstance(a.get("uri"), str) and a["uri"].startswith("spotify:artist:")), None)
-        alb = d.get("albumOfTrack") or {}
-        cover = _pick_cover((alb.get("coverArt") or {}).get("sources")) if isinstance(alb, dict) else None
-        out.append((Track(title=name, spotify_id=uri.rsplit(":", 1)[-1], artists=artists,
-                          album=alb.get("name") if isinstance(alb, dict) else None,
-                          cover=cover,
-                          duration=round(ms / 1000) if ms else None), lead_uri))
+    recognized = 0
+    for i in items:
+        parsed, ok = _extract_track_row(i)
+        if ok:
+            recognized += 1
+        if parsed is not None:
+            out.append(parsed)
+    if items and not out and recognized == 0:
+        raise SchemaChanged("spotify-searchTracks", "tracksV2.items have no recognized track shape")
     return out
 
 
@@ -295,62 +376,129 @@ def parse_search(data: dict) -> list[Track]:
     return [t for t, _ in parse_search_with_artists(data)]
 
 
+def _section_items(sv2: dict, key: str) -> list | None:
+    if key not in sv2 or sv2[key] is None:
+        return None
+    sec = sv2[key]
+    if not isinstance(sec, dict):
+        raise SchemaChanged("spotify-searchDesktop", f"{key} has unexpected type {type(sec).__name__}")
+    if "items" not in sec:
+        if sec.get("totalCount") == 0:
+            return []
+        raise SchemaChanged("spotify-searchDesktop", f"{key} missing items list")
+    items = sec["items"]
+    if not isinstance(items, list):
+        raise SchemaChanged("spotify-searchDesktop", f"{key}.items expected list, got {type(items).__name__}")
+    return items
+
+
 def parse_search_catalog(data: dict) -> dict[str, list[Track]]:
     """Parse Spotify WebPlayer `searchDesktop` payload into songs, albums, artists, and playlists."""
-    sv2 = ((data.get("data") or {}).get("searchV2") or {}) if isinstance(data, dict) else {}
-    songs = parse_search(data)
+    if not isinstance(data, dict):
+        raise SchemaChanged("spotify-searchDesktop", f"expected object, got {type(data).__name__}")
+    root = data.get("data")
+    if not isinstance(root, dict):
+        raise SchemaChanged("spotify-searchDesktop", "missing data container")
+    sv2 = root.get("searchV2")
+    if not isinstance(sv2, dict):
+        raise SchemaChanged("spotify-searchDesktop", "missing searchV2 container")
+    if not any(k in sv2 for k in _CATALOG_SECTIONS):
+        raise SchemaChanged("spotify-searchDesktop", "searchV2 has no recognized catalog sections")
+
+    non_empty_sections = 0
+    recognized_total = 0
+
+    songs: list[Track] = []
+    track_items = _section_items(sv2, "tracksV2")
+    if track_items:
+        non_empty_sections += 1
+        for i in track_items:
+            parsed, ok = _extract_track_row(i)
+            if ok:
+                recognized_total += 1
+            if parsed is not None:
+                songs.append(parsed[0])
 
     albums: list[Track] = []
-    for item in ((sv2.get("albumsV2") or {}).get("items") or []):
-        d = (item or {}).get("data") or {}
-        if not isinstance(d, dict):
-            continue
-        uri, name = d.get("uri") or "", d.get("name")
-        if not name or not isinstance(uri, str) or not uri.startswith("spotify:album:"):
-            continue
-        sid = uri.rsplit(":", 1)[-1]
-        if not _SPOTIFY_ID_RE.fullmatch(sid):
-            continue
-        artists = [
-            (a.get("profile") or {}).get("name")
-            for a in ((d.get("artists") or {}).get("items") or [])
-            if isinstance(a, dict) and (a.get("profile") or {}).get("name")
-        ]
-        cover = _pick_cover((d.get("coverArt") or {}).get("sources"))
-        albums.append(Track(title=name, artists=artists, album=name, album_id=f"spotify:album:{sid}",
-                            cover=cover, kind="album"))
+    album_items = _section_items(sv2, "albumsV2")
+    if album_items:
+        non_empty_sections += 1
+        for item in album_items:
+            d = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(d, dict):
+                continue
+            uri, name = d.get("uri"), d.get("name")
+            if isinstance(uri, str) and uri.startswith("spotify:"):
+                recognized_total += 1
+            if not isinstance(name, str) or not name or not isinstance(uri, str) or not uri.startswith("spotify:album:"):
+                continue
+            sid = uri.rsplit(":", 1)[-1]
+            if not _SPOTIFY_ID_RE.fullmatch(sid):
+                continue
+            arts_obj = d.get("artists")
+            raw_arts = arts_obj.get("items") if isinstance(arts_obj, dict) else None
+            artists = [
+                p["name"]
+                for a in (raw_arts if isinstance(raw_arts, list) else [])
+                if isinstance(a, dict) and isinstance((p := a.get("profile")), dict)
+                and isinstance(p.get("name"), str) and p["name"]
+            ]
+            cover_art = d.get("coverArt") if isinstance(d.get("coverArt"), dict) else {}
+            cover = _pick_cover(cover_art.get("sources"))
+            albums.append(Track(title=name, artists=artists, album=name, album_id=f"spotify:album:{sid}",
+                                cover=cover, kind="album"))
 
     artists: list[Track] = []
-    for item in ((sv2.get("artists") or {}).get("items") or []):
-        d = (item or {}).get("data") or {}
-        if not isinstance(d, dict):
-            continue
-        uri = d.get("uri") or ""
-        name = (d.get("profile") or {}).get("name")
-        if not name or not isinstance(uri, str) or not uri.startswith("spotify:artist:"):
-            continue
-        sid = uri.rsplit(":", 1)[-1]
-        if not _SPOTIFY_ID_RE.fullmatch(sid):
-            continue
-        cover = _pick_cover(((d.get("visuals") or {}).get("avatarImage") or {}).get("sources"))
-        artists.append(Track(title=name, artists=[], artist_id=f"spotify:artist:{sid}", cover=cover, kind="artist"))
+    artist_items = _section_items(sv2, "artists")
+    if artist_items:
+        non_empty_sections += 1
+        for item in artist_items:
+            d = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(d, dict):
+                continue
+            uri = d.get("uri")
+            if isinstance(uri, str) and uri.startswith("spotify:"):
+                recognized_total += 1
+            profile = d.get("profile") if isinstance(d.get("profile"), dict) else {}
+            name = profile.get("name")
+            if not isinstance(name, str) or not name or not isinstance(uri, str) or not uri.startswith("spotify:artist:"):
+                continue
+            sid = uri.rsplit(":", 1)[-1]
+            if not _SPOTIFY_ID_RE.fullmatch(sid):
+                continue
+            visuals = d.get("visuals") if isinstance(d.get("visuals"), dict) else {}
+            avatar = visuals.get("avatarImage") if isinstance(visuals.get("avatarImage"), dict) else {}
+            cover = _pick_cover(avatar.get("sources"))
+            artists.append(Track(title=name, artists=[], artist_id=f"spotify:artist:{sid}", cover=cover, kind="artist"))
 
     playlists: list[Track] = []
-    for item in ((sv2.get("playlists") or {}).get("items") or []):
-        d = (item or {}).get("data") or {}
-        if not isinstance(d, dict):
-            continue
-        uri, name = d.get("uri") or "", d.get("name")
-        if not name or not isinstance(uri, str) or ":playlist:" not in uri:
-            continue
-        sid = uri.rsplit(":", 1)[-1]
-        if not _SPOTIFY_ID_RE.fullmatch(sid):
-            continue
-        owner = ((d.get("ownerV2") or {}).get("data") or {}).get("name")
-        img_items = ((d.get("images") or {}).get("items") or [])
-        cover = _pick_cover((img_items[0] or {}).get("sources")) if img_items and isinstance(img_items[0], dict) else None
-        playlists.append(Track(title=name, artists=[owner] if isinstance(owner, str) and owner else [],
-                               playlist_id=f"spotify:playlist:{sid}", cover=cover, kind="playlist"))
+    playlist_items = _section_items(sv2, "playlists")
+    if playlist_items:
+        non_empty_sections += 1
+        for item in playlist_items:
+            d = item.get("data") if isinstance(item, dict) else None
+            if not isinstance(d, dict):
+                continue
+            uri, name = d.get("uri"), d.get("name")
+            if isinstance(uri, str) and uri.startswith("spotify:"):
+                recognized_total += 1
+            if not isinstance(name, str) or not name or not isinstance(uri, str) or ":playlist:" not in uri:
+                continue
+            sid = uri.rsplit(":", 1)[-1]
+            if not _SPOTIFY_ID_RE.fullmatch(sid):
+                continue
+            owner_v2 = d.get("ownerV2") if isinstance(d.get("ownerV2"), dict) else {}
+            owner_data = owner_v2.get("data") if isinstance(owner_v2.get("data"), dict) else {}
+            owner = owner_data.get("name")
+            images_obj = d.get("images") if isinstance(d.get("images"), dict) else {}
+            img_items = images_obj.get("items") if isinstance(images_obj.get("items"), list) else []
+            first_img = img_items[0] if img_items and isinstance(img_items[0], dict) else None
+            cover = _pick_cover(first_img.get("sources")) if first_img else None
+            playlists.append(Track(title=name, artists=[owner] if isinstance(owner, str) and owner else [],
+                                   playlist_id=f"spotify:playlist:{sid}", cover=cover, kind="playlist"))
+
+    if non_empty_sections and not (songs or albums or artists or playlists) and recognized_total == 0:
+        raise SchemaChanged("spotify-searchDesktop", "searchV2 section items have no recognized Spotify shapes")
 
     return {"songs": songs, "albums": albums, "artists": artists, "playlists": playlists}
 
@@ -389,7 +537,10 @@ class SoundCloudRelated(_Http):
             cid2 = self.client_id(fresh=True, prev=cid)
             r = self.get(f"{self.API}{path}", params={**params, "client_id": cid2})
         r.raise_for_status()
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as e:
+            raise SchemaChanged("soundcloud", "malformed JSON") from e
 
     def similar(self, seed: Track) -> list[Track]:
         found = [(parse_sc(t), t.get("id")) for t in self._api("/search/tracks", q=f"{seed.artist} {seed.title}",
@@ -468,7 +619,11 @@ class Sources:
         return self._cache.get_or_load(
             k,
             300.0,
-            lambda: sp.search_catalog(query, limit=limit),
+            lambda: self.health.watch(
+                sp.name,
+                lambda: sp.search_catalog(query, limit=limit),
+                lambda res: sum(len(v) for v in (res or {}).values()),
+            ),
             cache_if=lambda res: any(res.values()),
             copy=lambda res: {kind: [Track.from_dict(t.to_dict()) for t in items] for kind, items in res.items()},
         )
@@ -489,7 +644,10 @@ class Sources:
                         return cached["spotify"]
                 except Exception as e:  # noqa: BLE001
                     logger.warning("outside disk cache read failed: %s", e)
-            tracks = [t.to_dict() for t in sp.radio(f"spotify:artist:{spotify_artist_id}")]
+            tracks = self.health.watch(
+                sp.name,
+                lambda: [t.to_dict() for t in sp.radio(f"spotify:artist:{spotify_artist_id}")],
+            )
             if self._db_set is not None and tracks:
                 try:
                     self._db_set(disk_key, {"spotify": tracks})

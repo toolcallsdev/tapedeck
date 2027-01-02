@@ -3,11 +3,24 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import threading
 import time
+from http.cookiejar import DefaultCookiePolicy
+from urllib.parse import parse_qs, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+
+try:
+    from urllib3.exceptions import NameResolutionError
+except ImportError:  # urllib3 1.x
+    NameResolutionError = None
 
 from . import config, http_pool
 from .library import FORMAT
@@ -61,6 +74,9 @@ _VISION = {"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "App
 PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 VISITOR_TTL = 3600
 RESET_EVERY = 60  # seconds: while YouTube refuses every song, start over at most once a minute
+TAIL_PROBE_TIMEOUT = 5.0
+IPV6_CONNECT_TIMEOUT = 3.0
+IPV6_READ_TIMEOUT = 10.0
 _fast = {"session": None, "visitor": None, "at": 0.0, "gen": 0, "reset_at": 0.0}
 _fast_lock = threading.Lock()
 _tls = threading.local()
@@ -214,12 +230,199 @@ def _drop_visitor(bad: str) -> None:
 def _capped_experiment(url: str) -> bool:
     """2026-12-30: YouTube experiment `fexp=52227522` on VISIONOS visitorData returns HTTP 403 on `Range: bytes=0-`
     and any byte range past ~1 MB (~60 s) for YouTube Music tracks; rotating visitorData clears it."""
-    from urllib.parse import parse_qs, urlparse
     return any("52227522" in v.split(",") for v in parse_qs(urlparse(url).query).get("fexp", ()))
+
+
+def _stream_size(url: str) -> int | None:
+    """Parse `clen=` byte length from a googlevideo URL, or None when absent or invalid."""
+    vals = parse_qs(urlparse(url).query).get("clen")
+    if not vals:
+        return None
+    try:
+        size = int(vals[0])
+    except (TypeError, ValueError):
+        return None
+    return size if size >= 0 else None
+
+
+def _serves_whole(url: str) -> bool:
+    """Probe the last two bytes of a googlevideo URL (`clen=`) to catch silent ~1 MB range caps
+    regardless of which `fexp` experiment id triggers them. Returns True when `clen` is absent or < 2
+    (so mocks/URLs without `clen` don't spuriously fail) or when the tail range answers HTTP 206."""
+    size = _stream_size(url)
+    if size is None or size < 2:
+        return True
+    headers = {
+        "User-Agent": _VISION["userAgent"],
+        "Range": f"bytes={size - 2}-{size - 1}",
+        "Accept-Encoding": "identity",
+    }
+    try:
+        resp = _session().get(
+            url,
+            headers=headers,
+            timeout=TAIL_PROBE_TIMEOUT,
+            proxies=config.proxies(),
+            stream=True,
+        )
+    except (requests.RequestException, OSError):
+        return False
+    try:
+        return getattr(resp, "status_code", None) == 206
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+
+
+def _create_ipv6_connection(
+    address: tuple[str, int],
+    timeout: float | None = IPV6_CONNECT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    socket_options=None,
+) -> socket.socket:
+    """Dial `address` strictly over IPv6 (`AF_INET6`) with a total connect budget and zero global state mutation."""
+    host, port = address
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"no IPv6 address for {host}")
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    err: OSError | None = None
+    for af, socktype, proto, _canonname, sa in infos:
+        remaining: float | None = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out connecting to {host} over IPv6")
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if socket_options:
+                for opt in socket_options:
+                    sock.setsockopt(*opt)
+            if remaining is not None:
+                sock.settimeout(remaining)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
+    assert err is not None
+    raise err
+
+
+class _IPv6ConnectionMixin:
+    def _new_conn(self) -> socket.socket:
+        timeout = self.timeout
+        sock_timeout = float(timeout) if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None
+        dns_host = getattr(self, "_dns_host", self.host)
+        try:
+            sock = _create_ipv6_connection(
+                (dns_host, self.port),
+                timeout=sock_timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except socket.gaierror as e:
+            if NameResolutionError is not None:
+                raise NameResolutionError(self.host, self, e) from e
+            raise NewConnectionError(self, f"Failed to resolve {self.host}: {e}") from e
+        except TimeoutError as e:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from e
+        except OSError as e:
+            raise NewConnectionError(self, f"Failed to establish a new connection: {e}") from e
+        sys.audit("http.client.connect", self, self.host, self.port)
+        return sock
+
+
+class _IPv6HTTPConnection(_IPv6ConnectionMixin, HTTPConnection):
+    pass
+
+
+class _IPv6HTTPSConnection(_IPv6ConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _IPv6HTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _IPv6HTTPConnection
+
+
+class _IPv6HTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _IPv6HTTPSConnection
+
+
+class _IPv6HTTPAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _IPv6HTTPConnectionPool,
+            "https": _IPv6HTTPSConnectionPool,
+        }
+
+
+def _post_player_ipv6(body: dict, headers: dict) -> dict | None:
+    """Send the InnerTube player POST once directly over IPv6 without mutating global urllib3 state."""
+    s = requests.Session()
+    s.trust_env = False
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    adapter = _IPv6HTTPAdapter(pool_connections=1, pool_maxsize=1, max_retries=0)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    try:
+        resp = s.post(
+            PLAYER_URL,
+            json=body,
+            headers=headers,
+            timeout=(IPV6_CONNECT_TIMEOUT, IPV6_READ_TIMEOUT),
+        )
+        try:
+            if getattr(resp, "status_code", 200) != 200:
+                return None
+            j = resp.json()
+            return j if isinstance(j, dict) else None
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+    finally:
+        s.close()
+
+
+def _playability_error(j: dict) -> str | None:
+    """Return None when playabilityStatus is OK; else 'blocked', 'gone', or 'other'."""
+    status = j.get("playabilityStatus")
+    if not isinstance(status, dict):
+        status = {}
+    if status.get("status") == "OK":
+        return None
+    reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
+    if _bot_check(reason):
+        return "blocked"
+    if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
+        return "gone"
+    return "other"
+
+
+def _has_proxy() -> bool:
+    """True when either TAPEDECK_PROXY or a process proxy env var (e.g. HTTPS_PROXY) routes PLAYER_URL."""
+    return bool(config.proxy() or requests.utils.get_environ_proxies(PLAYER_URL))
 
 
 def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
     """(m4a URL, length in seconds) from one player call, or None to fall back to yt-dlp. Raises Blocked on a bot check."""
+    via_ipv6 = False
     for _ in range(5):
         vd = _visitor()
         if not vd:
@@ -228,35 +431,63 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
                 "contentCheckOk": True, "racyCheckOk": True}
         headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
                    "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
-        resp = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies())
-        try:
-            j = resp.json()
-        finally:
-            close = getattr(resp, "close", None)
-            if callable(close):
-                close()
-        if not isinstance(j, dict):
-            return None
-        status = j.get("playabilityStatus")
-        if not isinstance(status, dict):
-            status = {}
-        if status.get("status") != "OK":
-            reason = " ".join(str(status.get(k) or "") for k in ("reason", "messages"))
-            if _bot_check(reason):
+        if via_ipv6 and not _has_proxy():
+            try:
+                j = _post_player_ipv6(body, headers)
+            except (requests.RequestException, ValueError, OSError) as e:
+                raise Blocked() from e
+            if not isinstance(j, dict):
                 raise Blocked()
-            if status.get("status") in ("ERROR", "UNPLAYABLE") and "unavailable" in reason.lower():
+        else:
+            resp = _session().post(PLAYER_URL, json=body, headers=headers, timeout=10, proxies=config.proxies())
+            try:
+                j = resp.json()
+            finally:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    close()
+            if not isinstance(j, dict):
+                return None
+
+        err = _playability_error(j)
+        if err == "blocked":
+            if via_ipv6 or _has_proxy():
+                raise Blocked()
+            logger.info("fast resolve hit bot check; retrying player POST over IPv6")
+            try:
+                j = _post_player_ipv6(body, headers)
+            except (requests.RequestException, ValueError, OSError) as e:
+                raise Blocked() from e
+            if not isinstance(j, dict):
+                raise Blocked()
+            err = _playability_error(j)
+            if err == "blocked":
+                raise Blocked()
+            if err == "gone":
                 raise Gone("This song isn't on YouTube anymore.")
+            if err is not None:
+                return None
+            via_ipv6 = True
+        elif err == "gone":
+            raise Gone("This song isn't on YouTube anymore.")
+        elif err is not None:
             return None
+
         streaming = j.get("streamingData")
         formats = streaming.get("adaptiveFormats") if isinstance(streaming, dict) else None
         for f in formats or []:
             if isinstance(f, dict) and f.get("itag") == 140 and isinstance(f.get("url"), str) and f["url"]:
-                if _capped_experiment(f["url"]):
+                url = f["url"]
+                if _capped_experiment(url):
                     logger.info("fast resolve hit range-capped fexp=52227522; rotating visitor id")
                     _drop_visitor(vd)
                     break
+                if not _serves_whole(url):
+                    logger.info("fast resolve tail-byte probe failed; rotating visitor id")
+                    _drop_visitor(vd)
+                    break
                 ms = f.get("approxDurationMs")
-                return f["url"], (int(ms) / 1000 if ms and str(ms).isdigit() else None)
+                return url, (int(ms) / 1000 if ms and str(ms).isdigit() else None)
         else:
             return None  # signed (cipher) URLs or no m4a: yt-dlp knows how to handle those
     return None

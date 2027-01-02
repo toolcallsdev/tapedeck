@@ -193,6 +193,12 @@ impl SessionStore for Keychain {
     fn save_spatial(&self, on: bool) {
         save_switch("spatial_audio", on);
     }
+    fn low_memory(&self) -> bool {
+        switched_on("low_memory")
+    }
+    fn save_low_memory(&self, on: bool) {
+        save_switch("low_memory", on);
+    }
     fn book_speed(&self) -> Option<f32> {
         std::fs::read_to_string(support_file("book_speed")?).ok()?.trim().parse().ok()
     }
@@ -323,6 +329,8 @@ mod backrooms;
 mod deeplink;
 /// The modal card the update window and the Move to Applications prompt share.
 mod dialog;
+/// Window occlusion, Reduce Motion, and macOS Metal drawable capping.
+mod glass;
 mod local;
 mod menu;
 mod nowplaying;
@@ -372,6 +380,14 @@ enum Msg {
     App(Message),
     /// The window goes full screen (`true`), where it has no traffic lights, or comes back.
     FullScreen(bool),
+    /// Window occlusion or OS Reduce Motion preference changed.
+    Glass(glass::Event),
+    /// Window gained or lost focus (used to refresh visibility & Reduce Motion).
+    WindowFocus(window::Id, bool),
+    /// Window resized (used to re-check minimize/visibility state on Windows & Linux).
+    WindowResized(window::Id),
+    /// Answer to `window::is_minimized` on focus loss / resize.
+    Minimized(Option<bool>),
     /// Quiet mode: step back behind the app the owner was using.
     StepBack,
     Setup(setup::Msg),
@@ -543,6 +559,10 @@ fn boot() -> (Desktop, Task<Msg>) {
     let mut tasks = vec![first.map(Msg::App)];
     app.traffic_lights = cfg!(target_os = "macos");
     app.perf = env("TAPEDECK_PERF").is_some();
+    tasks.push(app.update(Message::ReduceMotionChanged(glass::reduce_motion())).map(Msg::App));
+    if !quiet_mode() {
+        tasks.push(app.update(Message::VisibilityChanged(glass::window_visible())).map(Msg::App));
+    }
     let route = env("TAPEDECK_ROUTE");
     match route.as_deref().map(|r| r.split_once(':').map_or((r, ""), |(k, a)| (k, a))) {
         Some(("cmdk", q)) => {
@@ -738,6 +758,7 @@ fn boot() -> (Desktop, Task<Msg>) {
         tasks.push(window::latest().and_then(|id| window::run(id, |w| chrome::hidden_titlebar(w, true)).discard()));
     }
     tasks.push(window::latest().and_then(|id| window::run(id, screen::keep_inside).discard()));
+    tasks.push(window::latest().and_then(|id| window::run(id, glass::refresh_window).discard()));
     let (w, h) = window_size();
     let player_size = if onboard_window && (w, h) == (theme::ONBOARD_W, theme::ONBOARD_H) { Size::new(1440.0, 900.0) } else { Size::new(w, h) };
     let d = Desktop {
@@ -916,6 +937,36 @@ fn update_inner(d: &mut Desktop, m: Msg) -> Task<Msg> {
             // An idle app sleeps through the window's last new size: ask for it now.
             window::latest().and_then(window::size).map(|s| Msg::App(Message::Resized(s)))
         }
+        Msg::Glass(glass::Event::Visibility(visible)) => {
+            if visible || !quiet_mode() {
+                d.app.update(Message::VisibilityChanged(visible)).map(Msg::App)
+            } else {
+                Task::none()
+            }
+        }
+        Msg::Glass(glass::Event::ReduceMotion(on)) => {
+            d.app.update(Message::ReduceMotionChanged(on)).map(Msg::App)
+        }
+        Msg::WindowFocus(id, focused) => {
+            glass::on_focus(focused);
+            if focused {
+                window::run(id, glass::refresh_window).discard()
+            } else {
+                Task::batch([
+                    window::run(id, glass::refresh_window).discard(),
+                    window::is_minimized(id).map(Msg::Minimized),
+                ])
+            }
+        }
+        Msg::WindowResized(id) => Task::batch([
+            window::run(id, glass::refresh_window).discard(),
+            window::is_minimized(id).map(Msg::Minimized),
+        ]),
+        Msg::Minimized(Some(minimized)) => {
+            glass::on_minimized(minimized);
+            Task::none()
+        }
+        Msg::Minimized(None) => Task::none(),
         Msg::App(Message::SetKeepOn(on)) => {
             let t = d.setup.update(setup::Msg::SetKeepOn(on), &mut d.app).map(Msg::Setup);
             d.app.keep_on = d.setup.keep_on_choice();
@@ -1149,6 +1200,13 @@ fn subscription(d: &Desktop) -> Subscription<Msg> {
         nowplaying::commands().map(Msg::Remote),
         deeplink::links().map(Msg::Link),
         Subscription::run(chrome::full_screen_changes).map(Msg::FullScreen),
+        Subscription::run(glass::changes).map(Msg::Glass),
+        iced::event::listen_with(|e, _, id| match e {
+            iced::Event::Window(window::Event::Focused) => Some(Msg::WindowFocus(id, true)),
+            iced::Event::Window(window::Event::Unfocused) => Some(Msg::WindowFocus(id, false)),
+            iced::Event::Window(window::Event::Resized(_)) => Some(Msg::WindowResized(id)),
+            _ => None,
+        }),
     ];
     if d.awaiting_first_frame {
         subs.push(window::frames().map(|_| Msg::FirstFrame));
@@ -1473,6 +1531,7 @@ fn main() -> iced::Result {
     }
     #[cfg(windows)]
     hold_app_mutex();
+    glass::settle();
     perf_mark("single-instance check");
     let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
     let onboarding = starts_onboarding();

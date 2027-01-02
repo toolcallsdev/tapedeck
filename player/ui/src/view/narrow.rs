@@ -279,11 +279,23 @@ impl App {
         ]
         .align_y(iced::Center);
         let dur = self.duration();
-        let times = row![
-            w::t(self.play_time(self.shown_position()), th::NUM, th::TEXT_2),
-            Space::new().width(Length::Fill),
-            w::t(if cur.is_some() { self.play_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
-        ];
+        let times: El<'_> = match self.codec_badge() {
+            Some(badge) => row![
+                w::t(self.play_time(self.shown_position()), th::NUM, th::TEXT_2),
+                Space::new().width(Length::Fill),
+                badge,
+                Space::new().width(Length::Fill),
+                w::t(if cur.is_some() { self.play_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
+            ]
+            .align_y(iced::Center)
+            .into(),
+            None => row![
+                w::t(self.play_time(self.shown_position()), th::NUM, th::TEXT_2),
+                Space::new().width(Length::Fill),
+                w::t(if cur.is_some() { self.play_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
+            ]
+            .into(),
+        };
         let step = |g: char, back: bool| -> El<'_> {
             if book.is_some() {
                 return self.jump_button(back, th::ICON_TRANSPORT_390, th::TOUCH_TRANSPORT, th::TEXT);

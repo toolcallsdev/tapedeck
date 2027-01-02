@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Offline desktop audio performance & footprint benchmark for Tapedeck.
+
+Builds `tapedeck-audio-native --example latency` and runs it against its built-in
+local mock HTTP fixture server (zero live network or user data), reporting:
+  - cold start & CLI spawn latency
+  - first audio latency
+  - seek latency
+  - preloaded switch & true gapless handoff latency
+  - peak RSS and (on macOS) peak memory footprint
+
+Outputs machine-readable JSON to stdout, plus a concise summary to stderr
+(pass --json to suppress the stderr summary).
+"""
+
+import argparse
+import json
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MAC_FOOTPRINT_RE = re.compile(r"(\d+)\s+peak memory footprint")
+MAC_RSS_RE = re.compile(r"(\d+)\s+maximum resident set size")
+LINUX_RSS_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
+
+
+def build_latency_bin(repo_root: Path, profile: str) -> Path:
+    cmd = [
+        "cargo",
+        "build",
+        "--manifest-path",
+        str(repo_root / "player" / "Cargo.toml"),
+        "-p",
+        "tapedeck-audio-native",
+        "--example",
+        "latency",
+        "--message-format=json-render-diagnostics",
+    ]
+    if profile == "release":
+        cmd.append("--release")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise SystemExit(proc.returncode)
+    exe: Path | None = None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "latency"
+            and msg.get("executable")
+        ):
+            exe = Path(msg["executable"])
+    if exe is None or not exe.exists():
+        raise RuntimeError("cargo did not report a built latency example executable")
+    return exe
+
+
+def measure_spawn_ms(exe: Path, iters: int = 5) -> float:
+    samples = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        subprocess.run([str(exe), "--version"], capture_output=True, check=True)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return round(statistics.median(samples), 2)
+
+
+def run_once(exe: Path) -> dict:
+    if sys.platform == "darwin":
+        cmd = ["/usr/bin/time", "-l", str(exe), "--mock", "--json"]
+    elif sys.platform.startswith("linux") and Path("/usr/bin/time").exists():
+        cmd = ["/usr/bin/time", "-v", str(exe), "--mock", "--json"]
+    else:
+        cmd = [str(exe), "--mock", "--json"]
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise RuntimeError(f"latency --mock failed with exit code {proc.returncode}")
+
+    json_line = ""
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            json_line = stripped
+            break
+    if not json_line:
+        raise RuntimeError(f"latency --mock produced no JSON output: {proc.stdout!r}")
+    data = json.loads(json_line)
+    data["wall_ms"] = round(wall_ms, 2)
+
+    if sys.platform == "darwin":
+        fp = MAC_FOOTPRINT_RE.search(proc.stderr)
+        rss = MAC_RSS_RE.search(proc.stderr)
+        data["peak_footprint_mb"] = round(int(fp.group(1)) / (1024.0 * 1024.0), 2) if fp else None
+        data["max_rss_mb"] = round(int(rss.group(1)) / (1024.0 * 1024.0), 2) if rss else None
+    else:
+        rss = LINUX_RSS_RE.search(proc.stderr)
+        data["peak_footprint_mb"] = None
+        data["max_rss_mb"] = round(int(rss.group(1)) / 1024.0, 2) if rss else None
+    return data
+
+
+def aggregate(runs: list[dict], spawn_ms: float, profile: str) -> dict:
+    def med(key: str):
+        vals = [r[key] for r in runs if r.get(key) is not None]
+        return round(statistics.median(vals), 2) if vals else None
+
+    last = runs[-1]
+    return {
+        "platform": sys.platform,
+        "profile": profile,
+        "runs": len(runs),
+        "spawn_ms": spawn_ms,
+        "cold_start_ms": med("cold_start_ms"),
+        "first_audio_ms": med("first_audio_ms"),
+        "seek_ms": med("seek_ms"),
+        "seek_samples_ms": last.get("seek_samples_ms", []),
+        "preloaded_switch_ms": med("preloaded_switch_ms"),
+        "gapless_switch_ms": med("gapless_switch_ms"),
+        "gapless_advanced": all(bool(r.get("gapless_advanced")) for r in runs),
+        "gapless_was_finished": any(bool(r.get("gapless_was_finished")) for r in runs),
+        "output_rate_hz": last.get("output_rate_hz"),
+        "device_latency_ms": med("device_latency_ms"),
+        "stream_info": last.get("stream_info"),
+        "gapless_next_stream_info": last.get("gapless_next_stream_info"),
+        "max_rss_mb": med("max_rss_mb"),
+        "peak_footprint_mb": med("peak_footprint_mb"),
+        "wall_ms": med("wall_ms"),
+    }
+
+
+def format_summary(report: dict) -> str:
+    fp = (
+        f"{report['peak_footprint_mb']:.2f} MB footprint"
+        if report.get("peak_footprint_mb") is not None
+        else "footprint n/a"
+    )
+    rss = (
+        f"{report['max_rss_mb']:.2f} MB RSS"
+        if report.get("max_rss_mb") is not None
+        else "RSS n/a"
+    )
+    lines = [
+        f"Tapedeck desktop audio perf ({report['platform']}, {report['profile']}, {report['runs']} run(s)):",
+        f"  cold start:       {report['cold_start_ms']:.1f} ms (CLI spawn {report['spawn_ms']:.1f} ms)",
+        f"  first audio:      {report['first_audio_ms']:.1f} ms ({report.get('stream_info') or 'unknown'})",
+        f"  seek (median):    {report['seek_ms']:.1f} ms (samples: {report.get('seek_samples_ms')})",
+        f"  preloaded switch: {report['preloaded_switch_ms']:.1f} ms",
+        f"  gapless switch:   {report['gapless_switch_ms']:.1f} ms (advanced={report['gapless_advanced']}, was_finished={report['gapless_was_finished']})",
+        f"  output device:    {report.get('output_rate_hz')} Hz, hw latency {report['device_latency_ms']:.1f} ms",
+        f"  peak memory:      {rss}, {fp}",
+    ]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Measure Tapedeck native audio latency & memory footprint.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON only (suppress summary on stderr).")
+    parser.add_argument("--debug", action="store_true", help="Build and measure the debug profile instead of release.")
+    parser.add_argument("--runs", type=int, default=1, help="Number of mock runs to take the median of (default: 1).")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    profile = "debug" if args.debug else "release"
+    exe = build_latency_bin(repo_root, profile)
+    spawn_ms = measure_spawn_ms(exe)
+    runs = [run_once(exe) for _ in range(max(1, args.runs))]
+    report = aggregate(runs, spawn_ms, profile)
+    print(json.dumps(report, indent=2))
+    if not args.json:
+        sys.stderr.write("\n" + format_summary(report) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

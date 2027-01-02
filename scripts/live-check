@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Pre-release live smoke check from a home IP:
+#   1. YouTube Music home feed parses cleanly
+#   2. YouTube Music search returns tracks
+#   3. Guest stream resolves and fetches initial audio bytes (up to 5 sample tracks)
+#   4. yt-dlp format 140 challenge check with warnings ON
+#
+# Exit codes:
+#   0  all checks passed
+#   1  broken / parser schema changed / challenge solver failed
+#   3  YouTube refused / bot-check / network unreachable / timed out
+#
+# Runs with an isolated temporary HOME so it never reads local config or listening history.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -n "${TAPEDECK_PYTHON:-}" ]; then
+  PY="$TAPEDECK_PYTHON"
+elif [ -x "$REPO/.venv/bin/python" ]; then
+  PY="$REPO/.venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+TMP_HOME="$(mktemp -d)"
+trap 'rm -rf "$TMP_HOME"' EXIT
+
+rc=0
+HOME="$TMP_HOME" \
+XDG_CONFIG_HOME="$TMP_HOME/.config" \
+XDG_DATA_HOME="$TMP_HOME/.local/share" \
+PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}" \
+"$PY" - "$@" <<'PYEOF' || rc=$?
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import requests
+
+from tapedeck import config, stream
+from tapedeck.health import SchemaChanged
+from tapedeck.ytm import YTM
+
+GOOD = 0
+BROKEN = 1
+BLOCKED = 3
+
+VERDICT_NAMES = {GOOD: "Good", BROKEN: "Broken", BLOCKED: "Blocked"}
+
+LIVE_QUERY = "bach cello suite"
+MAX_SAMPLE_TRACKS = 5
+FALLBACK_TRACKS = ("dQw4w9WgXcQ", "1prweT95Mo0", "kJQP7kiw5Fk", "fJ9rUzIMcZQ", "9bZkp7q19f0")
+DEFAULT_TIMEOUT = 60.0
+STREAM_RANGE_BYTES = 16384
+
+_CHALLENGE_BAD_RE = re.compile(
+    r"challenge|Signature solving failed|No supported JavaScript runtime",
+    re.IGNORECASE,
+)
+_CHALLENGE_ALLOWED_RE = re.compile(
+    r"^\[youtube\] \[jsc:(deno|tapedeck-jsc|node|bun|quickjs)\] Solving JS challenges using \1$"
+)
+_GOOGLEVIDEO_URL_RE = re.compile(r"^url https://[^/ ]*googlevideo\.com/")
+_BLOCKED_TEXT_PATTERNS = (
+    "not a bot",
+    "http error 429",
+    "too many requests",
+    "unable to download webpage",
+    "timed out",
+    "failed to resolve",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "network is unreachable",
+    "connection reset",
+    "connection refused",
+    "http error 403",
+    "http error 503",
+    "http error 502",
+    "http error 500",
+)
+
+_YTDLP_PROBE_CODE = """
+import sys
+import yt_dlp
+from tapedeck import config
+
+vid = sys.argv[1]
+opts = config.ytdl_opts(
+    format="140",
+    quiet=False,
+    no_warnings=False,
+    socket_timeout=15,
+    extractor_retries=0,
+)
+with yt_dlp.YoutubeDL(opts) as ydl:
+    info = ydl.extract_info(vid, download=False)
+print("format_id", info["format_id"])
+print("url", info["url"][:80])
+""".strip()
+
+
+@dataclass(frozen=True)
+class StepResult:
+    step: str
+    verdict: int
+    detail: str
+
+
+def worst(verdicts: list[int]) -> int:
+    if BROKEN in verdicts:
+        return BROKEN
+    if BLOCKED in verdicts:
+        return BLOCKED
+    return GOOD
+
+
+def _text_looks_blocked(text: str) -> bool:
+    low = text.lower()
+    if "sign in to confirm" in low and "confirm your age" not in low:
+        return True
+    return any(p in low for p in _BLOCKED_TEXT_PATTERNS)
+
+
+def classify_error(exc: BaseException) -> int:
+    """Classify an exception into BROKEN (1) vs BLOCKED (3)."""
+    if isinstance(exc, SchemaChanged):
+        return BROKEN
+    if isinstance(exc, (stream.Blocked, requests.RequestException, TimeoutError, OSError, subprocess.TimeoutExpired)):
+        return BLOCKED
+    if any(c.__name__ == "YTMusicServerError" for c in type(exc).__mro__):
+        msg = str(exc)
+        if any(f"HTTP {code}" in msg for code in (401, 403, 429, 500, 502, 503, 504)):
+            return BLOCKED
+        return BROKEN
+    if _text_looks_blocked(str(exc)):
+        return BLOCKED
+    return BROKEN
+
+
+def check_home(ytm: YTM) -> StepResult:
+    try:
+        shelves = ytm.home(limit=6)
+    except Exception as e:  # noqa: BLE001 - classify any upstream/parse failure into exit code 1 or 3
+        return StepResult("home", classify_error(e), f"{type(e).__name__}: {e}")
+    snap = ytm.health.snapshot().get("youtube-home") or {}
+    if snap.get("changed"):
+        return StepResult("home", BROKEN, str(snap.get("last_error") or "changed: home schema"))
+    items = sum(len(s.get("items") or []) for s in shelves if isinstance(s, dict))
+    if shelves and items > 0:
+        return StepResult("home", GOOD, f"{len(shelves)} shelves, {items} items")
+    return StepResult("home", BROKEN, "0 shelves parsed")
+
+
+def check_search(ytm: YTM, query: str = LIVE_QUERY) -> tuple[StepResult, list[str]]:
+    try:
+        tracks = ytm.search(query, limit=10)
+    except Exception as e:  # noqa: BLE001 - classify any upstream/parse failure into exit code 1 or 3
+        return StepResult("search", classify_error(e), f"{type(e).__name__}: {e}"), []
+    snap = ytm.health.snapshot().get("youtube-search") or {}
+    if snap.get("changed"):
+        return StepResult("search", BROKEN, str(snap.get("last_error") or "changed: search schema")), []
+    ids = [t.video_id for t in tracks if getattr(t, "video_id", None)]
+    if ids:
+        return StepResult("search", GOOD, f"{len(ids)} tracks"), ids
+    return StepResult("search", BROKEN, "0 tracks returned"), []
+
+
+def _default_fetch_bytes(url: str, timeout: float) -> tuple[int, bytes]:
+    headers = {
+        "User-Agent": stream._VISION["userAgent"],
+        "Range": f"bytes=0-{STREAM_RANGE_BYTES - 1}",
+    }
+    resp = requests.get(url, headers=headers, timeout=timeout, proxies=config.proxies(), stream=True)
+    try:
+        status = int(resp.status_code)
+        if status not in (200, 206):
+            return status, b""
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=4096):
+            if chunk:
+                buf.extend(chunk)
+                if len(buf) >= STREAM_RANGE_BYTES:
+                    break
+        return status, bytes(buf)
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+
+
+def check_stream(
+    sample_ids: list[str],
+    *,
+    resolve_fn: Callable[[str], str] | None = None,
+    fetch_bytes_fn: Callable[[str, float], tuple[int, bytes]] | None = None,
+    timeout: float = 15.0,
+) -> StepResult:
+    candidates: list[str] = []
+    for vid in sample_ids or list(FALLBACK_TRACKS):
+        if isinstance(vid, str) and vid and vid not in candidates:
+            candidates.append(vid)
+        if len(candidates) >= MAX_SAMPLE_TRACKS:
+            break
+    if not candidates:
+        candidates = list(FALLBACK_TRACKS[:MAX_SAMPLE_TRACKS])
+
+    resolver = resolve_fn or stream.resolve
+    fetcher = fetch_bytes_fn or _default_fetch_bytes
+    verdicts: list[int] = []
+    details: list[str] = []
+    gone_count = 0
+
+    for vid in candidates:
+        try:
+            url = resolver(vid)
+        except stream.Gone as e:
+            gone_count += 1
+            details.append(f"{vid}: gone ({e})")
+            continue
+        except Exception as e:  # noqa: BLE001 - classify resolver failure per sample track
+            v = classify_error(e)
+            verdicts.append(v)
+            details.append(f"{vid}: {type(e).__name__}: {e}")
+            continue
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            verdicts.append(BROKEN)
+            details.append(f"{vid}: empty or invalid stream url")
+            continue
+        try:
+            status, chunk = fetcher(url, timeout)
+        except Exception as e:  # noqa: BLE001 - classify fetch failure per sample track
+            v = classify_error(e)
+            verdicts.append(v)
+            details.append(f"{vid}: fetch {type(e).__name__}: {e}")
+            continue
+        if status in (200, 206) and len(chunk) > 0:
+            return StepResult("stream", GOOD, f"{vid}: HTTP {status}, {len(chunk)} bytes")
+        if status in (403, 429) or status >= 500:
+            verdicts.append(BLOCKED)
+            details.append(f"{vid}: HTTP {status}")
+        else:
+            verdicts.append(BROKEN)
+            details.append(f"{vid}: HTTP {status}, {len(chunk)} bytes")
+
+    if not verdicts and gone_count:
+        return StepResult("stream", BROKEN, "; ".join(details[:3]))
+    final = worst(verdicts) if verdicts else BROKEN
+    return StepResult("stream", final, "; ".join(details[:3]) or "no sample tracks succeeded")
+
+
+def evaluate_ytdlp_output(returncode: int, output: str) -> StepResult:
+    lines = output.splitlines()
+    bad_challenge = [
+        ln for ln in lines
+        if _CHALLENGE_BAD_RE.search(ln) and not _CHALLENGE_ALLOWED_RE.match(ln)
+    ]
+    if bad_challenge:
+        return StepResult("yt-dlp-challenge", BROKEN, f"challenge warning/error: {bad_challenge[0][:140]}")
+    if returncode != 0:
+        if _text_looks_blocked(output):
+            return StepResult("yt-dlp-challenge", BLOCKED, f"yt-dlp exited {returncode} (YouTube refused/network)")
+        return StepResult("yt-dlp-challenge", BROKEN, f"yt-dlp exited {returncode}")
+    has_140 = any(ln.strip() == "format_id 140" for ln in lines)
+    has_url = any(_GOOGLEVIDEO_URL_RE.match(ln.strip()) for ln in lines)
+    if not has_140:
+        return StepResult("yt-dlp-challenge", BROKEN, "missing format_id 140 line")
+    if not has_url:
+        return StepResult("yt-dlp-challenge", BROKEN, "missing googlevideo URL")
+    return StepResult("yt-dlp-challenge", GOOD, "format 140 URL, no challenge warnings")
+
+
+def check_ytdlp_challenge(
+    video_id: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    run_fn: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> StepResult:
+    runner = run_fn or subprocess.run
+    try:
+        proc = runner(
+            [sys.executable, "-c", _YTDLP_PROBE_CODE, video_id],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=dict(os.environ),
+        )
+    except subprocess.TimeoutExpired:
+        return StepResult("yt-dlp-challenge", BLOCKED, f"timed out after {timeout:.0f}s")
+    except OSError as e:
+        return StepResult("yt-dlp-challenge", BLOCKED, f"process error: {e}")
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    return evaluate_ytdlp_output(proc.returncode, combined)
+
+
+def run_live_check(
+    *,
+    ytm: YTM | None = None,
+    query: str = LIVE_QUERY,
+    timeout: float = DEFAULT_TIMEOUT,
+    resolve_fn: Callable[[str], str] | None = None,
+    fetch_bytes_fn: Callable[[str, float], tuple[int, bytes]] | None = None,
+    ytdlp_run_fn: Callable[..., subprocess.CompletedProcess] | None = None,
+    emit: Callable[[str], None] = print,
+) -> int:
+    client = ytm if ytm is not None else YTM(gap=0.0)
+    results: list[StepResult] = []
+
+    home_res = check_home(client)
+    results.append(home_res)
+    emit(f"{home_res.step}: {VERDICT_NAMES[home_res.verdict]}, {home_res.detail}")
+
+    search_res, sample_ids = check_search(client, query=query)
+    results.append(search_res)
+    emit(f"{search_res.step}: {VERDICT_NAMES[search_res.verdict]}, {search_res.detail}")
+
+    stream_res = check_stream(
+        sample_ids,
+        resolve_fn=resolve_fn,
+        fetch_bytes_fn=fetch_bytes_fn,
+        timeout=min(timeout, 15.0),
+    )
+    results.append(stream_res)
+    emit(f"{stream_res.step}: {VERDICT_NAMES[stream_res.verdict]}, {stream_res.detail}")
+
+    challenge_vid = sample_ids[0] if sample_ids else FALLBACK_TRACKS[0]
+    challenge_res = check_ytdlp_challenge(challenge_vid, timeout=timeout, run_fn=ytdlp_run_fn)
+    results.append(challenge_res)
+    emit(f"{challenge_res.step}: {VERDICT_NAMES[challenge_res.verdict]}, {challenge_res.detail}")
+
+    overall = worst([r.verdict for r in results])
+    emit(f"live check: {VERDICT_NAMES[overall]}")
+    return overall
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Pre-release live smoke check for Tapedeck")
+    parser.add_argument("--query", default=LIVE_QUERY, help="Public search query (default: %(default)s)")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-check timeout in seconds")
+    args = parser.parse_args(argv)
+    return run_live_check(query=args.query, timeout=args.timeout)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+exit "$rc"

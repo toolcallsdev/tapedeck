@@ -274,7 +274,6 @@ impl Rig {
             shared,
             producer: Arc::new(Mutex::new(producer)),
             current: None,
-            preloaded: None,
             speakers: Arc::new(Speakers::new()),
         };
         Self { p, heard }

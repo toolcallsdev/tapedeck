@@ -14,15 +14,20 @@ use coreaudio_sys::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectSetPropertyData, AudioStreamBasicDescription, OSStatus, UInt32, kAudioDevicePropertyDataSource,
     kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceNameCFString, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyPreferredChannelsForStereo, kAudioDevicePropertyTransportType,
-    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
-    kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyRunLoop,
+    kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyPreferredChannelsForStereo,
+    kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyRunLoop,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
 };
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::Thread;
+
+const UNCACHED_LATENCY: u64 = u64::MAX;
+static CACHED_LATENCY_US: AtomicU64 = AtomicU64::new(UNCACHED_LATENCY);
+static WARMED: AtomicBool = AtomicBool::new(false);
 
 /// What the notifications reach. Lives as long as the app: CoreAudio may still be calling when a listener is removed.
 struct Bell {
@@ -166,6 +171,36 @@ pub(crate) fn names(_: Option<&str>) -> Vec<String> {
     devices().into_iter().filter_map(output).map(|o| o.name).collect()
 }
 
+fn latency_us_from_parts(latency_frames: u32, safety_frames: u32, rate: f64) -> u64 {
+    if rate > 0.0 && rate.is_finite() {
+        (((f64::from(latency_frames) + f64::from(safety_frames)) * 1_000_000.0) / rate).round() as u64
+    } else {
+        0
+    }
+}
+
+/// CoreAudio hardware latency + safety offset for `id`, in microseconds (queried off the callback thread).
+fn device_latency_us_for(id: AudioObjectID) -> u64 {
+    let latency = get(id, &address(kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput), 0u32).unwrap_or(0);
+    let safety = get(id, &address(kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput), 0u32).unwrap_or(0);
+    let rate = get(id, &address(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeOutput), 0f64)
+        .filter(|&r| r > 0.0)
+        .or_else(|| get(id, &address(kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal), 0f64).filter(|&r| r > 0.0))
+        .unwrap_or(0.0);
+    latency_us_from_parts(latency, safety, rate)
+}
+
+/// Pre-warm default device hardware latency off the UI and audio callback threads.
+pub(crate) fn warm_device_latency() {
+    if WARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tapedeck-latency-warm".into()).spawn(|| {
+        let us = default_id().map(device_latency_us_for).unwrap_or(0);
+        CACHED_LATENCY_US.store(us, Ordering::Release);
+    });
+}
+
 impl Watch {
     /// Start listening; each change wakes `out`.
     pub fn start(out: Thread) -> Self {
@@ -207,6 +242,18 @@ impl Watch {
     /// The device the stream was last opened on.
     pub fn opened(&self) -> Option<&Output> {
         self.opened.as_ref()
+    }
+
+    /// Output hardware latency + safety offset for the opened device, in microseconds.
+    pub fn device_latency_us(&self) -> u64 {
+        let id = self.opened.as_ref().and_then(|o| o.key.parse::<AudioObjectID>().ok()).or_else(default_id);
+        let Some(id) = id else {
+            let cached = CACHED_LATENCY_US.load(Ordering::Acquire);
+            return if cached == UNCACHED_LATENCY { 0 } else { cached };
+        };
+        let us = device_latency_us_for(id);
+        CACHED_LATENCY_US.store(us, Ordering::Release);
+        us
     }
 
     /// The device takes more than the stream was made for: headphones run in telephone quality while a call uses their
@@ -261,6 +308,18 @@ mod tests {
         assert_eq!(pair(Some([3, 4]), 8), [2, 3]);
         for (unusable, channels) in [(None, 8), (Some([0, 0]), 8), (Some([3, 3]), 8), (Some([3, 4]), 2)] {
             assert_eq!(pair(unusable, channels), FRONT, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn latency_conversion_and_warm_are_sane() {
+        assert_eq!(latency_us_from_parts(480, 480, 48_000.0), 20_000);
+        assert_eq!(latency_us_from_parts(0, 0, 48_000.0), 0);
+        assert_eq!(latency_us_from_parts(480, 480, 0.0), 0);
+        warm_device_latency();
+        if let Some(id) = default_id() {
+            let us = device_latency_us_for(id);
+            assert!(us < 2_000_000, "unexpected hardware latency {us} us");
         }
     }
 }

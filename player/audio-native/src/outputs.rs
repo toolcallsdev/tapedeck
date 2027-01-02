@@ -18,7 +18,7 @@ mod sys;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 compile_error!("outputs needs a module for this system: without one, headphones going away play on out loud");
 
-pub(crate) use sys::{Watch, names};
+pub(crate) use sys::{Watch, names, warm_device_latency};
 #[cfg(target_os = "macos")]
 pub(crate) use sys::headphones_uid;
 #[cfg(all(test, target_os = "macos"))]

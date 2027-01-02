@@ -8,11 +8,12 @@ import string
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 
 import requests
 
 from . import config, importer
-from .health import SourceHealth
+from .health import SchemaChanged, SourceHealth
 from .http_pool import TTLCache, thread_session
 from .match import SPLIT_ARTISTS, UPLOAD_TITLE, best, clean_title, norm, readable
 from .models import Track
@@ -90,14 +91,50 @@ SHELF_ITEMS = 12
 MOODS = ("Feel good", "Chill", "Energize", "Focus", "Commute", "Workout")  # YouTube Music's own mood names, in order
 _SEARCH_KEYS = frozenset({"search", "all", "albums", "artists"})
 # What each cached call is to the feed (health.UPSTREAM), and how many items its answer holds.
-_SOURCES = {"radio": "youtube-radio", "artist_radio": "youtube-radio", "artist": "youtube-artists",
-            "search": "youtube-search", "home": "youtube-home", "explore": "youtube-explore", "moods": "youtube-moods",
-            "mood": "youtube-moods", "charts": "youtube-charts"}
+_SOURCES = {
+    "radio": "youtube-radio",
+    "artist_radio": "youtube-radio",
+    "artist": "youtube-artists",
+    "album": "youtube-albums",
+    "search": "youtube-search",
+    "all": "youtube-search",
+    "albums": "youtube-search",
+    "artists": "youtube-search",
+    "playlists": "youtube-search",
+    "home": "youtube-home",
+    "explore": "youtube-explore",
+    "moods": "youtube-moods",
+    "mood": "youtube-moods",
+    "charts": "youtube-charts",
+}
 
 
 # The keys of an answer the feed reads; the rest (thumbnails, a country list) must not make an empty answer look full.
 _FEED_KEYS = ("tracks", "songs", "albums", "singles", "related", "trending", "new_releases", "videos", "genres", "artists",
               "Moods & moments", "results", "items", "contents")
+_YTM_ROW_ID_KEYS = ("videoId", "browseId", "playlistId")
+_YTM_SEARCH_RESULT_TYPES = frozenset({
+    "song", "video", "album", "artist", "playlist", "episode", "podcast", "profile", "station",
+})
+_ARTIST_KEYS = frozenset({
+    "name", "channelId", "songs", "albums", "singles", "videos", "related", "thumbnails",
+    "radioId", "shuffleId", "description", "subscribers", "views",
+})
+_ARTIST_SECTION_KEYS = ("songs", "albums", "singles", "videos", "related")
+_ALBUM_KEYS = frozenset({
+    "title", "tracks", "artists", "thumbnails", "year", "type", "audioPlaylistId",
+    "trackCount", "duration", "description",
+})
+_PLAYLIST_KEYS = frozenset({
+    "id", "title", "tracks", "trackCount", "privacy", "author", "thumbnails",
+    "description", "duration", "duration_seconds",
+})
+_YT_WEB_ITEM_RENDERERS = frozenset({
+    "videoRenderer", "messageRenderer", "didYouMeanRenderer", "showingResultsForRenderer",
+    "backgroundPromoRenderer", "shelfRenderer", "channelRenderer", "playlistRenderer",
+    "radioRenderer", "reelShelfRenderer", "lockupViewModel", "continuationItemRenderer",
+    "adSlotRenderer", "promotedSparklesWebRenderer", "searchPyvRenderer",
+})
 
 
 def _count(answer) -> int:
@@ -111,11 +148,14 @@ def _count(answer) -> int:
 
 def is_audio(row: dict) -> bool:
     """The row is an audio version. Home cards carry no videoType: a video still for a cover gives a video away."""
+    if not isinstance(row, dict):
+        return False
     vt = row.get("videoType")
     if vt is None:
         thumbs = row.get("thumbnails")
         last = thumbs[-1] if isinstance(thumbs, list) and thumbs else None
-        return "ytimg.com/" not in str((last or {}).get("url") if isinstance(last, dict) else "")
+        url = last.get("url") if isinstance(last, dict) else ""
+        return "ytimg.com/" not in (url if isinstance(url, str) else "")
     return vt in AUDIO_TYPES
 
 
@@ -128,16 +168,23 @@ def _home_row(row) -> bool:
     stay out."""
     if not isinstance(row, dict):
         return False
-    if row.get("videoId"):
-        return is_audio(row) and not UPLOAD_TITLE.search(row.get("title") or "")
-    return not _BY_VIEWS.search(str(row.get("description") or ""))
+    vid = row.get("videoId")
+    if isinstance(vid, str) and vid:
+        title = row.get("title")
+        return is_audio(row) and not UPLOAD_TITLE.search(title if isinstance(title, str) else "")
+    desc = row.get("description")
+    return not _BY_VIEWS.search(desc if isinstance(desc, str) else "")
 
 
 def cover_url(thumbs: list | None, size: int = 544) -> str | None:
     """Largest thumbnail, re-sized and forced to JPEG (`-rj`): iOS 13 can't decode WebP."""
-    if not thumbs:
+    if not isinstance(thumbs, list) or not thumbs:
         return None
-    url = thumbs[-1].get("url") if isinstance(thumbs[-1], dict) else None
+    url = None
+    for item in reversed(thumbs):
+        if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]:
+            url = item["url"]
+            break
     if not url:
         return None
     if re.search(r"=w\d+-h\d+", url):
@@ -146,8 +193,9 @@ def cover_url(thumbs: list | None, size: int = 544) -> str | None:
 
 
 def _artists(r: dict) -> tuple[list[str], str | None, list[str | None]]:
-    arts = [a for a in r.get("artists") or [] if isinstance(a, dict) and a.get("name")]
-    ids = [a.get("id") or None for a in arts]
+    raw = r.get("artists")
+    arts = [a for a in (raw if isinstance(raw, list) else []) if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]]
+    ids = [a["id"] if isinstance(a.get("id"), str) and a["id"] else None for a in arts]
     return [a["name"] for a in arts], next((aid for aid in ids if aid), None), ids
 
 
@@ -158,14 +206,28 @@ def _track(r: dict, album: dict | None = None) -> Track:
     elif not isinstance(alb, dict):
         alb = {}
     names, aid, aids = _artists(r)
+    raw_title = r.get("title")
+    title = raw_title if isinstance(raw_title, str) else ""
+    ds = r.get("duration_seconds")
+    dur = int(ds) if isinstance(ds, (int, float)) and not isinstance(ds, bool) and ds > 0 else _secs(r.get("length") or r.get("duration"))
+    alb_title = alb.get("name") if isinstance(alb.get("name"), str) else None
+    if not alb_title and isinstance(album, dict) and isinstance(album.get("title"), str):
+        alb_title = album["title"]
+    vid = r.get("videoId")
+    alb_id = alb.get("id")
+    cover = (
+        cover_url(r.get("thumbnails"))
+        or cover_url(r.get("thumbnail"))
+        or (cover_url(album.get("thumbnails")) if isinstance(album, dict) else None)
+    )
     return Track(
-        title=r.get("title") or "",
+        title=title,
         artists=names,
-        duration=r.get("duration_seconds") or _secs(r.get("length") or r.get("duration")),
-        album=alb.get("name") or (album or {}).get("title"),
-        video_id=r.get("videoId"),
-        album_id=alb.get("id"),
-        cover=cover_url(r.get("thumbnails") or r.get("thumbnail") or (album or {}).get("thumbnails")),
+        duration=dur,
+        album=alb_title,
+        video_id=vid if isinstance(vid, str) and vid else None,
+        album_id=alb_id if isinstance(alb_id, str) and alb_id else None,
+        cover=cover,
         artist_id=aid,
         artist_ids=aids if any(aids) else [],
     )
@@ -175,47 +237,134 @@ _YT_SEARCH_URL = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
 _YT_WEB_CLIENT = {"clientName": "WEB", "clientVersion": "2.20261201.00.00", "hl": "en", "gl": "US"}
 
 
+def _parse_video_renderer(vr: dict) -> Track | None:
+    vid = vr.get("videoId")
+    if not isinstance(vid, str) or not vid:
+        return None
+    length_obj = vr.get("lengthText")
+    length_text = length_obj.get("simpleText") if isinstance(length_obj, dict) else None
+    if not isinstance(length_text, str) or not length_text:
+        return None
+    title_obj = vr.get("title")
+    title_runs = title_obj.get("runs") if isinstance(title_obj, dict) else None
+    if isinstance(title_runs, list):
+        title = "".join(r.get("text", "") for r in title_runs if isinstance(r, dict) and isinstance(r.get("text"), str)).strip()
+    elif isinstance(title_obj, dict) and isinstance(title_obj.get("simpleText"), str):
+        title = title_obj["simpleText"].strip()
+    else:
+        title = ""
+    if not title:
+        return None
+    owner_obj = vr.get("ownerText") if isinstance(vr.get("ownerText"), dict) else vr.get("longBylineText")
+    owner_runs = owner_obj.get("runs") if isinstance(owner_obj, dict) and isinstance(owner_obj.get("runs"), list) else []
+    owner = "".join(r.get("text", "") for r in owner_runs if isinstance(r, dict) and isinstance(r.get("text"), str)).strip()
+    cid = None
+    for r in owner_runs:
+        if isinstance(r, dict):
+            nav = r.get("navigationEndpoint")
+            be = nav.get("browseEndpoint") if isinstance(nav, dict) else None
+            bid = be.get("browseId") if isinstance(be, dict) else None
+            if isinstance(bid, str) and bid.startswith("UC"):
+                cid = bid
+                break
+    thumb_obj = vr.get("thumbnail")
+    thumbs = thumb_obj.get("thumbnails") if isinstance(thumb_obj, dict) else None
+    return Track(
+        title=title,
+        artists=[owner] if owner else [],
+        duration=_secs(length_text),
+        video_id=vid,
+        cover=cover_url(thumbs) or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        artist_id=cid,
+        artist_ids=[cid] if cid else [],
+    )
+
+
 def _yt_video_tracks(payload: object, limit: int) -> list[Track]:
-    """Extract playable video tracks (skipping live streams) from YouTube's WEB innertube search payload."""
+    """Extract playable video tracks (skipping live streams) from YouTube's WEB innertube search payload.
+    Raises SchemaChanged if the top-level WEB search container or section structure is missing or wrong type."""
+    if not isinstance(payload, dict):
+        raise SchemaChanged("youtube-web-search", f"expected object, got {type(payload).__name__}")
+    contents = payload.get("contents")
+    if not isinstance(contents, dict):
+        raise SchemaChanged("youtube-web-search", "missing contents container")
+    if "twoColumnSearchResultsRenderer" in contents:
+        two = contents.get("twoColumnSearchResultsRenderer")
+        if not isinstance(two, dict):
+            raise SchemaChanged("youtube-web-search", "twoColumnSearchResultsRenderer has unexpected type")
+        primary = two.get("primaryContents")
+        if not isinstance(primary, dict):
+            raise SchemaChanged("youtube-web-search", "missing primaryContents container")
+        slr = primary.get("sectionListRenderer")
+    elif "sectionListRenderer" in contents:
+        slr = contents.get("sectionListRenderer")
+    else:
+        raise SchemaChanged("youtube-web-search", "missing twoColumnSearchResultsRenderer container")
+    if not isinstance(slr, dict):
+        raise SchemaChanged("youtube-web-search", "missing sectionListRenderer container")
+    sections = slr.get("contents")
+    if not isinstance(sections, list):
+        raise SchemaChanged("youtube-web-search", f"expected sectionListRenderer.contents list, got {type(sections).__name__}")
+    if not sections:
+        return []
+
     out: list[Track] = []
     seen: set[str] = set()
-    stack: list[object] = [payload]
-    while stack and len(out) < limit:
-        cur = stack.pop()
-        if isinstance(cur, list):
-            stack.extend(reversed(cur))
-        elif isinstance(cur, dict):
-            vr = cur.get("videoRenderer")
-            if isinstance(vr, dict):
-                vid = vr.get("videoId")
-                length_text = (vr.get("lengthText") or {}).get("simpleText")
-                if isinstance(vid, str) and vid and vid not in seen and length_text:
-                    title = "".join(r.get("text", "") for r in ((vr.get("title") or {}).get("runs") or []) if isinstance(r, dict)).strip()
-                    owner_runs = (vr.get("ownerText") or vr.get("longBylineText") or {}).get("runs") or []
-                    owner = "".join(r.get("text", "") for r in owner_runs if isinstance(r, dict)).strip()
-                    cid = None
-                    for r in owner_runs:
-                        if isinstance(r, dict):
-                            bid = ((r.get("navigationEndpoint") or {}).get("browseEndpoint") or {}).get("browseId")
-                            if isinstance(bid, str) and bid.startswith("UC"):
-                                cid = bid
-                                break
-                    if title:
-                        seen.add(vid)
-                        thumbs = (vr.get("thumbnail") or {}).get("thumbnails")
-                        out.append(Track(
-                            title=title,
-                            artists=[owner] if owner else [],
-                            duration=_secs(length_text),
-                            video_id=vid,
-                            cover=cover_url(thumbs) or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                            artist_id=cid,
-                            artist_ids=[cid] if cid else [],
-                        ))
+    recognized_sections = 0
+    non_empty_item_sections = 0
+    recognized_items = 0
+
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        if "continuationItemRenderer" in sec:
+            recognized_sections += 1
+            continue
+        isr = sec.get("itemSectionRenderer")
+        if not isinstance(isr, dict):
+            continue
+        items = isr.get("contents")
+        if not isinstance(items, list):
+            continue
+        recognized_sections += 1
+        if items:
+            non_empty_item_sections += 1
+        for entry in items:
+            if not isinstance(entry, dict):
                 continue
-            for val in reversed(list(cur.values())):
-                if isinstance(val, (dict, list)):
-                    stack.append(val)
+            if set(entry) & _YT_WEB_ITEM_RENDERERS:
+                recognized_items += 1
+            vr = entry.get("videoRenderer")
+            if isinstance(vr, dict):
+                t = _parse_video_renderer(vr)
+                if t and t.video_id and t.video_id not in seen:
+                    seen.add(t.video_id)
+                    out.append(t)
+                    if len(out) >= limit:
+                        return out
+            # Shelves inside itemSectionRenderer (e.g. "Latest from ...") may nest verticalListRenderer items
+            shelf = entry.get("shelfRenderer")
+            if isinstance(shelf, dict):
+                scontent = shelf.get("content")
+                vlr = scontent.get("verticalListRenderer") if isinstance(scontent, dict) else None
+                sitems = vlr.get("items") if isinstance(vlr, dict) else None
+                if isinstance(sitems, list):
+                    for sub in sitems:
+                        if isinstance(sub, dict) and isinstance(sub.get("videoRenderer"), dict):
+                            recognized_items += 1
+                            t = _parse_video_renderer(sub["videoRenderer"])
+                            if t and t.video_id and t.video_id not in seen:
+                                seen.add(t.video_id)
+                                out.append(t)
+                                if len(out) >= limit:
+                                    return out
+
+    if out:
+        return out
+    if recognized_sections == 0:
+        raise SchemaChanged("youtube-web-search", "no itemSectionRenderer in sectionListRenderer")
+    if non_empty_item_sections > 0 and recognized_items == 0:
+        raise SchemaChanged("youtube-web-search", "itemSectionRenderer rows have no recognized renderer keys")
     return out
 
 
@@ -248,7 +397,12 @@ def _playlist_author(r: dict) -> str:
     if isinstance(author, str):
         return author.strip()
     if isinstance(author, list):
-        parts = [a.get("name", "").strip() if isinstance(a, dict) else str(a).strip() for a in author]
+        parts = [
+            a.get("name", "").strip()
+            if isinstance(a, dict) and isinstance(a.get("name"), str)
+            else (a.strip() if isinstance(a, str) else "")
+            for a in author
+        ]
         return ", ".join(p for p in parts if p)
     return ""
 
@@ -257,38 +411,332 @@ def _item(r: dict) -> Track | None:
     """A home/feed/search card: song, album, playlist or artist. Anything else is skipped."""
     if not isinstance(r, dict):
         return None
-    if r.get("videoId"):
+    vid = r.get("videoId")
+    if isinstance(vid, str) and vid:
         return _track(r)
     names, aid, aids = _artists(r)
     cover = cover_url(r.get("thumbnails"))
-    bid = str(r.get("browseId") or "")
-    title = r.get("title") or ""
+    raw_bid = r.get("browseId")
+    bid = raw_bid if isinstance(raw_bid, str) else ""
+    raw_title = r.get("title")
+    title = raw_title if isinstance(raw_title, str) else ""
     if bid.startswith("MPRE"):
         if not title:
             return None
         return Track(title=title, artists=names, album=title, album_id=bid, kind="album",
                      cover=cover, artist_id=aid, artist_ids=aids if any(aids) else [])
     if bid.startswith("UC"):
-        return Track(title=title or r.get("artist") or "", kind="artist", artist_id=bid, cover=cover)
-    pid = r.get("playlistId") or (bid[2:] if bid.startswith("VL") and len(bid) > 2 else None)
+        raw_artist = r.get("artist")
+        artist_name = raw_artist if isinstance(raw_artist, str) else ""
+        return Track(title=title or artist_name, kind="artist", artist_id=bid, cover=cover)
+    raw_pid = r.get("playlistId")
+    pid = (raw_pid if isinstance(raw_pid, str) and raw_pid else None) or (bid[2:] if bid.startswith("VL") and len(bid) > 2 else None)
     if pid:
         if not title:
             return None
-        sub = r.get("description") or _playlist_author(r) or ", ".join(names)
+        raw_desc = r.get("description")
+        desc = raw_desc if isinstance(raw_desc, str) else ""
+        sub = desc or _playlist_author(r) or ", ".join(names)
         return Track(title=title, artists=[sub] if sub else [], kind="playlist",
                      playlist_id=pid, cover=cover)
     return None
 
 
-def _home_shelves(res: list[dict]) -> list[dict]:
-    shelves = []
-    for s in res or []:
+def _has_ytm_row_key(row: object) -> bool:
+    if not isinstance(row, dict):
+        return False
+    return any(isinstance(row.get(k), str) and row[k] for k in _YTM_ROW_ID_KEYS)
+
+
+def _is_recognized_search_row(row: object) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if _has_ytm_row_key(row):
+        return True
+    rt = row.get("resultType")
+    return isinstance(rt, str) and rt in _YTM_SEARCH_RESULT_TYPES
+
+
+def parse_home_shelves(res: object) -> list[dict]:
+    """Parse ytmusicapi `get_home()` shelves. Skips malformed sibling shelves/items when valid ones exist;
+    distinguishes an empty home from a renamed/wrong-type response by raising SchemaChanged."""
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-home", f"expected list of shelves, got {type(res).__name__}")
+    if not res:
+        return []
+    shelves: list[dict] = []
+    recognized_shelves = 0
+    non_empty_shelves = 0
+    recognized_rows = 0
+    for s in res:
         if not isinstance(s, dict):
             continue
-        items = [t for t in (_item(r) for r in s.get("contents") or [] if _home_row(r)) if t]
+        contents = s.get("contents")
+        if "contents" not in s or not isinstance(contents, list):
+            continue
+        recognized_shelves += 1
+        if contents:
+            non_empty_shelves += 1
+        items: list[Track] = []
+        for r in contents:
+            if _has_ytm_row_key(r):
+                recognized_rows += 1
+            if _home_row(r):
+                t = _item(r)
+                if t:
+                    items.append(t)
         if items:
-            shelves.append({"title": s.get("title") or "", "items": items})
-    return shelves
+            raw_title = s.get("title")
+            shelves.append({"title": raw_title if isinstance(raw_title, str) else "", "items": items})
+    if shelves:
+        return shelves
+    if recognized_shelves == 0:
+        raise SchemaChanged("youtube-home", "no shelf contains a contents list")
+    if non_empty_shelves > 0 and recognized_rows == 0:
+        raise SchemaChanged("youtube-home", "shelf rows have no recognized id keys")
+    return []
+
+
+_home_shelves = parse_home_shelves
+
+
+def parse_search_songs(res: object, limit: int = 10) -> list[Track]:
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-search", f"expected search list, got {type(res).__name__}")
+    if not res:
+        return []
+    songs: list[Track] = []
+    recognized = 0
+    for r in res:
+        if _is_recognized_search_row(r):
+            recognized += 1
+        if isinstance(r, dict) and isinstance(r.get("videoId"), str) and r["videoId"]:
+            songs.append(_track(r))
+            if len(songs) >= limit:
+                break
+    if not songs and recognized == 0:
+        raise SchemaChanged("youtube-search", "search rows have no recognized song keys")
+    return songs
+
+
+def parse_search_all(res: object) -> dict[str, list[Track]]:
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-search", f"expected search list, got {type(res).__name__}")
+    out: dict[str, list[Track]] = {"songs": [], "albums": [], "artists": [], "playlists": []}
+    if not res:
+        return out
+    seen: set[str] = set()
+    kind_map = {"song": "songs", "album": "albums", "artist": "artists", "playlist": "playlists"}
+    recognized = 0
+    for r in res:
+        if not isinstance(r, dict):
+            continue
+        if _is_recognized_search_row(r):
+            recognized += 1
+        rt = r.get("resultType")
+        kind = kind_map.get(rt) if isinstance(rt, str) else None
+        if kind == "artists" and not r.get("browseId"):  # the top-result card
+            raw_artists = r.get("artists")
+            if isinstance(raw_artists, list) and raw_artists and isinstance(raw_artists[0], dict):
+                first = raw_artists[0]
+                r = {**r, "browseId": first.get("id"), "artist": first.get("name")}
+        t = _item(r) if kind else None
+        ident = t and (t.video_id or t.album_id or t.artist_id or t.playlist_id)
+        if not t or not ident or ident in seen or (kind == "songs" and not t.video_id):
+            continue
+        seen.add(ident)
+        if kind == "artists" and isinstance(r.get("artist"), str) and r["artist"]:
+            t.title = r["artist"]
+        out[kind].append(t)
+    if not any(out.values()) and recognized == 0:
+        raise SchemaChanged("youtube-search", "unfiltered search rows have no recognized result keys")
+    return out
+
+
+def parse_search_albums(res: object, limit: int = 10) -> list[Track]:
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-search", f"expected album search list, got {type(res).__name__}")
+    if not res:
+        return []
+    out: list[Track] = []
+    recognized = 0
+    for r in res:
+        if _is_recognized_search_row(r):
+            recognized += 1
+        t = _item(r)
+        if t:
+            out.append(t)
+            if len(out) >= limit:
+                break
+    if not out and recognized == 0:
+        raise SchemaChanged("youtube-search", "album search rows have no recognized keys")
+    return out
+
+
+def parse_search_artists(res: object, limit: int = 10) -> list[Track]:
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-search", f"expected artist search list, got {type(res).__name__}")
+    if not res:
+        return []
+    out: list[Track] = []
+    recognized = 0
+    for r in res:
+        if _is_recognized_search_row(r):
+            recognized += 1
+        if isinstance(r, dict) and isinstance(r.get("browseId"), str) and r["browseId"]:
+            raw_artist = r.get("artist")
+            raw_title = r.get("title")
+            name = (raw_artist if isinstance(raw_artist, str) and raw_artist else
+                    raw_title if isinstance(raw_title, str) else "")
+            out.append(Track(title=name, kind="artist", artist_id=r["browseId"], cover=cover_url(r.get("thumbnails"))))
+            if len(out) >= limit:
+                break
+    if not out and recognized == 0:
+        raise SchemaChanged("youtube-search", "artist search rows have no recognized keys")
+    return out
+
+
+def parse_search_playlists(res: object, limit: int = 10) -> list[Track]:
+    if not isinstance(res, list):
+        raise SchemaChanged("youtube-search", f"expected playlist search list, got {type(res).__name__}")
+    if not res:
+        return []
+    out: list[Track] = []
+    recognized = 0
+    for r in res:
+        if _is_recognized_search_row(r):
+            recognized += 1
+        t = _item(r)
+        if t and t.playlist_id:
+            out.append(t)
+            if len(out) >= limit:
+                break
+    if not out and recognized == 0:
+        raise SchemaChanged("youtube-search", "playlist search rows have no recognized keys")
+    return out
+
+
+def parse_artist(res: object) -> dict:
+    """Validate and sanitize a ytmusicapi `get_artist()` payload so malformed rows never crash callers."""
+    if not isinstance(res, dict):
+        raise SchemaChanged("youtube-artists", f"expected artist object, got {type(res).__name__}")
+    if not res or not (set(res) & _ARTIST_KEYS):
+        raise SchemaChanged("youtube-artists", "artist payload has no recognized keys")
+    cleaned = dict(res)
+    if "name" in cleaned and cleaned["name"] is not None and not isinstance(cleaned["name"], str):
+        cleaned["name"] = None
+    if "thumbnails" in cleaned and not isinstance(cleaned["thumbnails"], list):
+        cleaned["thumbnails"] = []
+    non_empty_sections = 0
+    recognized_section_rows = 0
+    for key in _ARTIST_SECTION_KEYS:
+        if key not in cleaned or cleaned[key] is None:
+            continue
+        sec = cleaned[key]
+        if not isinstance(sec, dict):
+            raise SchemaChanged("youtube-artists", f"artist section {key} has unexpected type {type(sec).__name__}")
+        raw_rows = sec.get("results")
+        if raw_rows is not None and not isinstance(raw_rows, list):
+            raise SchemaChanged("youtube-artists", f"artist {key}.results has unexpected type {type(raw_rows).__name__}")
+        sec_clean = dict(sec)
+        if isinstance(raw_rows, list):
+            if raw_rows:
+                non_empty_sections += 1
+            valid_rows = []
+            for row in raw_rows:
+                if not isinstance(row, dict):
+                    continue
+                if _has_ytm_row_key(row) or (isinstance(row.get("title"), str) and row["title"]):
+                    recognized_section_rows += 1
+                    valid_rows.append(row)
+            sec_clean["results"] = valid_rows
+        cleaned[key] = sec_clean
+    if non_empty_sections > 0 and recognized_section_rows == 0:
+        raise SchemaChanged("youtube-artists", "artist section rows have no recognized keys")
+    return cleaned
+
+
+def parse_album(res: object) -> dict:
+    """Validate and sanitize a ytmusicapi `get_album()` payload."""
+    if not isinstance(res, dict):
+        raise SchemaChanged("youtube-albums", f"expected album object, got {type(res).__name__}")
+    if not res or not (set(res) & _ALBUM_KEYS):
+        raise SchemaChanged("youtube-albums", "album payload has no recognized keys")
+    cleaned = dict(res)
+    if "title" in cleaned and cleaned["title"] is not None and not isinstance(cleaned["title"], str):
+        cleaned["title"] = None
+    if "thumbnails" in cleaned and not isinstance(cleaned["thumbnails"], list):
+        cleaned["thumbnails"] = []
+    if "artists" in cleaned and not isinstance(cleaned["artists"], list):
+        cleaned["artists"] = []
+    raw_tracks = cleaned.get("tracks")
+    if raw_tracks is not None and not isinstance(raw_tracks, list):
+        raise SchemaChanged("youtube-albums", f"album tracks expected list, got {type(raw_tracks).__name__}")
+    if isinstance(raw_tracks, list):
+        valid_rows = []
+        recognized_rows = 0
+        for row in raw_tracks:
+            if not isinstance(row, dict):
+                continue
+            if (isinstance(row.get("videoId"), str) and row["videoId"]) or (isinstance(row.get("title"), str) and row["title"]) or "isAvailable" in row:
+                recognized_rows += 1
+            if isinstance(row.get("videoId"), str) and row["videoId"]:
+                valid_rows.append(row)
+        if raw_tracks and not valid_rows and recognized_rows == 0:
+            raise SchemaChanged("youtube-albums", "album tracks have no recognized keys")
+        cleaned["tracks"] = valid_rows
+    return cleaned
+
+
+def parse_playlist(res: object) -> tuple[dict, list[Track]]:
+    """Validate a ytmusicapi `get_playlist()` payload, returning (sanitized_meta, playable_tracks)."""
+    if not isinstance(res, dict):
+        raise SchemaChanged("youtube-playlists", f"expected playlist object, got {type(res).__name__}")
+    if not res or not (set(res) & _PLAYLIST_KEYS):
+        raise SchemaChanged("youtube-playlists", "playlist payload has no recognized keys")
+    cleaned = dict(res)
+    if "thumbnails" in cleaned and not isinstance(cleaned["thumbnails"], list):
+        cleaned["thumbnails"] = []
+    raw_tracks = cleaned.get("tracks")
+    if raw_tracks is not None and not isinstance(raw_tracks, list):
+        raise SchemaChanged("youtube-playlists", f"playlist tracks expected list, got {type(raw_tracks).__name__}")
+    tracks: list[Track] = []
+    recognized_rows = 0
+    for row in raw_tracks or []:
+        if not isinstance(row, dict):
+            continue
+        if (isinstance(row.get("videoId"), str) and row["videoId"]) or (isinstance(row.get("title"), str) and row["title"]) or "isAvailable" in row:
+            recognized_rows += 1
+        if isinstance(row.get("videoId"), str) and row["videoId"]:
+            tracks.append(_track(row))
+    if raw_tracks and not tracks and recognized_rows == 0:
+        raise SchemaChanged("youtube-playlists", "playlist tracks have no recognized keys")
+    return cleaned, tracks
+
+
+def parse_watch_tracks(res: object) -> list[dict]:
+    """Validate a ytmusicapi `get_watch_playlist()` payload and return its valid track dicts."""
+    if not isinstance(res, dict):
+        raise SchemaChanged("youtube-radio", f"expected watch playlist object, got {type(res).__name__}")
+    if "tracks" not in res:
+        raise SchemaChanged("youtube-radio", "missing tracks container")
+    raw = res["tracks"]
+    if raw is None or raw == []:
+        return []
+    if not isinstance(raw, list):
+        raise SchemaChanged("youtube-radio", f"expected tracks list, got {type(raw).__name__}")
+    rows: list[dict] = []
+    recognized = 0
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        if (isinstance(r.get("videoId"), str) and r["videoId"]) or (isinstance(r.get("title"), str) and r["title"]):
+            recognized += 1
+        if isinstance(r.get("videoId"), str) and r["videoId"]:
+            rows.append(r)
+    if raw and not rows and recognized == 0:
+        raise SchemaChanged("youtube-radio", "watch playlist tracks have no recognized keys")
+    return rows
 
 
 VISITOR_HEADER = "X-Goog-Visitor-Id"
@@ -343,8 +791,14 @@ class Visitor:
             hit = self._home.get(limit)
             if hit and time.monotonic() - hit[0] < 600:
                 return hit[1]
-            shelves = self.health.watch("youtube-visitor-home", lambda: _home_shelves(self.api.get_home(limit=limit)),
-                                        lambda s: sum(len(x["items"]) for x in s))
+            try:
+                shelves = self.health.watch(
+                    "youtube-visitor-home",
+                    lambda: parse_home_shelves(self.api.get_home(limit=limit)),
+                    lambda s: sum(len(x["items"]) for x in s),
+                )
+            except SchemaChanged:
+                return []
             if shelves:  # nothing is not an answer to keep
                 self._home[limit] = (time.monotonic(), shelves)
             return shelves
@@ -414,14 +868,14 @@ class YTM:
                 time.sleep(wait)
             self._last = time.monotonic()
 
-    def _cached(self, key: tuple, ttl: float, fn, *, pace: bool = True, cache_if=None):
+    def _cached(self, key: tuple, ttl: float, fn, *, pace: bool = True, cache_if=None, count=_count):
         def run():
             if pace:
                 self._pace()
             kind = key[1] if key[0] == "catalog" else key[0]
             kind = kind[0] if isinstance(kind, tuple) else kind  # ("mood", which one)
             source, health = isinstance(kind, str) and _SOURCES.get(kind), getattr(self, "health", None)
-            return health.watch(source, fn, _count) if source and health else fn()
+            return health.watch(source, fn, count) if source and health else fn()
 
         if isinstance(self._cache, TTLCache) and getattr(self, "_cache_lock", None) is self._cache._lock:
             use_search = isinstance(key, tuple) and bool(key) and key[0] in _SEARCH_KEYS and hasattr(self, "_search_cache")
@@ -441,16 +895,31 @@ class YTM:
                         del self._cache[k]
         return val
 
+    @staticmethod
+    def _clone_track(t: Track) -> Track:
+        return replace(t, artists=list(t.artists), artist_ids=list(t.artist_ids))
+
     def search(self, query: str, limit: int = 10, include_videos: bool = False) -> list[Track]:
-        res = self._cached(("search", query, limit), 600, lambda: self.api.search(query, filter="songs", limit=limit))
-        songs = [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
+        try:
+            songs = [
+                YTM._clone_track(t)
+                for t in self._cached(
+                    ("search", query, limit),
+                    600,
+                    lambda: parse_search_songs(self.api.search(query, filter="songs", limit=limit), limit=limit),
+                    count=len,
+                )
+            ]
+        except SchemaChanged:
+            songs = []
         if not include_videos:
             return songs
         videos = self.search_videos(query, limit=limit)
         return _merge_with_videos(query, songs, videos, limit)
 
     def search_videos(self, query: str, limit: int = 10) -> list[Track]:
-        def fetch() -> list[Track]:
+        def fetch() -> tuple[list[Track], bool]:
+            schema_broken = False
             try:
                 resp = thread_session("ytm", cookies=False).post(
                     _YT_SEARCH_URL,
@@ -460,94 +929,147 @@ class YTM:
                     proxies=config.proxies(),
                 )
                 if resp.status_code == 200:
-                    tracks = _yt_video_tracks(resp.json(), limit)
+                    try:
+                        payload = resp.json()
+                    except ValueError as e:
+                        raise SchemaChanged("youtube-web-search", "malformed JSON") from e
+                    tracks = _yt_video_tracks(payload, limit)
                     if tracks:
-                        return tracks
+                        return tracks, False
+            except SchemaChanged as e:
+                schema_broken = True
+                health = getattr(self, "health", None)
+                if isinstance(health, SourceHealth):
+                    health.changed("youtube-search", e)
             except (requests.RequestException, ValueError, OSError):
                 pass
-            res = self.api.search(query, filter="videos", limit=limit)
-            return [_track(r) for r in res or [] if isinstance(r, dict) and r.get("videoId")][:limit]
+            try:
+                res = self.api.search(query, filter="videos", limit=limit)
+                return parse_search_songs(res, limit=limit), schema_broken
+            except SchemaChanged as e:
+                health = getattr(self, "health", None)
+                if isinstance(health, SourceHealth):
+                    health.changed("youtube-search", e)
+                return [], True
 
-        return self._cached(("yt_videos", query, limit), 600, fetch)
+        tracks, _ = self._cached(("yt_videos", query, limit), 600, fetch, cache_if=lambda pair: not pair[1])
+        return [YTM._clone_track(t) for t in tracks]
 
     def search_playlists(self, query: str, limit: int = 10) -> list[Track]:
-        res = self._cached(
-            ("playlists", query, limit), 600, lambda: self.api.search(query, filter="community_playlists", limit=limit)
-        )
-        out = [t for t in (_item(r) for r in (res or [])[:limit]) if t and t.playlist_id]
-        return out[:limit]
+        try:
+            return [
+                YTM._clone_track(t)
+                for t in self._cached(
+                    ("playlists", query, limit),
+                    600,
+                    lambda: parse_search_playlists(
+                        self.api.search(query, filter="community_playlists", limit=limit), limit=limit
+                    ),
+                    count=len,
+                )
+            ]
+        except SchemaChanged:
+            return []
 
     def search_all(self, query: str, include_videos: bool = False) -> dict[str, list[Track]]:
         """Songs, albums, artists and user playlists from ONE unfiltered search. When `include_videos` is set,
         YouTube video uploads (unreleased tracks, leaks, live versions) are merged and ranked alongside songs."""
-        res = self._cached(("all", query), 600, lambda: self.api.search(query))
-        out: dict[str, list[Track]] = {"songs": [], "albums": [], "artists": [], "playlists": []}
-        seen: set[str] = set()
-        kind_map = {"song": "songs", "album": "albums", "artist": "artists", "playlist": "playlists"}
-        for r in res or []:
-            if not isinstance(r, dict):
-                continue
-            rt = r.get("resultType")
-            kind = kind_map.get(rt)
-            if kind == "artists" and not r.get("browseId") and r.get("artists"):  # the top-result card
-                first = r["artists"][0]
-                if isinstance(first, dict):
-                    r = {**r, "browseId": first.get("id"), "artist": first.get("name")}
-            t = _item(r) if kind else None
-            ident = t and (t.video_id or t.album_id or t.artist_id or t.playlist_id)
-            if not t or not ident or ident in seen or (kind == "songs" and not t.video_id):
-                continue
-            seen.add(ident)
-            if kind == "artists":
-                t.title = r.get("artist") or t.title
-            out[kind].append(t)
+        try:
+            raw = self._cached(
+                ("all", query),
+                600,
+                lambda: parse_search_all(self.api.search(query)),
+                count=lambda d: sum(len(v) for v in d.values()),
+            )
+            out = {k: [YTM._clone_track(t) for t in v] for k, v in raw.items()}
+        except SchemaChanged:
+            out = {"songs": [], "albums": [], "artists": [], "playlists": []}
         if include_videos:
             videos = self.search_videos(query, limit=12)
             out["songs"] = _merge_with_videos(query, out["songs"], videos, max(len(out["songs"]) + len(videos), 12))
         return out
 
     def search_albums(self, query: str, limit: int = 10) -> list[Track]:
-        res = self._cached(("albums", query, limit), 600, lambda: self.api.search(query, filter="albums", limit=limit))
-        return [t for t in (_item(r) for r in (res or [])[:limit]) if t]
+        try:
+            return self._cached(
+                ("albums", query, limit),
+                600,
+                lambda: parse_search_albums(self.api.search(query, filter="albums", limit=limit), limit=limit),
+                count=len,
+            )
+        except SchemaChanged:
+            return []
 
     def search_artists(self, query: str, limit: int = 10) -> list[Track]:
-        res = self._cached(("artists", query, limit), 600, lambda: self.api.search(query, filter="artists", limit=limit))
-        out = []
-        for r in (res or [])[:limit]:
-            if isinstance(r, dict) and r.get("browseId"):
-                out.append(Track(title=r.get("artist") or r.get("title") or "", kind="artist",
-                                 artist_id=r["browseId"], cover=cover_url(r.get("thumbnails"))))
-        return out
+        try:
+            return self._cached(
+                ("artists", query, limit),
+                600,
+                lambda: parse_search_artists(self.api.search(query, filter="artists", limit=limit), limit=limit),
+                count=len,
+            )
+        except SchemaChanged:
+            return []
 
     def album(self, browse_id: str) -> dict:
-        return self._cached(("album", browse_id), 3600, lambda: self.api.get_album(browse_id))
+        try:
+            return self._cached(("album", browse_id), 3600, lambda: parse_album(self.api.get_album(browse_id)))
+        except SchemaChanged:
+            return {}
 
     def album_tracks(self, browse_id: str) -> list[Track]:
-        a = self.album(browse_id) or {}
-        tracks = [_track(t, a) for t in (a.get("tracks") or []) if isinstance(t, dict) and t.get("videoId")]
+        a = self.album(browse_id)
+        if not isinstance(a, dict):
+            return []
+        tracks = [_track(t, a) for t in (a.get("tracks") or []) if isinstance(t, dict) and isinstance(t.get("videoId"), str) and t["videoId"]]
         for t in tracks:
             t.album_id = browse_id
             t.album = t.album or a.get("title")
         return tracks
 
     def playlist_tracks(self, playlist_id: str, limit: int | None = 100) -> tuple[dict, list[Track]]:
+        def fetch() -> tuple[dict, list[Track]]:
+            try:
+                raw = self.api.get_playlist(playlist_id, limit=limit)
+            except (KeyError, IndexError, TypeError) as e:  # a private or missing list comes without contents to read
+                raise ValueError(importer.YT_NOT_SHARED) from e
+            health = getattr(self, "health", None)
+            try:
+                meta, tracks = parse_playlist(raw)
+            except SchemaChanged as e:
+                if isinstance(health, SourceHealth):
+                    health.changed("youtube-playlists", e)
+                raise
+            if isinstance(health, SourceHealth):
+                health.answered("youtube-playlists", len(tracks))
+            return meta, tracks
+
         try:
-            p = self._cached(("playlist", playlist_id, limit), 1800, lambda: self.api.get_playlist(playlist_id, limit=limit))
-        except (KeyError, IndexError, TypeError) as e:  # a private or missing list comes without contents to read
-            raise ValueError(importer.YT_NOT_SHARED) from e
-        return p, [_track(t) for t in p.get("tracks") or [] if isinstance(t, dict) and t.get("videoId")]
+            return self._cached(("playlist", playlist_id, limit), 1800, fetch)
+        except SchemaChanged:
+            return {}, []
 
     def artist(self, channel_id: str) -> dict:
-        return self._cached(("artist", channel_id), 3600, lambda: self.api.get_artist(channel_id))
+        try:
+            return self._cached(("artist", channel_id), 3600, lambda: parse_artist(self.api.get_artist(channel_id)))
+        except SchemaChanged:
+            return {}
 
     def radio(self, video_id: str, limit: int = 25) -> list[Track]:
         """Song radio, audio versions only. YouTube Music builds a music video's radio from music videos (measured:
         an OMV seed gave 50/50 OMV, its album track 50/50 audio), so a video seed is swapped for its album track
         first, and any video left over is dropped."""
         def fetch(vid):
-            return self._cached(("radio", vid, limit), 1800,
-                                lambda: self.api.get_watch_playlist(videoId=vid, radio=True, limit=limit))
-        rows = (fetch(video_id) or {}).get("tracks") or []
+            return self._cached(
+                ("radio", vid, limit),
+                1800,
+                lambda: parse_watch_tracks(self.api.get_watch_playlist(videoId=vid, radio=True, limit=limit)),
+                count=len,
+            )
+        try:
+            rows = fetch(video_id)
+        except SchemaChanged:
+            return []
         seed = rows[0] if rows and isinstance(rows[0], dict) and rows[0].get("videoId") == video_id else None
         if seed and not is_audio(seed):
             try:
@@ -556,14 +1078,24 @@ class YTM:
                 logger.exception("no audio version for %s; its radio keeps only audio rows", video_id)
                 song = None
             if song and song.get("video_id") and song["video_id"] != video_id:
-                rows = (fetch(song["video_id"]) or {}).get("tracks") or rows
+                try:
+                    rows = fetch(song["video_id"]) or rows
+                except SchemaChanged:
+                    pass
         return [_track(t) for t in rows if isinstance(t, dict) and t.get("videoId") and is_audio(t)]
 
     def artist_radio(self, playlist_id: str, limit: int = 25) -> list[Track]:
         """An artist's radio (`radioId`, RDEM...): led by that artist, mixed with the artists around them."""
-        res = self._cached(("artist_radio", playlist_id, limit), 1800,
-                           lambda: self.api.get_watch_playlist(playlistId=playlist_id, limit=limit))
-        return [_track(t) for t in (res or {}).get("tracks") or [] if isinstance(t, dict) and t.get("videoId") and is_audio(t)]
+        try:
+            rows = self._cached(
+                ("artist_radio", playlist_id, limit),
+                1800,
+                lambda: parse_watch_tracks(self.api.get_watch_playlist(playlistId=playlist_id, limit=limit)),
+                count=len,
+            )
+        except SchemaChanged:
+            return []
+        return [_track(t) for t in rows if isinstance(t, dict) and t.get("videoId") and is_audio(t)]
 
     def song_version(self, track: dict) -> dict | None:
         """The album track for a music video (anonymous YTM gives no counterpart): search songs by clean title and
@@ -583,8 +1115,16 @@ class YTM:
         return self._cached(("song_version", vid), 86400, find, pace=False)
 
     def home(self, limit: int = 6) -> list[dict]:
-        return _home_shelves(self._cached(("home", limit), 1800, lambda: self.api.get_home(limit=limit),
-                                          cache_if=_count))
+        try:
+            return self._cached(
+                ("home", limit),
+                1800,
+                lambda: parse_home_shelves(self.api.get_home(limit=limit)),
+                cache_if=bool,
+                count=lambda shelves: sum(len(s["items"]) for s in shelves),
+            )
+        except SchemaChanged:
+            return []
 
     def _songs_for_videos(self, rows: list[dict], budget: float):
         """Trending rows as songs: starts the lookups and returns a function giving (songs, whether

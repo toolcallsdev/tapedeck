@@ -9,7 +9,7 @@ use crate::fx::{self, Look, TabsLook};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets as w;
 use iced::widget::{Space, column, container, image, mouse_area, row, stack};
-use iced::{Color, Length, Padding};
+use iced::{Color, Length, Padding, Shadow, Vector};
 use std::time::Instant;
 
 impl App {
@@ -82,6 +82,9 @@ impl App {
                 .height(Length::Fill)
                 .style(move |_| container::Style { background: Some(th::fade(th::BASE, a).into()), ..Default::default() })
         };
+        if self.low_memory {
+            return fill(0.0).into();
+        }
         let Some(cover) = self.queue.current().and_then(|t| t.cover.as_ref()) else { return fill(0.0).into() };
         let ready = self.blurs.borrow().get(cover).cloned();
         let handle = ready.or_else(|| {
@@ -106,6 +109,54 @@ impl App {
             }
             None => fill(0.0).into(),
         }
+    }
+
+    /// Subtle Apple Music-style codec/bitrate pill (e.g. `AAC 128 kbps`), shown when the backend
+    /// reports decoded stream info.
+    pub(crate) fn codec_badge(&self) -> Option<El<'_>> {
+        let label = self.stream_info_label()?;
+        let body = row![
+            w::ico(icon::SPEAKER_HIFI, th::ICON_NOW, th::TEXT_2),
+            w::t(label, th::CODEC_BADGE_T, th::TEXT_2),
+        ]
+        .spacing(th::S4)
+        .align_y(iced::Center);
+        Some(
+            container(body)
+                .center_y(th::CODEC_BADGE_H)
+                .padding([0.0, th::S8])
+                .style(|_| container::Style {
+                    background: Some(th::FILL_1.into()),
+                    border: th::border(th::LINE, th::R_PILL),
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    /// Wrap the full-screen artwork in its standard drop shadow plus a subtle, latency-aligned
+    /// tinted glow when ambient beat visuals are active.
+    fn cover_with_glow<'a>(&self, cover: El<'a>) -> El<'a> {
+        let base = w::shadowed(cover, th::R_CARD, th::SHADOW_FULL_COVER);
+        if !self.beat_glow_active() {
+            return base;
+        }
+        let level = self.beat_glow.clamp(0.0, 1.0);
+        let (a, _) = self.tint.now(self.now);
+        let hue = th::lift(a, th::GLOW_LIFT);
+        let glow = Shadow {
+            color: th::fade(hue, th::GLOW_ALPHA_MIN + level * th::GLOW_ALPHA_SPAN),
+            offset: Vector::ZERO,
+            blur_radius: th::GLOW_BLUR_MIN + level * th::GLOW_BLUR_SPAN,
+        };
+        container(base)
+            .style(move |_| container::Style {
+                background: Some(th::BASE.into()),
+                border: th::radius(th::R_CARD),
+                shadow: glow,
+                ..Default::default()
+            })
+            .into()
     }
 
     fn full_left(&self, d: f32) -> El<'_> {
@@ -136,17 +187,30 @@ impl App {
         };
         let time = |s: String| w::t(s, th::SECONDARY_SM, th::TEXT_2);
         let left = (dur - self.shown_position()).max(0.0);
+        let times: El<'_> = match self.codec_badge() {
+            Some(badge) => row![
+                time(if has { self.play_time(self.shown_position()) } else { String::new() }),
+                Space::new().width(Length::Fill),
+                badge,
+                Space::new().width(Length::Fill),
+                time(if has && dur > 0.0 { format!("-{}", self.play_time(left)) } else { String::new() }),
+            ]
+            .align_y(iced::Center)
+            .into(),
+            None => row![
+                time(if has { self.play_time(self.shown_position()) } else { String::new() }),
+                Space::new().width(Length::Fill),
+                time(if has && dur > 0.0 { format!("-{}", self.play_time(left)) } else { String::new() }),
+            ]
+            .into(),
+        };
         column![
-            w::shadowed(cover, th::R_CARD, th::SHADOW_FULL_COVER),
+            self.cover_with_glow(cover),
             Space::new().height(th::S24),
             row![column![w::one(title, th::TOP_LINE, th::fade(th::TEXT, fade)), sub].width(Length::Fill), heart].align_y(iced::Center),
             Space::new().height(th::S12),
             w::seek(self.shown_position(), dur),
-            row![
-                time(if has { self.play_time(self.shown_position()) } else { String::new() }),
-                Space::new().width(Length::Fill),
-                time(if has && dur > 0.0 { format!("-{}", self.play_time(left)) } else { String::new() }),
-            ],
+            times,
             Space::new().height(th::S4),
             row![
                 if book { self.speed_button(th::BRAND, th::TOUCH) } else { self.repeat_button(th::ICON_390, th::TOUCH) },

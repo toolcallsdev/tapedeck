@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 /// Concurrent network cover requests (the server proxies each one to Google and caches hits in ~20 ms).
 pub const MAX_IN_FLIGHT: usize = 12;
+/// Standard in-memory cover LRU cache capacities (normal vs. low-memory mode).
+pub const CAP_NORMAL: usize = 400;
+pub const CAP_LOW_MEMORY: usize = 80;
+pub const LARGE_CAP_NORMAL: usize = 40;
+pub const LARGE_CAP_LOW_MEMORY: usize = 8;
 /// How many disk-cached covers to decode in one background batch so reloads paint in 1-2 redraws
 /// instead of one redraw per cover.
 pub const DISK_BATCH: usize = 16;
@@ -60,8 +65,8 @@ impl Default for Covers {
     fn default() -> Self {
         // ~400 covers: at 2x 160 px each is ~400 KB, so this is ~160 MB worst case. A large one is ~2.8 MB: ~110 MB more.
         Self {
-            ready: LruCache::new(NonZeroUsize::new(400).unwrap()),
-            large: RefCell::new(LruCache::new(NonZeroUsize::new(40).unwrap())),
+            ready: LruCache::new(NonZeroUsize::new(CAP_NORMAL).unwrap()),
+            large: RefCell::new(LruCache::new(NonZeroUsize::new(LARGE_CAP_NORMAL).unwrap())),
             pending: VecDeque::new(),
             in_flight: HashSet::new(),
             disk_in_flight: HashSet::new(),
@@ -72,6 +77,34 @@ impl Default for Covers {
 }
 
 impl Covers {
+    /// Adjust in-memory cover LRU capacities for low-memory mode and immediately evict excess covers.
+    pub fn set_low_memory(&mut self, low: bool) {
+        let ready_cap = NonZeroUsize::new(if low { CAP_LOW_MEMORY } else { CAP_NORMAL }).unwrap();
+        let large_cap = NonZeroUsize::new(if low { LARGE_CAP_LOW_MEMORY } else { LARGE_CAP_NORMAL }).unwrap();
+        self.ready.resize(ready_cap);
+        self.large.get_mut().resize(large_cap);
+    }
+
+    /// Number of standard-sized covers currently resident in memory.
+    pub fn len(&self) -> usize {
+        self.ready.len()
+    }
+
+    /// Number of large covers (`PX_LARGE`) currently resident in memory.
+    pub fn large_len(&self) -> usize {
+        self.large.borrow().len()
+    }
+
+    /// Current LRU capacity for standard-sized covers.
+    pub fn cap(&self) -> usize {
+        self.ready.cap().get()
+    }
+
+    /// Current LRU capacity for large covers (`PX_LARGE`).
+    pub fn large_cap(&self) -> usize {
+        self.large.borrow().cap().get()
+    }
+
     /// Where a cover of this size is kept.
     fn kept(&mut self, key: &Key) -> &mut LruCache<Key, Handle> {
         if key.1 == PX_LARGE { self.large.get_mut() } else { &mut self.ready }
@@ -552,5 +585,40 @@ mod tests {
         c.arrived(miss.clone(), Err("404".into()));
         assert!(!c.disk_skip.contains(&miss));
         assert!(matches!(c.get(&miss), Slot::Missing));
+    }
+
+    #[test]
+    fn low_memory_lowers_cap_and_immediately_evicts_excess_covers() {
+        let mut c = Covers::default();
+        assert_eq!(c.cap(), CAP_NORMAL);
+        assert_eq!(c.large_cap(), LARGE_CAP_NORMAL);
+
+        let pixel = || Handle::from_rgba(1, 1, vec![0u8; 4]);
+        for i in 0..150 {
+            c.arrived((format!("shelf-{i}"), PX_SHELF), Ok(pixel()));
+        }
+        for i in 0..20 {
+            c.arrived((format!("large-{i}"), PX_LARGE), Ok(pixel()));
+        }
+        assert_eq!(c.len(), 150);
+        assert_eq!(c.large_len(), 20);
+
+        // Switching to low-memory immediately shrinks capacity and evicts the oldest entries.
+        c.set_low_memory(true);
+        assert_eq!(c.cap(), CAP_LOW_MEMORY);
+        assert_eq!(c.large_cap(), LARGE_CAP_LOW_MEMORY);
+        assert_eq!(c.len(), CAP_LOW_MEMORY);
+        assert_eq!(c.large_len(), LARGE_CAP_LOW_MEMORY);
+        assert!(matches!(c.get(&("shelf-0".into(), PX_SHELF)), Slot::Loading), "oldest cover evicted");
+        assert!(matches!(c.get(&("shelf-149".into(), PX_SHELF)), Slot::Ready(_)), "most recent cover kept");
+        assert!(matches!(c.get(&("large-0".into(), PX_LARGE)), Slot::Loading), "oldest large cover evicted");
+        assert!(matches!(c.get(&("large-19".into(), PX_LARGE)), Slot::Ready(_)), "most recent large cover kept");
+
+        // Turning low-memory back off restores the standard cache caps without losing kept entries.
+        c.set_low_memory(false);
+        assert_eq!(c.cap(), CAP_NORMAL);
+        assert_eq!(c.large_cap(), LARGE_CAP_NORMAL);
+        assert_eq!(c.len(), CAP_LOW_MEMORY);
+        assert_eq!(c.large_len(), LARGE_CAP_LOW_MEMORY);
     }
 }

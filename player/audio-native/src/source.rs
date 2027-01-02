@@ -1,20 +1,91 @@
 //! A `Read + Seek` view of an HTTP stream that downloads in the background.
-//! Reads block only until the bytes they need have arrived, so playback starts
-//! after the first chunk and seeking inside the downloaded part is instant.
+//! For streams with known length (`Content-Length` or `clen=`) and byte-range support,
+//! fetches in 1 MB chunks with a permanently cached 64 KB `head` + bounded 4 MB window,
+//! resuming at the exact byte offset (`Range: bytes={pos}-{end}`) with interruptible
+//! exponential backoff on mid-stream drops while buffered bytes play.
+//! Falls back cleanly to a single-stream download when ranges or length aren't available.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Chunk size for byte-ranged song downloads (1 MB).
+pub(crate) const CHUNK_BYTES: u64 = 1024 * 1024;
+/// Permanently cached file head (64 KB) so re-probes and seeks to the start never re-fetch.
+pub(crate) const HEAD_BYTES: usize = 64 * 1024;
+/// Maximum buffered window kept in memory for chunked streams (4 MB).
+pub(crate) const KEEP_BYTES: usize = 4 * 1024 * 1024;
+/// Read-ahead limit during startup before `EARLY_READ` bytes have been consumed (512 KB).
+const EARLY_READ: u64 = 256 * 1024;
+const AHEAD_EARLY: u64 = 512 * 1024;
+/// Read-ahead limit during steady playback (2 MB).
+const AHEAD_STEADY: u64 = 2 * 1024 * 1024;
+/// A forward read within this distance of `write_pos` waits instead of opening a new range request.
+const NEAR_SEEK: u64 = 64 * 1024;
+
+/// Waits before each reconnect after a dropped stream (5 tries, exponential backoff).
+pub(crate) const RESUME_WAITS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
+
+/// How long the server may stay silent (no headers, or no body bytes) before the connection counts as lost.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct State {
-    data: Vec<u8>,
+    /// Generation counter for fetch threads; incremented on out-of-window seek jumps.
+    run: u64,
+    /// First up to `HEAD_BYTES` bytes of the stream, kept forever.
+    head: Vec<u8>,
+    /// Starting byte offset of `data` in the stream.
+    start: u64,
+    /// Buffered bytes covering `[start .. start + data.len()]`.
+    data: VecDeque<u8>,
+    /// Latest reader position (used for read-ahead pacing and eviction bounds).
+    read_pos: u64,
+    /// True while a reader is blocked waiting for more bytes.
+    waiting: bool,
+    /// True once byte-range chunked mode is active (known length + range support).
+    chunked: bool,
     total: Option<u64>,
     done: bool,
     error: Option<String>,
 }
 
+impl State {
+    fn write_pos(&self) -> u64 {
+        self.start + self.data.len() as u64
+    }
+
+    /// Every byte the server said the song has is here.
+    fn complete(&self) -> bool {
+        self.total.is_some_and(|t| self.write_pos() >= t)
+    }
+
+    fn append(&mut self, slice: &[u8]) {
+        let wp = self.write_pos();
+        if wp < HEAD_BYTES as u64 && wp <= self.head.len() as u64 {
+            let skip = (self.head.len() as u64 - wp) as usize;
+            let need = (HEAD_BYTES - self.head.len()).min(slice.len().saturating_sub(skip));
+            if need > 0 {
+                self.head.extend_from_slice(&slice[skip..skip + need]);
+            }
+        }
+        self.data.extend(slice);
+        if self.chunked && self.data.len() > KEEP_BYTES {
+            let excess = self.data.len() - KEEP_BYTES;
+            // Never evict unread bytes at or past `read_pos`.
+            let safe = self.read_pos.saturating_sub(self.start).min(excess as u64) as usize;
+            if safe > 0 {
+                self.data.drain(..safe);
+                self.start += safe as u64;
+            }
+        }
+    }
+}
+
 pub struct Shared {
+    url: String,
+    idle: Duration,
     state: Mutex<State>,
     ready: Condvar,
     pub cancel: AtomicBool,
@@ -24,21 +95,76 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(url: &str, idle: Duration) -> Self {
+        let clen = parse_clen(url);
         Shared {
-            state: Mutex::new(State { data: Vec::new(), total: None, done: false, error: None }),
+            url: url.to_owned(),
+            idle,
+            state: Mutex::new(State {
+                run: 1,
+                head: Vec::new(),
+                start: 0,
+                data: VecDeque::new(),
+                read_pos: 0,
+                waiting: false,
+                chunked: clen.is_some(),
+                total: clen,
+                done: false,
+                error: None,
+            }),
             ready: Condvar::new(),
             cancel: AtomicBool::new(false),
             interrupt: AtomicBool::new(false),
         }
     }
+
+    /// Cancel the download and immediately wake any waiting reader or backoff sleep.
+    pub fn cancel_now(&self) {
+        let _s = self.state.lock().unwrap();
+        self.cancel.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+
+    /// Interrupt a blocked read for a pending seek and wake immediately.
+    pub fn interrupt_now(&self) {
+        let _s = self.state.lock().unwrap();
+        self.interrupt.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+
+    /// Total length in bytes if already known (non-blocking).
+    pub fn known_len(&self) -> Option<u64> {
+        self.state.lock().unwrap().total
+    }
+
+    fn over(&self, s: &State, run: u64) -> bool {
+        s.run != run || self.cancel.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.state.lock().unwrap().data.len()
+    }
 }
 
-impl State {
-    /// Every byte the server said the song has is here.
-    fn complete(&self) -> bool {
-        self.total.is_some_and(|t| self.data.len() as u64 >= t)
+/// Extract positive `clen=<bytes>` query parameter from a URL (e.g. YouTube/googlevideo URLs).
+pub(crate) fn parse_clen(url: &str) -> Option<u64> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("clen=") {
+            let n = val.parse::<u64>().ok()?;
+            return (n > 0).then_some(n);
+        }
     }
+    None
+}
+
+/// Parse `bytes <start>-<end>/<total>` → `(end, total)`.
+fn range_end_and_total(range: &str) -> Option<(u64, Option<u64>)> {
+    let (part, size) = range.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let end = part.split_once('-')?.1.parse::<u64>().ok()?;
+    let total = if size == "*" { None } else { size.parse::<u64>().ok() };
+    Some((end, total))
 }
 
 pub struct HttpSource {
@@ -50,19 +176,15 @@ pub struct HttpSource {
 impl HttpSource {
     pub fn open(url: &str, cancel_old: Option<&Arc<Shared>>) -> Self {
         if let Some(old) = cancel_old {
-            old.cancel.store(true, Ordering::Relaxed);
+            old.cancel_now();
         }
-        Self::start(url, Shared::new(), IDLE_TIMEOUT)
+        Self::start(Shared::new(url, IDLE_TIMEOUT))
     }
 
-    fn start(url: &str, shared: Shared, idle: Duration) -> Self {
+    fn start(shared: Shared) -> Self {
         let shared = Arc::new(shared);
-        let bg = shared.clone();
-        let url = url.to_owned();
-        std::thread::Builder::new()
-            .name("tapedeck-fetch".into())
-            .spawn(move || fetch(&url, &bg, idle))
-            .expect("spawn fetch thread");
+        let run = shared.state.lock().unwrap().run;
+        spawn_fetch(shared.clone(), run);
         Self { shared, pos: 0, seekable: Arc::new(AtomicBool::new(true)) }
     }
 
@@ -89,11 +211,18 @@ impl HttpSource {
     /// Total length in bytes, once the server has said it.
     pub fn wait_len(&self) -> Option<u64> {
         let mut s = self.shared.state.lock().unwrap();
-        while s.total.is_none() && !s.done {
-            s = self.shared.ready.wait(s).unwrap();
+        while s.total.is_none() && !s.done && !self.shared.cancel.load(Ordering::Acquire) {
+            s = self.shared.ready.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
         }
         s.total
     }
+}
+
+fn spawn_fetch(shared: Arc<Shared>, run: u64) {
+    std::thread::Builder::new()
+        .name("tapedeck-fetch".into())
+        .spawn(move || fetch(shared, run))
+        .expect("spawn fetch thread");
 }
 
 /// What to do with the server's answer to a resume request (`Range: bytes={have}-`).
@@ -149,21 +278,23 @@ pub(crate) fn shared_client() -> Result<reqwest::blocking::Client, String> {
     Ok(c)
 }
 
-fn fetch(url: &str, shared: &Shared, idle: Duration) {
+fn fetch(shared: Arc<Shared>, run: u64) {
     let finish = |err: Option<String>| {
         let mut s = shared.state.lock().unwrap();
-        s.done = true;
-        s.error = err;
-        shared.ready.notify_all();
+        if s.run == run {
+            s.done = true;
+            s.error = err;
+            shared.ready.notify_all();
+        }
     };
-    let client = if idle == IDLE_TIMEOUT {
+    let client = if shared.idle == IDLE_TIMEOUT {
         match shared_client() {
             Ok(c) => c,
             Err(e) => return finish(Some(e)),
         }
     } else {
         match reqwest::blocking::Client::builder()
-            .timeout(idle)
+            .timeout(shared.idle)
             .connect_timeout(Duration::from_secs(10))
             .build()
         {
@@ -172,49 +303,156 @@ fn fetch(url: &str, shared: &Shared, idle: Duration) {
         }
     };
     let mut buf = vec![0u8; 64 * 1024];
-    // A Wi-Fi blip drops the connection; reconnect and ask only for the bytes still missing, so the song keeps
-    // playing from the buffer instead of stopping. Waits grow 0.25 s → 8 s (about 15 s in all).
     let mut retries_left = RESUME_WAITS_MS.len();
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            return finish(None);
+    let mut made_request = false;
+    'outer: loop {
+        let (pos, total, chunked) = {
+            let mut s = shared.state.lock().unwrap();
+            loop {
+                if shared.over(&s, run) {
+                    if s.run == run {
+                        s.done = true;
+                        s.error = None;
+                        shared.ready.notify_all();
+                    }
+                    return;
+                }
+                if made_request && s.total.is_some_and(|t| s.write_pos() >= t) {
+                    s.done = true;
+                    s.error = None;
+                    shared.ready.notify_all();
+                    return;
+                }
+                let ahead_limit = if s.read_pos < EARLY_READ { AHEAD_EARLY } else { AHEAD_STEADY };
+                let buffered = s.write_pos().saturating_sub(s.read_pos);
+                if !s.chunked || buffered < ahead_limit {
+                    break (s.write_pos(), s.total, s.chunked);
+                }
+                s = shared.ready.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+            }
+        };
+
+        let use_range = pos > 0 || chunked;
+        let mut req = client.get(&shared.url);
+        if use_range {
+            let header = match total {
+                Some(t) if pos < t => {
+                    let end = (pos + CHUNK_BYTES).min(t) - 1;
+                    format!("bytes={pos}-{end}")
+                }
+                _ => format!("bytes={pos}-"),
+            };
+            req = req.header(reqwest::header::RANGE, header);
         }
-        let have = shared.state.lock().unwrap().data.len() as u64;
-        let mut req = client.get(url);
-        if have > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
-        }
+        made_request = true;
+
         let lost = match req.send() {
             Err(e) => e.without_url().to_string(),
             // 4xx/5xx on the first request is a real answer (not found, signed out), not a network blip.
-            Ok(r) if have == 0 && !r.status().is_success() => {
+            Ok(r) if pos == 0 && !r.status().is_success() => {
                 return finish(Some(format!("server said {}", r.status().as_u16())));
             }
             Ok(mut resp) => 'resp: {
-                if have > 0 {
-                    let total = shared.state.lock().unwrap().total;
-                    let range = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
-                    match resume_verdict(resp.status().as_u16(), range, have, total) {
-                        Resume::Stream => {}
+                let code = resp.status().as_u16();
+                let range_hdr = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                let accepts_ranges = resp
+                    .headers()
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+                let (expected_end, chunk_cap): (Option<u64>, Option<u64>) = if pos > 0 {
+                    match resume_verdict(code, range_hdr.as_deref(), pos, total) {
+                        Resume::Stream => {
+                            let parsed = range_hdr.as_deref().and_then(range_end_and_total);
+                            if let Some((_, Some(sz))) = parsed {
+                                let mut s = shared.state.lock().unwrap();
+                                if s.run == run {
+                                    s.total = Some(sz);
+                                    shared.ready.notify_all();
+                                }
+                            }
+                            (parsed.map(|(end, _)| end + 1), None)
+                        }
                         Resume::Done => return finish(None),
                         Resume::Retry(why) => break 'resp why,
                         Resume::Fail(why) => return finish(Some(why)),
                     }
-                } else {
+                } else if code == 206 {
+                    let parsed = range_hdr.as_deref().and_then(range_end_and_total);
+                    if !range_hdr.as_deref().is_some_and(|v| v.trim().starts_with("bytes 0-")) {
+                        return finish(Some(format!(
+                            "server could not resume (asked from byte 0, got {})",
+                            range_hdr.as_deref().unwrap_or("no Content-Range")
+                        )));
+                    }
                     let mut s = shared.state.lock().unwrap();
-                    s.total = resp.content_length();
-                    if let Some(n) = s.total {
-                        s.data.reserve_exact(n as usize);
+                    if s.run != run {
+                        return;
+                    }
+                    if let Some((_, Some(sz))) = parsed {
+                        s.total = Some(sz);
+                    } else if s.total.is_none() {
+                        s.total = resp.content_length();
+                    }
+                    if s.total.is_some() {
+                        s.chunked = true;
                     }
                     shared.ready.notify_all();
-                }
-                loop {
-                    if shared.cancel.load(Ordering::Relaxed) {
-                        return finish(None);
+                    (parsed.map(|(end, _)| end + 1), None)
+                } else {
+                    // 200 OK at byte 0.
+                    let cl = resp.content_length();
+                    let mut s = shared.state.lock().unwrap();
+                    if s.run != run {
+                        return;
                     }
-                    match resp.read(&mut buf) {
+                    if cl.is_some() {
+                        s.total = cl;
+                    }
+                    // If we asked for a byte range (via `clen=`) and got 200 OK, server ignores Range: fall back cleanly.
+                    let can_chunk = !use_range && accepts_ranges && s.total.is_some();
+                    s.chunked = can_chunk;
+                    let cap = if can_chunk && s.total.is_some_and(|t| t > CHUNK_BYTES) { Some(CHUNK_BYTES) } else { None };
+                    if !s.chunked && let Some(n) = s.total {
+                        s.data.reserve((n as usize).min(KEEP_BYTES));
+                    }
+                    shared.ready.notify_all();
+                    (None, cap)
+                };
+
+                let mut chunk_read = 0u64;
+                loop {
+                    {
+                        let s = shared.state.lock().unwrap();
+                        if shared.over(&s, run) {
+                            return;
+                        }
+                    }
+                    if chunk_cap.is_some_and(|cap| chunk_read >= cap) {
+                        retries_left = RESUME_WAITS_MS.len();
+                        continue 'outer;
+                    }
+                    let max_read = chunk_cap.map_or(buf.len(), |cap| buf.len().min((cap - chunk_read) as usize));
+                    match resp.read(&mut buf[..max_read]) {
                         Ok(0) => {
+                            let got_pos = pos + chunk_read;
+                            if expected_end.is_some_and(|end| got_pos < end) {
+                                break 'resp "connection closed early".to_owned();
+                            }
                             let s = shared.state.lock().unwrap();
+                            if shared.over(&s, run) {
+                                return;
+                            }
+                            if expected_end.is_some() {
+                                // This ranged chunk finished cleanly.
+                                let done = s.complete();
+                                drop(s);
+                                if done {
+                                    return finish(None);
+                                }
+                                retries_left = RESUME_WAITS_MS.len();
+                                continue 'outer;
+                            }
                             let short = s.total.is_some() && !s.complete();
                             drop(s);
                             if !short {
@@ -224,66 +462,134 @@ fn fetch(url: &str, shared: &Shared, idle: Duration) {
                         }
                         Ok(n) => {
                             let mut s = shared.state.lock().unwrap();
-                            s.data.extend_from_slice(&buf[..n]);
+                            if shared.over(&s, run) {
+                                return;
+                            }
+                            s.append(&buf[..n]);
                             shared.ready.notify_all();
+                            chunk_read += n as u64;
                             retries_left = RESUME_WAITS_MS.len(); // progress resets the budget
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        // The connection broke after the last byte arrived: nothing is missing.
-                        Err(_) if shared.state.lock().unwrap().complete() => return finish(None),
-                        Err(e) => break 'resp format!("{}", e.kind()),
+                        Err(e) => {
+                            let got_pos = pos + chunk_read;
+                            let s = shared.state.lock().unwrap();
+                            if shared.over(&s, run) {
+                                return;
+                            }
+                            if s.complete() {
+                                drop(s);
+                                return finish(None);
+                            }
+                            if expected_end.is_some_and(|end| got_pos >= end) {
+                                drop(s);
+                                retries_left = RESUME_WAITS_MS.len();
+                                continue 'outer;
+                            }
+                            break 'resp format!("{}", e.kind());
+                        }
                     }
                 }
             }
         };
-        if retries_left == 0 {
-            return finish(Some(format!("connection lost: {lost}")));
+
+        // Exponential backoff (up to 5 tries), interruptible immediately on cancel or seek jump.
+        let mut s = shared.state.lock().unwrap();
+        if shared.over(&s, run) {
+            return;
         }
-        let wait = RESUME_WAITS_MS[RESUME_WAITS_MS.len() - retries_left];
-        retries_left -= 1;
-        // Sleep in small steps so skipping to another song is not held up by a pending retry.
-        let until = std::time::Instant::now() + Duration::from_millis(wait);
-        while std::time::Instant::now() < until {
-            if shared.cancel.load(Ordering::Relaxed) {
-                return finish(None);
+        let wait_ms = if retries_left == 0 {
+            if s.waiting || s.write_pos() <= s.read_pos {
+                s.done = true;
+                s.error = Some(format!("connection lost: {lost}"));
+                shared.ready.notify_all();
+                return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // Buffered bytes are still playing: keep retrying calmly at max backoff until reader needs more.
+            *RESUME_WAITS_MS.last().unwrap()
+        } else {
+            let w = RESUME_WAITS_MS[RESUME_WAITS_MS.len() - retries_left];
+            retries_left -= 1;
+            w
+        };
+        let until = Instant::now() + Duration::from_millis(wait_ms);
+        while !shared.over(&s, run) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let slice = left.min(Duration::from_millis(20));
+            s = shared.ready.wait_timeout(s, slice).unwrap().0;
         }
     }
 }
-
-/// Waits before each reconnect after a dropped stream.
-pub(crate) const RESUME_WAITS_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 8000];
-
-/// How long the server may stay silent (no headers, or no body bytes) before the connection counts as lost.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Read for HttpSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut s = self.shared.state.lock().unwrap();
         loop {
-            if self.shared.cancel.load(Ordering::Relaxed) {
+            if self.shared.cancel.load(Ordering::Acquire) {
                 // Not `ErrorKind::Interrupted`: that means "try again", which symphonia's packet read does without end.
                 return Err(io::Error::other("cancelled"));
             }
-            let have = s.data.len() as u64;
-            if self.pos < have {
+            if out.is_empty() || s.total.is_some_and(|t| self.pos >= t) {
+                s.waiting = false;
+                return Ok(0);
+            }
+            // Fast path: permanently cached 64 KB head serves seeks back to the start with zero network I/O.
+            if self.pos < s.head.len() as u64 {
                 let start = self.pos as usize;
-                let n = out.len().min(s.data.len() - start);
-                out[..n].copy_from_slice(&s.data[start..start + n]);
+                let n = out.len().min(s.head.len() - start);
+                out[..n].copy_from_slice(&s.head[start..start + n]);
                 self.pos += n as u64;
+                s.read_pos = self.pos;
+                s.waiting = false;
+                self.shared.ready.notify_all();
                 return Ok(n);
             }
-            if s.done {
+            // Active sliding window `[s.start .. s.write_pos()]`.
+            let wp = s.write_pos();
+            if self.pos >= s.start && self.pos < wp {
+                let skip = (self.pos - s.start) as usize;
+                let (a, b) = s.data.as_slices();
+                let part = if skip < a.len() { &a[skip..] } else { &b[skip - a.len()..] };
+                let n = out.len().min(part.len());
+                out[..n].copy_from_slice(&part[..n]);
+                self.pos += n as u64;
+                s.read_pos = self.pos;
+                s.waiting = false;
+                self.shared.ready.notify_all();
+                return Ok(n);
+            }
+            // Out-of-window jump on a chunked ranged stream: start a fresh fetch from `self.pos`
+            // so even a stalled earlier connection never holds up a seek.
+            if s.chunked && (self.pos < s.start || self.pos > wp + NEAR_SEEK) {
+                s.run += 1;
+                s.start = self.pos;
+                s.data.clear();
+                s.read_pos = self.pos;
+                s.waiting = true;
+                s.done = false;
+                s.error = None;
+                let run = s.run;
+                self.shared.ready.notify_all();
+                spawn_fetch(self.shared.clone(), run);
+            } else if s.done {
+                s.waiting = false;
                 return match &s.error {
                     Some(e) => Err(io::Error::other(e.clone())),
                     None => Ok(0),
                 };
+            } else {
+                s.read_pos = self.pos;
+                s.waiting = true;
+                self.shared.ready.notify_all();
             }
-            if self.shared.interrupt.load(Ordering::Relaxed) {
+            if self.shared.interrupt.load(Ordering::Acquire) {
+                s.waiting = false;
                 return Err(io::Error::other("interrupted by a seek"));
             }
-            s = self.shared.ready.wait_timeout(s, Duration::from_millis(100)).unwrap().0;
+            s = self.shared.ready.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
         }
     }
 }
@@ -323,10 +629,10 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
 
-    type Step = Box<dyn FnOnce(TcpStream, Option<usize>) + Send>;
+    type Step = Box<dyn FnOnce(TcpStream, Option<(usize, Option<usize>)>) + Send>;
 
     /// A local server that answers its n-th connection with `steps[n]`, then stops listening (so a further
-    /// reconnect is refused). Returns the `Range: bytes=N-` start each request asked for.
+    /// reconnect is refused). Returns the `Range: bytes=lo-hi` start each request asked for.
     fn scripted_server(steps: Vec<Step>) -> (String, std::thread::JoinHandle<Vec<Option<usize>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/s", l.local_addr().unwrap());
@@ -335,7 +641,7 @@ mod tests {
             for step in steps {
                 let (c, _) = l.accept().unwrap();
                 let mut r = BufReader::new(c.try_clone().unwrap());
-                let mut range = None;
+                let mut range: Option<(usize, Option<usize>)> = None;
                 loop {
                     let mut line = String::new();
                     r.read_line(&mut line).unwrap();
@@ -343,10 +649,13 @@ mod tests {
                         break;
                     }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        range = Some(v.trim().trim_end_matches('-').parse::<usize>().unwrap());
+                        let (lo_s, hi_s) = v.trim().split_once('-').unwrap();
+                        let lo = lo_s.parse::<usize>().unwrap();
+                        let hi = if hi_s.is_empty() { None } else { Some(hi_s.parse::<usize>().unwrap()) };
+                        range = Some((lo, hi));
                     }
                 }
-                ranges.push(range);
+                ranges.push(range.map(|(lo, _)| lo));
                 step(c, range);
             }
             ranges
@@ -367,19 +676,24 @@ mod tests {
         })
     }
 
-    /// A correct answer to `Range: bytes=N-`.
+    /// A correct answer to `Range: bytes=lo-hi` (or `bytes=lo-`).
     fn the_rest(body: Vec<u8>) -> Step {
         Box::new(move |mut c, range| {
-            let from = range.unwrap_or(0);
+            let (from, to_incl) = match range {
+                Some((lo, Some(hi))) => (lo, hi.min(body.len() - 1)),
+                Some((lo, None)) => (lo, body.len() - 1),
+                None => (0, body.len() - 1),
+            };
+            let slice = &body[from..=to_incl];
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
-                body.len() - from,
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                slice.len(),
                 from,
-                body.len() - 1,
+                to_incl,
                 body.len()
             );
             c.write_all(head.as_bytes()).unwrap();
-            c.write_all(&body[from..]).unwrap();
+            c.write_all(slice).unwrap();
         })
     }
 
@@ -392,13 +706,23 @@ mod tests {
 
     /// A source whose first `have` bytes of `body` already arrived, as after a drop.
     fn resumed(url: &str, body: &[u8], have: usize, idle: Duration) -> HttpSource {
-        let shared = Shared::new();
+        let shared = Shared::new(url, idle);
         {
             let mut s = shared.state.lock().unwrap();
-            s.data = body[..have].to_vec();
+            s.head = body[..have.min(HEAD_BYTES)].to_vec();
+            s.data = body[..have].iter().copied().collect();
             s.total = Some(body.len() as u64);
         }
-        HttpSource::start(url, shared, idle)
+        HttpSource::start(shared)
+    }
+
+    #[test]
+    fn parse_clen_extracts_positive_query_param() {
+        assert_eq!(parse_clen("https://example.test/videoplayback?mime=audio&clen=4194304&dur=240"), Some(4_194_304));
+        assert_eq!(parse_clen("https://example.test/s?clen=12345#frag"), Some(12_345));
+        assert_eq!(parse_clen("https://example.test/s?my_clen=12345"), None);
+        assert_eq!(parse_clen("https://example.test/s?clen=0"), None);
+        assert_eq!(parse_clen("https://example.test/s"), None);
     }
 
     #[test]
@@ -430,8 +754,7 @@ mod tests {
     #[test]
     fn a_server_error_on_resume_is_retried() {
         let body = song();
-        let (url, server) =
-            scripted_server(vec![half_then_drop(body.clone()), status(502), the_rest(body.clone())]);
+        let (url, server) = scripted_server(vec![half_then_drop(body.clone()), status(502), the_rest(body.clone())]);
         let mut src = HttpSource::open(&url, None);
         let mut got = Vec::new();
         src.read_to_end(&mut got).expect("a 502 while resuming is a blip; the next try gets the rest");
@@ -520,7 +843,7 @@ mod tests {
         };
         let (url, server) = scripted_server(vec![stall, the_rest(body.clone())]);
         let started = Instant::now();
-        let mut src = HttpSource::start(&url, Shared::new(), Duration::from_millis(300));
+        let mut src = HttpSource::start(Shared::new(&url, Duration::from_millis(300)));
         let mut got = Vec::new();
         src.read_to_end(&mut got).expect("a stalled stream reconnects");
         assert!(got == body);
@@ -545,7 +868,7 @@ mod tests {
             })
         };
         let (url, server) = scripted_server(vec![trickle]);
-        let mut src = HttpSource::start(&url, Shared::new(), Duration::from_millis(300));
+        let mut src = HttpSource::start(Shared::new(&url, Duration::from_millis(300)));
         let mut got = Vec::new();
         src.read_to_end(&mut got).expect("a steady stream must not be cut off by the idle limit");
         assert!(got == body);
@@ -566,6 +889,157 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         shared.cancel.store(true, Ordering::Relaxed);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+    }
+
+    #[test]
+    fn chunked_1mb_fetches_resume_mid_chunk_keep_bounded_buffer_and_cache_64kb_head() {
+        // 5.5 MB payload: exceeds the 4 MB bounded buffer so eviction and 64 KB head cache are both exercised.
+        let total = 5 * 1024 * 1024 + 512 * 1024;
+        let body: Vec<u8> = (0..total).map(|i: usize| ((i.wrapping_mul(131)) & 0xff) as u8).collect();
+        let body_arc = Arc::new(body.clone());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stream?clen={total}", l.local_addr().unwrap());
+        let ranges_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let log_bg = ranges_log.clone();
+        let dropped_once = Arc::new(AtomicBool::new(false));
+        let drop_bg = dropped_once.clone();
+
+        std::thread::spawn(move || {
+            for conn in l.incoming().flatten() {
+                let (mut c, data, log, drop_flag) = (conn, body_arc.clone(), log_bg.clone(), drop_bg.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut range = None;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            let (lo_s, hi_s) = v.trim().split_once('-').unwrap();
+                            let lo = lo_s.parse::<usize>().unwrap();
+                            let hi = if hi_s.is_empty() { data.len() - 1 } else { hi_s.parse::<usize>().unwrap().min(data.len() - 1) };
+                            range = Some((lo, hi));
+                        }
+                    }
+                    let Some((lo, hi)) = range else { return };
+                    log.lock().unwrap().push((lo, hi));
+                    let slice = &data[lo..=hi];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {lo}-{hi}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        data.len()
+                    );
+                    if c.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    // Inject a mid-chunk TCP drop halfway through the second 1 MB chunk.
+                    if lo == CHUNK_BYTES as usize && !drop_flag.swap(true, Ordering::AcqRel) {
+                        let _ = c.write_all(&slice[..300_000]);
+                        return;
+                    }
+                    let _ = c.write_all(slice);
+                });
+            }
+        });
+
+        let mut src = HttpSource::open(&url, None);
+        let mut got = Vec::with_capacity(total);
+        let mut tmp = vec![0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut tmp).expect("chunked stream should survive mid-chunk drop");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&tmp[..n]);
+            assert!(
+                src.shared().held() <= KEEP_BYTES + 64 * 1024,
+                "bounded buffer exceeded 4 MB: held={}",
+                src.shared().held()
+            );
+        }
+        assert_eq!(got.len(), body.len());
+        assert!(got == body, "reconstructed bytes must match byte-for-byte");
+
+        let reqs_before_head = ranges_log.lock().unwrap().clone();
+        // First request must be 1 MB chunk [0..1MB-1].
+        assert_eq!(reqs_before_head[0], (0, CHUNK_BYTES as usize - 1));
+        // Second request was dropped at +300_000, so third must resume at exact offset CHUNK_BYTES + 300_000.
+        assert_eq!(reqs_before_head[1], (CHUNK_BYTES as usize, (2 * CHUNK_BYTES) as usize - 1));
+        assert_eq!(reqs_before_head[2].0, CHUNK_BYTES as usize + 300_000);
+
+        // Seeking back to byte 0..64 KB must hit the permanently cached `head` with ZERO extra HTTP requests!
+        let count_before = reqs_before_head.len();
+        src.seek(SeekFrom::Start(0)).unwrap();
+        let mut head_again = vec![0u8; HEAD_BYTES];
+        src.read_exact(&mut head_again).unwrap();
+        assert!(head_again == body[..HEAD_BYTES]);
+        assert_eq!(ranges_log.lock().unwrap().len(), count_before, "64 KB head cache should avoid re-fetching");
+    }
+
+    #[test]
+    fn single_stream_fallback_when_ranges_and_length_absent() {
+        let body = song();
+        let fallback_step: Step = {
+            let body = body.clone();
+            Box::new(move |mut c, _| {
+                // Unknown length, no Accept-Ranges: pure single-stream 200 OK.
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                c.write_all(head.as_bytes()).unwrap();
+                c.write_all(&body).unwrap();
+            })
+        };
+        let (url, server) = scripted_server(vec![fallback_step]);
+        let mut src = HttpSource::open(&url, None);
+        let mut got = Vec::new();
+        src.read_to_end(&mut got).expect("single-stream fallback must succeed");
+        assert!(got == body);
+        assert_eq!(server.join().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn clen_falls_back_cleanly_when_server_ignores_range_with_200() {
+        let body = song();
+        let ignore_range: Step = {
+            let body = body.clone();
+            Box::new(move |mut c, _| {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                c.write_all(head.as_bytes()).unwrap();
+                c.write_all(&body).unwrap();
+            })
+        };
+        let (base, server) = scripted_server(vec![ignore_range]);
+        let url = format!("{base}?clen={}", body.len());
+        let mut src = HttpSource::open(&url, None);
+        let mut got = Vec::new();
+        src.read_to_end(&mut got).expect("200 fallback on clen URL must succeed");
+        assert!(got == body);
+        assert_eq!(server.join().unwrap(), vec![Some(0)]);
+    }
+
+    #[test]
+    fn cancel_during_backoff_or_stall_unblocks_under_100ms() {
+        // Server accepts and stalls before sending any headers.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stall", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((_c, _)) = l.accept() {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+        let mut src = HttpSource::open(&url, None);
+        let shared = src.shared().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let res = src.read(&mut buf);
+            let _ = tx.send(res.is_err());
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        shared.cancel_now();
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok(true));
+        assert!(t0.elapsed() < Duration::from_millis(100), "cancel took {:?}", t0.elapsed());
     }
 
     #[test]

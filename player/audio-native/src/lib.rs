@@ -1771,7 +1771,7 @@ fn decode_track(
                             // already set `cancel = true` (checked immediately below).
                             sources.lock().unwrap().push(Download::Song(job.source.shared().clone()));
                             if cancel.load(Ordering::Acquire) {
-                                job.source.shared().cancel_now();
+                                job.cancel();
                                 None
                             } else {
                                 let mut tl = shared.timeline.lock().unwrap();

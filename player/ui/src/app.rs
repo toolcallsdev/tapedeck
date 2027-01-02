@@ -6225,7 +6225,7 @@ impl App {
             }
             let ended = self.queue_goes_on(Queue::on_ended);
             let handled_audio = ended.iter().any(|e| {
-                matches!(e, Effect::Load { .. } | Effect::LoadBook { .. } | Effect::Stop | Effect::Pause)
+                matches!(e, Effect::Load { .. } | Effect::LoadBook { .. } | Effect::Stop)
             });
             let (task, matched) = self.run_effects(ended, Some(&gapless_url));
             let mut tasks = vec![task];
@@ -6238,10 +6238,10 @@ impl App {
                 }
                 self.maybe_preload_next(true);
             } else if !matched && !handled_audio {
-                // E.g. upcoming tracks were cleared with Autoplay ON after preload: Queue::on_ended
-                // only emitted Report + FetchAutoplay, so tear down the stale preloaded track now.
-                // Reload the current song paused so if Autoplay returns empty, seeking back or
-                // pressing Play still has a live decoder.
+                // E.g. upcoming tracks were cleared (with Autoplay ON or OFF), the only upcoming
+                // track was removed, or Repeat All was turned off after preload committed: tear
+                // down the stale preloaded track and reload the current song paused so Play/Seek
+                // never plays a removed song or hits a dropped decoder.
                 self.audio.stop();
                 self.preloaded_next = None;
                 if let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) {
@@ -7117,6 +7117,7 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub last_load: Option<String>,
         pub has_decoder: bool,
         pub preloads: Vec<String>,
         pub clear_preloads: usize,
@@ -7146,9 +7147,10 @@ mod tests {
     struct FakeAudio(Rc<RefCell<Calls>>);
 
     impl AudioBackend for FakeAudio {
-        fn load(&mut self, _: &str) {
+        fn load(&mut self, url: &str) {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
+            c.last_load = Some(url.to_owned());
             c.has_decoder = true;
             c.paused = false;
         }
@@ -12427,6 +12429,33 @@ mod tests {
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().stops, 1, "following mode must stop stale preloaded track");
         assert!(!app.audio.is_playing());
+
+        // 5. Autoplay OFF + queue cleared after preload committed: Queue::on_ended emits Effect::Pause,
+        // which must still stop stale v2 and reload v1 paused so pressing Play replays v1, not removed v2.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Autoplay(false));
+        assert!(!app.queue.autoplay());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
+        calls.borrow_mut().pos = 10.0;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().preloads.len(), 1);
+        let _ = app.update(Message::QueueClear);
+        assert!(app.upcoming().next().is_none());
+        calls.borrow_mut().gapless_next = Some(app.client.stream_url("v2"));
+        calls.borrow_mut().pos = 0.02;
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(calls.borrow().stops, 1, "Autoplay OFF + QueueClear must stop stale preloaded v2");
+        assert_eq!(calls.borrow().loads, 2, "must reload current v1 paused instead of keeping v2 decoder");
+        assert!(
+            calls.borrow().last_load.as_deref().is_some_and(|u| u.contains("/api/stream/v1")),
+            "reloaded decoder must belong to v1, got {:?}",
+            calls.borrow().last_load
+        );
+        assert!(!app.audio.is_playing());
+        assert!(calls.borrow().has_decoder);
+        let _ = app.update(Message::TogglePlay);
+        assert!(app.audio.is_playing());
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v1"));
     }
 
     #[test]

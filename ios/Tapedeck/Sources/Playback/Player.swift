@@ -1,6 +1,7 @@
 import AVFoundation
 import MediaPlayer
 import Observation
+import os
 import TapeDeckKit
 import UIKit
 
@@ -82,6 +83,7 @@ final class Player {
     /// server synchronously, so a play or resume pays for it only when it is needed, not on every tap.
     @ObservationIgnored private var needsSessionActivation = true
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tapedeck", category: "player")
     /// When the song began, going by the lock screen, which counts on by itself from the last `updateNowPlaying`.
     @ObservationIgnored var lockScreenStart = Date()
     /// The lock screen's cover, and the song it belongs to.
@@ -132,6 +134,7 @@ final class Player {
         }
         speed = defaults.object(forKey: Self.speedKey) as? Double ?? 1
         run(places.setSpeed(speed))
+        configureAudioSession()
         setupRemoteCommands()
         self.queue.player = self
         self.queue.onMoved = { [weak self] play in self?.queueMoved(play: play) }
@@ -147,8 +150,9 @@ final class Player {
         let start = tracks[..<index].filter(QueueController.playable).count
         queue.replace(with: tracks.filter(QueueController.playable), startAt: start, client: client)
         skipsInARow = 0   // a song you picked gets its own three tries
+        activateAudioSession()
         loadCurrent()
-        resume()   // activates the audio session if it needs it
+        resume()
     }
 
     /// "Play next" or "Add to queue" from a song's menu. With nothing playing, the song just plays.
@@ -164,6 +168,7 @@ final class Player {
     /// The queue moved on by itself (an Autoplay answer at the end of the queue).
     private func queueMoved(play: Bool) {
         queueRevision += 1
+        if play { activateAudioSession() }
         loadCurrent()
         if play { resume() } else if isPlaying { halt() }
     }
@@ -176,16 +181,36 @@ final class Player {
         updateNowPlaying()
     }
 
+    /// Declares long-form playback and multichannel/spatial capability before any item loads, without taking audio focus yet.
+    /// `setSupportsMultichannelContent(true)` is required for Now Playing `.longFormAudio` apps so iOS Control Center offers
+    /// Spatial Audio / Spatialize Stereo on AirPods instead of "Not Available".
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        } catch {
+            logger.error("audio session setCategory failed: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
+            try session.setSupportsMultichannelContent(true)
+        } catch {
+            logger.error("audio session setSupportsMultichannelContent failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     /// Activates the audio session once; again only after `stop()`, an interruption or a media-services reset.
     private func activateAudioSession() {
         guard needsSessionActivation else { return }
+        configureAudioSession()
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, policy: .longFormAudio)
         do {
             try session.setActive(true)
             needsSessionActivation = false
+            let spatial = session.currentRoute.outputs.contains(where: \.isSpatialAudioEnabled)
+            logger.info("audio session active: policy=\(session.routeSharingPolicy.rawValue) multichannel=\(session.supportsMultichannelContent) spatial=\(spatial)")
         } catch {
             // Another app holds the audio: try again on the next play.
+            logger.warning("audio session setActive failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 

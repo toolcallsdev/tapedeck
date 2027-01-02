@@ -94,6 +94,8 @@ targets:
         # links below never sign in (DeepLink.parse refuses pair-login), so no other app or website can hand one over.
         NSCameraUsageDescription: Tapedeck scans the code your Mac shows under Add your phone, to sign you in.
         UIBackgroundModes: [audio]
+        # Long-form audio Now Playing app (same route-sharing class as Apple Music and Podcasts).
+        AVInitialRouteSharingPolicy: LongFormAudio
         # Links from Backrooms and shared songs: tapedeck://listen-along and tapedeck://play/<id>, each asked about first.
         # tapedeck://pair is refused here: another app could claim the scheme and read its code (BackroomsBridge.open).
         CFBundleURLTypes:

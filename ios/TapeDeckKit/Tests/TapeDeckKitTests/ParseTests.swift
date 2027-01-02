@@ -114,6 +114,7 @@ final class URLTests: XCTestCase {
         let data = try Data(contentsOf: ios.appendingPathComponent("Tapedeck/Info.plist"))
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         XCTAssertEqual(plist["NSAppTransportSecurity"] as? [String: Bool], ["NSAllowsArbitraryLoads": true])
+        XCTAssertEqual(plist["AVInitialRouteSharingPolicy"] as? String, "LongFormAudio")
     }
 
     func testAddressesAreCleanedOrRefused() throws {

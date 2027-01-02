@@ -3,15 +3,11 @@
 use super::{Look, Output};
 use crate::{CHANNELS, FRONT};
 use cpal::traits::{DeviceTrait, HostTrait};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::Thread;
 
 /// WASAPI shared-mode default device period when the driver does not report a buffer frame range (10 ms).
 const WASAPI_DEFAULT_PERIOD_US: u64 = 10_000;
 const MAX_REPORTED_LATENCY_US: u64 = 2_000_000;
-const UNCACHED_LATENCY: u64 = u64::MAX;
-static CACHED_LATENCY_US: AtomicU64 = AtomicU64::new(UNCACHED_LATENCY);
-static WARMED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct Watch {
     /// The device the stream was last opened on.
@@ -43,20 +39,13 @@ fn config_latency_us(config: &cpal::SupportedStreamConfig) -> u64 {
     }
 }
 
-/// Pre-warm default WASAPI device buffer latency off the UI and audio callback threads.
-pub(crate) fn warm_device_latency() {
-    if WARMED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("tapedeck-latency-warm".into()).spawn(|| {
-        let us = cpal::default_host()
-            .default_output_device()
-            .and_then(|d| crate::output_config(&d).ok())
-            .map(|c| config_latency_us(&c))
-            .unwrap_or(0);
-        CACHED_LATENCY_US.store(us, Ordering::Release);
-    });
-}
+/// No-op on Windows: `cpal`'s WASAPI backend stores a process-global `IMMDeviceEnumerator`
+/// inside a `OnceLock` created in the calling thread's STA COM apartment, and tears that COM
+/// apartment down via `CoUninitialize()` on thread exit. Calling `cpal` from a short-lived
+/// warm-up thread before `tapedeck-audio-out` causes an access violation (`0xC0000005`) once
+/// the warm-up thread exits. `Watch::device` computes and caches `latency_us` directly on the
+/// long-lived `tapedeck-audio-out` thread as soon as the output device opens.
+pub(crate) fn warm_device_latency() {}
 
 impl Watch {
     pub fn start(_: Thread) -> Self {
@@ -80,11 +69,7 @@ impl Watch {
 
     /// Output latency for the opened WASAPI device, in microseconds.
     pub fn device_latency_us(&self) -> u64 {
-        if self.latency_us > 0 {
-            return self.latency_us;
-        }
-        let cached = CACHED_LATENCY_US.load(Ordering::Acquire);
-        if cached == UNCACHED_LATENCY { 0 } else { cached }
+        self.latency_us
     }
 
     /// WASAPI ends the stream itself when the device changes its format.
@@ -100,7 +85,6 @@ impl Watch {
         let config = crate::output_config(&device).inspect_err(|e| eprintln!("can't open the speaker {name}: {e}")).ok()?;
         self.opened = Some(named(name.to_owned()));
         self.latency_us = config_latency_us(&config);
-        CACHED_LATENCY_US.store(self.latency_us, Ordering::Release);
         self.changed = true;
         Some((device, config, FRONT))
     }

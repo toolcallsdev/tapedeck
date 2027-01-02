@@ -1766,18 +1766,27 @@ fn decode_track(
                                 shared.cancel_end();
                             }
                             let cur_speed = load_f32(&shared.speed) as f64;
-                            let mut tl = shared.timeline.lock().unwrap();
-                            let tx_id = tl.next_tx_id;
-                            tl.next_tx_id += 1;
-                            tl.paces.push(Pace { frame: clock.pushed, at: 0.0, speed: cur_speed });
-                            tl.pending.push_back(Transition {
-                                id: tx_id,
-                                boundary_frame: clock.pushed,
-                                url: job.url.clone(),
-                                duration: prepared.duration,
-                                stream_info: Some(prepared.stream_info.clone()),
-                            });
-                            Some((tx_id, cur_speed))
+                            // Register the next track's download source before releasing `producer`,
+                            // so a concurrent `TrackHandle::cancel()` either sees it in `sources` or
+                            // already set `cancel = true` (checked immediately below).
+                            sources.lock().unwrap().push(Download::Song(job.source.shared().clone()));
+                            if cancel.load(Ordering::Acquire) {
+                                job.source.shared().cancel_now();
+                                None
+                            } else {
+                                let mut tl = shared.timeline.lock().unwrap();
+                                let tx_id = tl.next_tx_id;
+                                tl.next_tx_id += 1;
+                                tl.paces.push(Pace { frame: clock.pushed, at: 0.0, speed: cur_speed });
+                                tl.pending.push_back(Transition {
+                                    id: tx_id,
+                                    boundary_frame: clock.pushed,
+                                    url: job.url.clone(),
+                                    duration: prepared.duration,
+                                    stream_info: Some(prepared.stream_info.clone()),
+                                });
+                                Some((tx_id, cur_speed))
+                            }
                         } else {
                             None
                         }
@@ -1839,8 +1848,11 @@ fn decode_track(
                     }
                 }
                 if let Some((job, prepared, tx_id, cur_speed)) = handed_off {
+                    if stale() {
+                        job.source.shared().cancel_now();
+                        return;
+                    }
                     let next_src = job.source.rewind_view();
-                    sources.lock().unwrap().push(Download::Song(job.source.shared().clone()));
                     let old_source = match std::mem::replace(&mut current_source, ActiveSource::Song(next_src.rewind_view())) {
                         ActiveSource::Song(s) => s,
                         ActiveSource::Book(_) => unreachable!("gapless handoff is songs only"),
@@ -2140,6 +2152,9 @@ impl AudioBackend for NativePlayer {
         }
         self.drop_preloaded();
         *self.shared.preload.lock().unwrap() = Some(PreloadJob::start(stream_url));
+    }
+    fn clear_preload(&mut self) {
+        self.drop_preloaded();
     }
     fn play(&mut self) {
         self.shared.playing.store(true, Ordering::Release);

@@ -483,3 +483,30 @@ def test_ipv6_transport_real_loopback_socket_and_no_ipv4_fallback(monkeypatch):
         srv6.server_close()
         srv4.shutdown()
         srv4.server_close()
+
+
+def test_ipv6_retry_skipped_when_https_proxy_env_is_set(monkeypatch):
+    """System HTTPS_PROXY must not be bypassed by direct IPv6 retry even if TAPEDECK_PROXY is unset."""
+    monkeypatch.setattr(stream.config, "proxy", lambda: None)
+    monkeypatch.setattr(stream.config, "proxies", lambda: None)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setattr(stream, "_visitor", lambda force=False: "vis-env-proxy")
+
+    class _BlockedSession:
+        def post(self, *a, **kw):
+            return _FakeResp(
+                payload={
+                    "playabilityStatus": {
+                        "status": "LOGIN_REQUIRED",
+                        "reason": "Sign in to confirm you're not a bot",
+                    }
+                }
+            )
+
+    monkeypatch.setattr(stream, "_session", lambda: _BlockedSession())
+    called = []
+    monkeypatch.setattr(stream, "_post_player_ipv6", lambda body, headers: called.append(1) or {})
+
+    with pytest.raises(stream.Blocked):
+        stream.fast_resolve("vidEnvProxy")
+    assert called == [], "must not bypass system HTTPS_PROXY with direct IPv6"

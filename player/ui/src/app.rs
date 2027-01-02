@@ -4193,6 +4193,10 @@ impl App {
             }
             Message::QueueClear => {
                 self.queue.clear_upcoming();
+                if self.preloaded_next.is_some() && self.next_preload_id() != self.preloaded_next {
+                    self.audio.clear_preload();
+                    self.preloaded_next = None;
+                }
                 self.queue_focus = None;
                 self.list_top()
             }
@@ -4293,6 +4297,10 @@ impl App {
                     return self.toast("Play something first, then set the sleep timer".into());
                 }
                 self.sleep = choice.map(|c| Timer::start(c, SystemTime::now()));
+                if self.sleep == Some(Timer::EndOfSong) && self.preloaded_next.is_some() {
+                    self.audio.clear_preload();
+                    self.preloaded_next = None;
+                }
                 self.sleep_gain = 1.0;
                 self.audio.set_volume(self.volume);
                 let label = self.sleep.map_or_else(|| "Sleep timer off".to_owned(), |t| t.label(SystemTime::now(), self.played_unit()));
@@ -6119,11 +6127,23 @@ impl App {
     }
 
     fn maybe_preload_next(&mut self, immediate: bool) {
-        let dur = self.duration();
-        if !immediate && !(self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
+        let next_id = self.next_preload_id();
+        if next_id.is_none() {
+            if self.preloaded_next.is_some() {
+                self.audio.clear_preload();
+                self.preloaded_next = None;
+            }
             return;
         }
-        if let Some(next_id) = self.next_preload_id()
+        let dur = self.duration();
+        if !immediate && !(self.position >= 8.0 || (dur > 0.0 && dur - self.position <= 25.0)) {
+            if self.preloaded_next.is_some() && self.preloaded_next != next_id {
+                self.audio.clear_preload();
+                self.preloaded_next = None;
+            }
+            return;
+        }
+        if let Some(next_id) = next_id
             && self.preloaded_next.as_deref() != Some(next_id.as_str())
         {
             self.audio.preload(&self.client.stream_url(&next_id));
@@ -6184,6 +6204,12 @@ impl App {
                 self.sleep_over();
                 self.audio.stop();
                 self.preloaded_next = None;
+                // Reload the finished song paused so dragging the seek bar back and pressing Play
+                // still has a live decoder (matching main's pause-only EndOfSong path).
+                if let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                    self.audio.load(&self.client.stream_url(&id));
+                    self.audio.pause();
+                }
                 self.held_at_end = true;
                 return Task::none();
             }
@@ -6214,8 +6240,14 @@ impl App {
             } else if !matched && !handled_audio {
                 // E.g. upcoming tracks were cleared with Autoplay ON after preload: Queue::on_ended
                 // only emitted Report + FetchAutoplay, so tear down the stale preloaded track now.
+                // Reload the current song paused so if Autoplay returns empty, seeking back or
+                // pressing Play still has a live decoder.
                 self.audio.stop();
                 self.preloaded_next = None;
+                if let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                    self.audio.load(&self.client.stream_url(&id));
+                    self.audio.pause();
+                }
             }
             if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
                 let at = l.line_at(self.position + 0.15);
@@ -6857,7 +6889,7 @@ impl App {
     pub(crate) fn tick_interval_ms(&self) -> Option<u64> {
         self.queue.current()?;
         if !self.audio.is_playing() {
-            return if self.occluded { None } else { Some(1000) };
+            return if self.occluded && self.sleep.is_none() { None } else { Some(1000) };
         }
         let failed_to_start = self.failed_to_start();
         let waiting_autoplay = self.audio.is_finished() && self.queue.is_fetching();
@@ -7085,7 +7117,9 @@ mod tests {
         pub seeks: Vec<f64>,
         pub volumes: Vec<f32>,
         pub loads: usize,
+        pub has_decoder: bool,
         pub preloads: Vec<String>,
+        pub clear_preloads: usize,
         pub pauses: usize,
         pub stops: usize,
         pub speaker: Option<String>,
@@ -7115,6 +7149,7 @@ mod tests {
         fn load(&mut self, _: &str) {
             let mut c = self.0.borrow_mut();
             c.loads += 1;
+            c.has_decoder = true;
             c.paused = false;
         }
         fn load_at(&mut self, url: &str, s: f64) {
@@ -7128,6 +7163,9 @@ mod tests {
         fn preload(&mut self, url: &str) {
             self.0.borrow_mut().preloads.push(url.to_owned());
         }
+        fn clear_preload(&mut self) {
+            self.0.borrow_mut().clear_preloads += 1;
+        }
         fn play(&mut self) {
             self.0.borrow_mut().paused = false;
         }
@@ -7139,6 +7177,7 @@ mod tests {
         fn stop(&mut self) {
             let mut c = self.0.borrow_mut();
             c.stops += 1;
+            c.has_decoder = false;
             c.paused = true;
         }
         fn seek(&mut self, s: f64) {
@@ -12318,8 +12357,9 @@ mod tests {
     #[test]
     fn gapless_advance_stops_stale_preloaded_track_when_queue_or_mode_changed() {
         // 1. User clears upcoming with Autoplay ON after Track B was preloaded:
-        // Queue::on_ended emits [Report, FetchAutoplay] without Load/Stop/Pause, so we must stop
-        // the stale preloaded Track B instead of letting it keep playing out loud.
+        // QueueClear immediately clears preload; even if a gapless handoff had already raced,
+        // stale preloaded Track B is stopped and current Track A is reloaded paused so Play/Seek
+        // never hits a dropped decoder if Autoplay finds nothing.
         let (mut app, calls) = test_app();
         assert!(app.queue.autoplay());
         let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
@@ -12328,6 +12368,7 @@ mod tests {
         assert_eq!(calls.borrow().preloads.len(), 1);
 
         let _ = app.update(Message::QueueClear);
+        assert_eq!(calls.borrow().clear_preloads, 1, "QueueClear must cancel stale preload");
         assert!(app.upcoming().next().is_none());
         let v2_url = app.client.stream_url("v2");
         {
@@ -12338,22 +12379,45 @@ mod tests {
         let _ = app.update(Message::Tick(Instant::now()));
         assert_eq!(calls.borrow().stops, 1, "stale preloaded v2 must be stopped while Autoplay fetches");
         assert!(!app.audio.is_playing(), "removed track must not keep playing audibly");
-        assert_eq!(calls.borrow().loads, 1, "must not re-load anything before Autoplay returns");
+        assert_eq!(calls.borrow().loads, 2, "current track reloaded paused so a later Play/Seek has a live decoder");
+        assert!(calls.borrow().has_decoder, "decoder must survive if Autoplay returns empty");
         assert!(app.preloaded_next.is_none());
 
-        // 2. Sleep::EndOfSong set after preload: stops audio cleanly and holds at end.
+        // 2. Sleep::EndOfSong set after preload: cancels preload immediately; even if gapless raced,
+        // stops stale v2, reloads v1 paused with held_at_end=true, and seeking back + Play has a live decoder.
         let (mut app, calls) = test_app();
         let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
         calls.borrow_mut().pos = 10.0;
         let _ = app.update(Message::Tick(Instant::now()));
         let _ = app.update(Message::SleepTimer(Some(Sleep::EndOfSong)));
+        assert_eq!(calls.borrow().clear_preloads, 1, "EndOfSong must cancel preload immediately");
+        assert!(app.preloaded_next.is_none());
         calls.borrow_mut().gapless_next = Some(app.client.stream_url("v2"));
         let _ = app.update(Message::Tick(Instant::now()));
-        assert_eq!(calls.borrow().stops, 1, "EndOfSong must stop stale preloaded track");
+        assert_eq!(calls.borrow().stops, 1, "EndOfSong race must stop stale preloaded track");
         assert!(app.held_at_end);
+        assert!(!app.audio.is_playing());
+        assert!(calls.borrow().has_decoder, "EndOfSong must leave a live paused decoder for seek-back");
         assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("v1"));
 
-        // 3. Following someone started after preload: stops stale preloaded track.
+        // Dragging back into the song and pressing Play must resume with a live decoder.
+        let _ = app.update(Message::Seek(12.0));
+        let _ = app.update(Message::TogglePlay);
+        assert!(!app.held_at_end);
+        assert!(app.audio.is_playing());
+        assert!(calls.borrow().has_decoder, "Play after EndOfSong + seek must not be silent");
+        assert_eq!(calls.borrow().seeks, vec![12.0]);
+
+        // 3. Timed sleep while paused and occluded keeps a 1 Hz tick so expiration fires on time.
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c1")], 0));
+        let _ = app.update(Message::VisibilityChanged(false));
+        calls.borrow_mut().paused = true;
+        assert_eq!(app.tick_interval_ms(), None, "paused + occluded with no sleep timer stops ticks");
+        let _ = app.update(Message::SleepTimer(Some(Sleep::Minutes(15))));
+        assert_eq!(app.tick_interval_ms(), Some(1000), "paused + occluded with sleep timer keeps 1 Hz tick");
+
+        // 4. Following someone started after preload: stops stale preloaded track.
         let (mut app, calls) = test_app();
         let _ = app.update(Message::PlayList(vec![song("v1", "c1"), song("v2", "c2")], 0));
         calls.borrow_mut().pos = 10.0;

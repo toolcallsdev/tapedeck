@@ -644,3 +644,24 @@ def test_visitor_home_schema_changed_records_health_and_recovers(tmp_path, monke
     assert len(shelves) == 1
     good = v.health.snapshot()["youtube-visitor-home"]
     assert good["ok"] is True and good["changed"] is False
+
+
+def test_ytm_match_does_not_mutate_cached_track_spotify_id():
+    from tapedeck.models import Track
+
+    class FakeApi:
+        def __init__(self):
+            self.calls = 0
+
+        def search(self, query, filter="songs", limit=10):
+            self.calls += 1
+            return [{"title": "Moonlight", "videoId": "moonlight01", "artists": [{"name": "Luna"}], "duration": "3:00"}]
+
+    y = ytm.YTM(gap=0.0)
+    y.api = FakeApi()
+    first = y.match(Track(title="Moonlight", artists=["Luna"], spotify_id="sp-one"))
+    second = y.match(Track(title="Moonlight", artists=["Luna"], spotify_id="sp-two"))
+    assert first is not None and second is not None
+    assert first is not second
+    assert first.spotify_id == "sp-one", "second match must not overwrite first match's spotify_id"
+    assert second.spotify_id == "sp-two"

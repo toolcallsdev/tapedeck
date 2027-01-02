@@ -415,6 +415,11 @@ def _playability_error(j: dict) -> str | None:
     return "other"
 
 
+def _has_proxy() -> bool:
+    """True when either TAPEDECK_PROXY or a process proxy env var (e.g. HTTPS_PROXY) routes PLAYER_URL."""
+    return bool(config.proxy() or requests.utils.get_environ_proxies(PLAYER_URL))
+
+
 def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
     """(m4a URL, length in seconds) from one player call, or None to fall back to yt-dlp. Raises Blocked on a bot check."""
     via_ipv6 = False
@@ -426,7 +431,7 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
                 "contentCheckOk": True, "racyCheckOk": True}
         headers = {"User-Agent": _VISION["userAgent"], "X-YouTube-Client-Name": "101", "X-YouTube-Client-Version": "1.02",
                    "X-Goog-Visitor-Id": vd, "Origin": "https://www.youtube.com"}
-        if via_ipv6 and not config.proxy():
+        if via_ipv6 and not _has_proxy():
             try:
                 j = _post_player_ipv6(body, headers)
             except (requests.RequestException, ValueError, OSError) as e:
@@ -446,7 +451,7 @@ def fast_resolve(video_id: str) -> tuple[str, float | None] | None:
 
         err = _playability_error(j)
         if err == "blocked":
-            if via_ipv6 or config.proxy():
+            if via_ipv6 or _has_proxy():
                 raise Blocked()
             logger.info("fast resolve hit bot check; retrying player POST over IPv6")
             try:

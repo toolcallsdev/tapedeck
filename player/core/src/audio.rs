@@ -21,6 +21,8 @@ pub trait AudioBackend {
     fn load(&mut self, stream_url: &str);
     /// Pre-warm the next track's HTTP stream in the background so track transitions start without waiting.
     fn preload(&mut self, _stream_url: &str) {}
+    /// Cancel any background preloaded next track (used when the queue, mode, or End-of-song sleep changes).
+    fn clear_preload(&mut self) {}
     fn play(&mut self);
     fn pause(&mut self);
     /// Stop playback and cancel any active or preloaded network stream (used on sign-out).

@@ -8,6 +8,7 @@ import string
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
 
 import requests
 
@@ -1258,8 +1259,7 @@ class YTM:
         for query in queries:
             hit = best(want, self.search(query, limit=5))
             if hit:
-                hit.spotify_id = want.spotify_id
-                return hit
+                return replace(hit, spotify_id=want.spotify_id)
         return None
 
     def meta(self, t: Track) -> dict:
